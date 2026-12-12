@@ -537,6 +537,7 @@ class JobsFixture(unittest.TestCase):
                 "CHATGPT_ACCOUNT_ID": ACCOUNT,
                 "TNY_CODEX_BASE_URL": url + "/backend-api/codex",
                 "TNY_TEST_SUITE": "jobs",
+                "TNY_TOOLS": "all",
             }
         )
         self.env = env

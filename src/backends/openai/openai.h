@@ -154,18 +154,8 @@ char *tny_openai_response_format(const char *schema_json, size_t len);
  * store Chat Completions-shaped messages; these translate at request time.
  * All return malloc'd compact JSON, or NULL on bad input. */
 
-/* messages[boundary..] (+ an optional leading system summary) → the
- * Responses `input` items array: string messages ride as-is, image parts
- * become input_text/input_image, assistant tool_calls become function_call
- * items, and role:tool messages become function_call_output items. */
-char *tny_openai_responses_input(yyjson_mut_val *msgs, int boundary, const char *summary);
-/* The whole array, with the summary (when non-NULL) as the leading system
- * item — for a provider view that already starts at the boundary. */
-char *tny_openai_responses_input_with_summary(yyjson_mut_val *msgs, const char *summary);
-/* Same, for the ChatGPT-plan route (docs/adr/0186), which rejects
- * role:"system" input items: the summary and any system message ride as
- * developer messages. */
-char *tny_openai_responses_input_developer(yyjson_mut_val *msgs, const char *summary);
+/* Convert the shared provider view. ChatGPT-plan maps system to developer. */
+char *tny_openai_responses_input(yyjson_mut_val *msgs, bool developer);
 /* Nested chat tools ({"type":"function","function":{…}}) → the flat
  * Responses shape ({"type":"function","name":…,"parameters":…}).
  * Absent/null strict becomes false; explicit booleans and schemas are preserved. */

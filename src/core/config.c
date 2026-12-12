@@ -115,6 +115,7 @@ bool tny_provider_wire_is_chat(const tny_ctx *ctx) {
 static const char *bk_names[TNY_BK_COUNT] = {"openai", "acp"};
 
 const char *tny_tool_profile_name(tny_tool_profile profile) {
+    if (profile == TNY_TOOLS_SHELL) return "shell";
     if (profile == TNY_TOOLS_TERMINAL_EDIT) return "terminal+edit";
     if (profile == TNY_TOOLS_TERMINAL) return "terminal";
     return "all";
@@ -134,6 +135,7 @@ void tny_tool_profile_ignore(tny_ctx *ctx, const char *surface) {
 static bool tool_profile_parse(const char *value, tny_tool_profile *profile) {
     if (!value || !profile) return false;
     if (strcmp(value, "all") == 0) *profile = TNY_TOOLS_ALL;
+    else if (strcmp(value, "shell") == 0) *profile = TNY_TOOLS_SHELL;
     else if (strcmp(value, "terminal+edit") == 0) *profile = TNY_TOOLS_TERMINAL_EDIT;
     else if (strcmp(value, "terminal") == 0) *profile = TNY_TOOLS_TERMINAL;
     else return false;
@@ -667,7 +669,7 @@ static bool load_result_budget(yyjson_val *root, const char *source, size_t *bud
     return true;
 }
 
-static tny_ctx *ctx_load(const char *cwd_flag, bool collect_instructions) {
+tny_ctx *tny_ctx_load_cli(const char *cwd_flag, bool collect_instructions, bool native_turn) {
     tny_ctx *ctx = calloc(1, sizeof *ctx);
     if (!ctx) return NULL;
 
@@ -760,12 +762,17 @@ static tny_ctx *ctx_load(const char *cwd_flag, bool collect_instructions) {
     }
 
     const char *tools_setting = jget_str(sroot, "tools");
-    if (tools_setting && !tool_profile_parse(tools_setting, &ctx->tool_profile))
-        fprintf(stderr, "tny: warning: settings.json tools must be all|terminal+edit|terminal\n");
     const char *tools_env = getenv("TNY_TOOLS");
-    if (tools_env && !tool_profile_parse(tools_env, &ctx->tool_profile))
-        fprintf(stderr, "tny: warning: TNY_TOOLS must be all|terminal+edit|terminal\n");
+    bool configured = tool_profile_parse(tools_setting, &ctx->tool_profile);
+    if (tools_setting && !configured)
+        fprintf(stderr,
+                "tny: warning: settings.json tools must be shell|all|terminal+edit|terminal\n");
+    if (tool_profile_parse(tools_env, &ctx->tool_profile)) configured = true;
+    else if (tools_env)
+        fprintf(stderr, "tny: warning: TNY_TOOLS must be shell|all|terminal+edit|terminal\n");
+    ctx->use_shell_default = native_turn && !configured;
 #ifdef __EMSCRIPTEN__
+    ctx->use_shell_default = false;
     tny_tool_profile_ignore(ctx, "wasm");
 #endif
 
@@ -860,9 +867,7 @@ static tny_ctx *ctx_load(const char *cwd_flag, bool collect_instructions) {
     return ctx;
 }
 
-tny_ctx *tny_ctx_load(const char *cwd_flag) { return ctx_load(cwd_flag, true); }
-
-tny_ctx *tny_ctx_load_child(const char *cwd_flag) { return ctx_load(cwd_flag, false); }
+tny_ctx *tny_ctx_load(const char *cwd_flag) { return tny_ctx_load_cli(cwd_flag, true, false); }
 
 tny_ctx *tny_ctx_new_explicit(const char *cwd, const char *state_dir) {
     if (!cwd || !state_dir || !dir_exists(cwd)) return NULL;
@@ -1342,6 +1347,8 @@ int tny_resolve_backend_wire(tny_ctx *ctx, const char *flag_value, const char *w
     ctx->openai_signin_expires_at = stage.openai_signin_expires_at;
     ctx->openai_signin_key = stage.openai_signin_key;
     ctx->backend = stage.backend;
+    if (ctx->use_shell_default)
+        ctx->tool_profile = ctx->backend == TNY_BK_OPENAI ? TNY_TOOLS_SHELL : TNY_TOOLS_ALL;
     ctx->effort_from_settings = stage.effort_from_settings;
     ctx->service_tier_from_settings = stage.service_tier_from_settings;
     ctx->image_input = stage.image_input;

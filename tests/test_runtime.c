@@ -944,7 +944,7 @@ TEST runtime_compaction_refuses_active_turn_and_settles_after(void) {
     fixture x = fixture_new(0);
     char err[128];
     ASSERT_EQ(0, tny_engine_start(x.engine, "hello", NULL, err, sizeof err));
-    ASSERT_EQ(-1, tny_engine_compact(x.engine, true));
+    ASSERT_EQ(-1, tny_engine_compact(x.engine, "summary"));
     tny_owned_event *ev = NULL;
     for (;;) {
         ASSERT_EQ(TNY_ENGINE_NEXT_EVENT,
@@ -953,8 +953,8 @@ TEST runtime_compaction_refuses_active_turn_and_settles_after(void) {
         tny_owned_event_free(ev);
         if (done) break;
     }
-    ASSERT(tny_engine_compact(x.engine, true) >= 0);
-    ASSERT_EQ(-1, tny_engine_compact(NULL, true));
+    ASSERT(tny_engine_compact(x.engine, "summary") >= 0);
+    ASSERT_EQ(-1, tny_engine_compact(NULL, "summary"));
     fixture_free(&x);
     PASS();
 }

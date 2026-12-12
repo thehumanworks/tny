@@ -69,7 +69,7 @@ void session_add_assistant(tny_session_state *s, const char *content, const char
  * the tool calls they belong to (docs/adr/0069). */
 void session_add_assistant_ex(tny_session_state *s, const char *content, const char *tc_json,
                               const char *extras_json);
-/* Provider view of messages[boundary..): a fresh document whose root array
+/* Provider view of the selected history and subsequent messages: a fresh document whose root array
  * holds copies that satisfy the transcript invariants strict providers
  * check (docs/adr/0069) — every assistant tool_call is answered by exactly
  * one role:tool message before anything else follows it (a missing result
@@ -77,13 +77,7 @@ void session_add_assistant_ex(tny_session_state *s, const char *content, const c
  * dropped, and assistant messages with neither text nor tool_calls are
  * skipped. The stored transcript is never modified. *repairs counts the
  * deviations found. Caller frees the document. */
-yyjson_mut_doc *session_provider_view(tny_session_state *s, int boundary, int *repairs);
-/* Reversible older tool-output folding at a quiescent provider boundary.
- * budget=0 disables folding. Budget measures serialized view bytes only; large
- * protected content may exceed it. No transcript mutation or tool execution. */
-#define TNY_WORKING_CONTEXT_BYTES (64u * 1024u)
-yyjson_mut_doc *session_working_view(tny_session_state *s, int boundary, int *repairs,
-                                     size_t budget);
+yyjson_mut_doc *session_provider_view(tny_session_state *s, int *repairs);
 void session_add_tool_result(tny_session_state *s, const char *tool_call_id, const char *content);
 /* Borrowed array of messages in the working doc. */
 yyjson_mut_val *session_messages(tny_session_state *s);
@@ -113,7 +107,7 @@ void session_replace_tool_arguments(tny_session_state *s, const char *tool_call_
  * skill still in the verbatim window is not re-sent. */
 void session_record_skill_injection(tny_session_state *s, int message_index, char **names,
                                     int n_names, const char *display);
-/* true when `name` was injected at or after the compaction boundary */
+/* true when `name` was injected in the current view */
 bool session_skill_injected(tny_session_state *s, const char *name);
 /* The typed text for a message index whose stored content carries injected
  * skill blocks; NULL when the stored content is what the user typed. */
@@ -132,6 +126,9 @@ size_t session_result_memory_available(const tny_session_state *s);
 session_result_stream *session_result_stream_new(tny_session_state *s, size_t preview_bytes);
 void session_result_stream_append(void *stream, const char *data, size_t len);
 char *session_result_stream_finish(session_result_stream *stream, bool needed);
+
+/* Finish a terminal preview. Append the saved path or a memory-only handle. */
+void session_result_stream_finish_shell(session_result_stream *stream, buf_t *result, bool needed);
 
 /* Store fetched content through the same bounded atomic result writer. Returns
  * a recovery notice with a real local path, or memory-only handle in no-save mode. */
@@ -162,15 +159,13 @@ char *session_search_transcript(tny_session_state *s, const char *query, size_t 
  * apply; no cross-session lookup, and failure returns NULL without a partial. */
 char *session_materialize_transcript(tny_session_state *s, const char *handle, size_t *out_len);
 
-/* Legacy explicit compaction: nonforce keeps latest 4 turns after 8; force=true
- * condenses everything before the latest turn. Summary is mechanical
- * (requests, files, commands, outcomes). */
-int session_compact(tny_session_state *s,
-                    bool force); /* 1 changed, 0 no-op, -1 allocation failure */
-bool session_compact_needed(tny_session_state *s, bool force);
+/* Replace the active view with a note, selected indices (decimal CSV) and
+ * messages from before onward. A non-NULL fork_id (17 bytes) instead saves
+ * just the note and selected messages as a separate resumable session. */
+int session_select(tny_session_state *s, size_t before, const char *summary, const char *ids,
+                   char *fork_id);
+int session_compact(tny_session_state *s, const char *summary);
 int session_message_count(tny_session_state *s);
-/* Index of first message the model should see verbatim + summary text. */
-int session_compact_boundary(tny_session_state *s, const char **summary);
 
 /* Runtime status for background tasks (docs/adr/0031). Top-level fields
  * `status` ("running"|"done"|"error"|"interrupted"), `exit_code` and

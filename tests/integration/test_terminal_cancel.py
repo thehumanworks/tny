@@ -147,7 +147,7 @@ def workspace_env(tmp, port):
     for key in list(env):
         if key.endswith("_API_KEY") or key.endswith("_BASE_URL"):
             env.pop(key)
-    env.pop("TNY_TOOLS", None)
+    env["TNY_TOOLS"] = "all"
     env.update(
         {
             "HOME": home,

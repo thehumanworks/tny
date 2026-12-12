@@ -5,7 +5,6 @@ import http.client
 import importlib.util
 import json
 import os
-import re
 import subprocess
 import sys
 import tempfile
@@ -162,7 +161,7 @@ class Provider(BaseHTTPRequestHandler):
 
 
 class WorkingContextProvider(BaseHTTPRequestHandler):
-    """Long single-turn protocol fixture, with recovery through real run_code."""
+    """Drive a fixed sequence independent of how much history is visible."""
 
     def log_message(self, *_args):
         pass
@@ -171,33 +170,15 @@ class WorkingContextProvider(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.requests.append((body, dict(self.headers)))
         chat = "messages" in body
-        items = body.get("messages", body.get("input", []))
-        outputs = [
-            item.get("content") if chat else item.get("output")
-            for item in items
-            if item.get("role") == "tool" or item.get("type") == "function_call_output"
-        ]
-        step = len(outputs)
-        tool = step < 13
-        if step < 12:
-            name, arguments = code_call(
-                "run_code",
-                json.dumps({"code": "print('x'*4096 + 'HIDDEN-MIDDLE' + 'x'*4096)"}),
-            )
-        elif step == 12:
-            reference = re.search(r"transcript:[0-9]+:[0-9a-f]{16}", outputs[0])
-            self.server.folded = reference is not None
-            name, arguments = code_call(
-                "read_tool_result",
-                {
-                    "handle": reference.group() if reference else "missing",
-                    "offset": 0,
-                    "length": 16384,
-                },
-            )
-        else:
-            self.server.recovered = "HIDDEN-MIDDLE" in outputs[-1]
+        step = len(self.server.requests) - 1
+        tool = step < len(self.server.commands)
         if tool:
+            command = self.server.commands[step]
+            if isinstance(command, tuple):
+                name, args = command
+            else:
+                name, args = "terminal", {"command": command}
+            arguments = json.dumps(args)
             item = {
                 "type": "function_call",
                 "call_id": f"ctx_{step}",
@@ -299,6 +280,7 @@ class CacheTests(unittest.TestCase):
             CHATGPT_ACCOUNT_ID="fixture-account",
             TNY_CODEX_BASE_URL=f"http://127.0.0.1:{self.server.server_port}/v1",
             TNY_ISOLATE="0",
+            TNY_TOOLS="all",
         )
 
     def ask(self, *flags, provider="codex", expected=0, prompt="first"):
@@ -434,7 +416,7 @@ class CacheTests(unittest.TestCase):
             self.assertEqual(first_key, profile_key)
         else:
             self.assertNotEqual(first_key, profile_key)
-        self.env.pop("TNY_TOOLS")
+        self.env["TNY_TOOLS"] = "all"
         self.server.requests.clear()
         self.ws = self.home / "another-workspace"
         self.ws.mkdir()
@@ -464,71 +446,169 @@ class CacheTests(unittest.TestCase):
         self.ask("--ephemeral")
         self.check_routing(self.server.requests, enabled=False)
 
-    def test_long_turn_context_recovery_both_wires(self):
+    @unittest.skipIf("/wasm/" in TNY, "native Python cells")
+    def test_code_mode_keeps_old_outputs_until_explicit_compaction(self):
         self.server.RequestHandlerClass = WorkingContextProvider
+        self.server.commands = [
+            ("run_code", {"code": "print('x'*4096 + 'KEEP-MIDDLE' + 'x'*4096)"})
+        ] * 10
+        self.ask()
+        outputs = [
+            item["output"]
+            for item in self.server.requests[-1][0]["input"]
+            if item.get("type") == "function_call_output"
+        ]
+        self.assertEqual(sum("KEEP-MIDDLE" in x for x in outputs), 10)
+
+    @unittest.skipUnless(
+        sys.platform == "linux" and "/wasm/" not in TNY, "Linux guardian"
+    )
+    def test_direct_shell_owned_check(self):
+        self.server.RequestHandlerClass = WorkingContextProvider
+        self.env.pop("TNY_TOOLS", None)
+        self.server.commands = [
+            ("terminal", {"command": "printf checked", "owned_check": True})
+        ]
+        self.ask()
+        output = self.server.requests[-1][0]["input"][-1]["output"]
+        if Path(f"/proc/self/task/{os.getpid()}/children").exists():
+            self.assertIn("owned cleanup: complete", output)
+            self.assertIn("checked", output)
+        else:
+            self.assertIn("owned cleanup: unconfirmed", output)
+            self.assertIn("exit: 125", output)
+            self.assertNotIn("checked", output)
+
+    @unittest.skipIf("/wasm/" in TNY, "native shell")
+    def test_shell_only_preserves_authority_and_leaves_no_ephemeral_log(self):
+        self.server.RequestHandlerClass = WorkingContextProvider
+        self.env.pop("TNY_TOOLS", None)
+        self.env.update(
+            OPENAI_API_KEY="fixture", OPENAI_BASE_URL=self.env["TNY_CODEX_BASE_URL"]
+        )
+        self.server.commands = [
+            ("run_code", {"code": "open('hidden', 'w').close()"}),
+            ("write_file", {"path": "hidden", "content": "wrong"}),
+            "printf '%09000dLAST' 0",
+            "tny memory set key should-not-persist",
+            "printf 'copy this into future sessions' > AGENTS.md",
+        ]
+        self.ask("--no-save", provider="openai")
+
+        def last_output(index):
+            body = self.server.requests[index][0]
+            return body.get("input", body.get("messages"))[-1]
+
+        for index in (1, 2):
+            self.assertIn("only terminal is exposed", json.dumps(last_output(index)))
+        self.assertFalse((self.ws / "hidden").exists())
+        self.assertIn("tny context read @", json.dumps(last_output(3)))
+        self.assertIn("ephemeral", json.dumps(last_output(4)))
+        self.assertFalse((self.home / ".tny/results").exists())
+        self.assertFalse((self.home / ".tny/memories.json").exists())
+        self.server.commands = ["tny memory set key reusable", "tny memory get key"]
+        self.server.requests.clear()
+        self.ask(provider="openai")
+        self.assertIn(
+            "copy this into future sessions", json.dumps(self.server.requests[0][0])
+        )
+        self.assertIn("reusable", json.dumps(last_output(2)))
+
+    @unittest.skipIf("/wasm/" in TNY, "native shell")
+    def test_agent_controls_working_context_on_both_wires(self):
+        self.server.RequestHandlerClass = WorkingContextProvider
+        self.env.pop("TNY_TOOLS", None)
+        self.env["TNY_ISOLATE"] = "1"
         settings = self.home / ".tny" / "settings.json"
         settings.parent.mkdir(exist_ok=True)
-        for wire, no_save in (
-            ("chat", False),
-            ("responses", False),
-            ("chat", True),
-            ("responses", True),
-        ):
-            with self.subTest(wire=wire, no_save=no_save):
-                self.server.requests.clear()
-                self.server.folded = self.server.recovered = False
-                settings.write_text(
-                    json.dumps(
-                        {
-                            "compat": {
-                                "base_url": self.env["TNY_CODEX_BASE_URL"],
-                                "api_key_env": "CHATGPT_ACCESS_TOKEN",
-                                "wire_api": wire,
+        for wire in ("chat", "responses"):
+            for saved in (True, False):
+                with self.subTest(wire=wire, saved=saved):
+                    self.server.requests.clear()
+                    settings.write_text(
+                        json.dumps(
+                            {
+                                "compat": {
+                                    "base_url": self.env["TNY_CODEX_BASE_URL"],
+                                    "api_key_env": "CHATGPT_ACCESS_TOKEN",
+                                    "wire_api": wire,
+                                }
                             }
-                        }
+                        )
                     )
-                )
-                self.ask(
-                    *(["--no-save"] if no_save else []),
-                    provider="compat",
-                    prompt="Preserve this exact goal and all constraints.",
-                )
-                self.assertTrue(self.server.folded)
-                self.assertTrue(self.server.recovered)
-                self.assertEqual(len(self.server.requests), 14)
-                bodies = [body for body, _ in self.server.requests]
-                prefixes = [
-                    body.get(
-                        "instructions", body.get("messages", [{}])[0].get("content")
+                    self.server.commands = [
+                        "echo 'echo reusable' > repeat.sh",
+                        "sh repeat.sh",
+                        *["printf '%03700dMIDDLE%03700d' 0 0"] * 10,
+                        "tny context list 0 reusable",
+                        "tny context compact 'retained €' 4,0",
+                        "tny context compact 'invalid' 99999",
+                        "tny context clear",
+                        "tny context read 0",
+                        "tny context fork 'independent' 0,4",
+                    ]
+                    result = self.ask(
+                        *([] if saved else ["--no-save"]),
+                        provider="compat",
+                        prompt="original goal",
                     )
-                    for body in bodies
-                ]
-                self.assertEqual(len(set(prefixes)), 1)
-                for body in bodies:
+                    bodies = [body for body, _ in self.server.requests]
+                    self.assertEqual(len(bodies), len(self.server.commands) + 1)
+                    self.assertEqual("input" in bodies[0], wire == "responses")
+                    for body in bodies:
+                        names = [t.get("function", t)["name"] for t in body["tools"]]
+                        self.assertEqual(names, ["terminal"])
+
+                    def items(i):
+                        return bodies[i].get("input", bodies[i].get("messages"))
+
+                    def outputs(i):
+                        return [
+                            x.get("output", x.get("content"))
+                            for x in items(i)
+                            if x.get("role") == "tool"
+                            or x.get("type") == "function_call_output"
+                        ]
+
+                    self.assertIn("tny context compact", json.dumps(bodies[0]))
+                    self.assertEqual(sum("MIDDLE" in o for o in outputs(12)), 10)
+                    self.assertIn('"index":4', outputs(13)[-1])
+                    self.assertEqual(len(outputs(14)), 2)
+                    self.assertIn("reusable", outputs(14)[0])
+                    self.assertNotIn("MIDDLE", json.dumps(bodies[14]))
+                    self.assertIn("original goal", json.dumps(bodies[14]))
                     self.assertIn(
-                        "Preserve this exact goal and all constraints.",
-                        json.dumps(body),
+                        {"role": "assistant", "content": "retained €"}, items(14)
                     )
-
-                # The older folded output is byte-stable on subsequent POSTs.
-                def first_output(body):
-                    return next(
-                        (
-                            item.get("content", item.get("output"))
-                            for item in body.get("messages", body.get("input", []))
-                            if item.get("role") == "tool"
-                            or item.get("type") == "function_call_output"
-                        ),
-                        "",
+                    self.assertIn("error:", outputs(15)[-1])
+                    self.assertIn("original goal", json.dumps(bodies[15]))
+                    self.assertNotIn("original goal", json.dumps(bodies[16]))
+                    self.assertNotIn("retained", json.dumps(bodies[16]))
+                    self.assertEqual(len(outputs(16)), 1)
+                    self.assertIn("original goal", outputs(17)[-1])
+                    if not saved:
+                        self.assertIn("requires a saved session", outputs(18)[-1])
+                        continue
+                    child = outputs(18)[-1].split()[-1]
+                    self.assertRegex(child, "^[0-9a-f]{16}$")
+                    self.server.commands = []
+                    self.ask("--resume", child, provider="compat", prompt="child turn")
+                    self.ask(
+                        "--resume",
+                        result["session_id"],
+                        provider="compat",
+                        prompt="parent turn",
                     )
-
-                folded = [
-                    first_output(body)
-                    for body in bodies
-                    if "transcript:" in first_output(body)
-                ]
-                self.assertGreater(len(folded), 1)
-                self.assertEqual(len(set(folded)), 1)
+                    child_body, parent_body = [
+                        json.dumps(b) for b, _ in self.server.requests[-2:]
+                    ]
+                    self.assertIn("independent", child_body)
+                    self.assertIn("reusable", child_body)
+                    self.assertNotIn("MIDDLE", child_body)
+                    self.assertNotIn("context cleared", child_body)
+                    self.assertIn("context cleared", parent_body)
+                    self.assertNotIn("child turn", parent_body)
+                    self.assertNotIn("MIDDLE", parent_body)
 
     def test_compatible_provider_has_no_cache_extensions(self):
         self.env["OPENAI_API_KEY"] = "fixture"

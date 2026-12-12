@@ -344,12 +344,6 @@ tny_tool_registration *custom_tools_find(custom_tool_registry *registry, const c
             if (item->active && item->name == name) return item.get();
     return nullptr;
 }
-const char *custom_tool_name(const tny_tool_registration *item) {
-    return item ? item->name.c_str() : nullptr;
-}
-const char *custom_tool_description(const tny_tool_registration *item) {
-    return item ? item->description.c_str() : nullptr;
-}
 const char *custom_tool_schema(const tny_tool_registration *item) {
     return item ? item->schema.c_str() : nullptr;
 }
@@ -360,13 +354,6 @@ uint64_t custom_tool_argument_limit(const tny_tool_registration *item) {
     return item ? item->max_argument_bytes : 0;
 }
 
-bool custom_tools_visit(custom_tool_registry *registry, custom_tools_visit_fn visit, void *ud) {
-    if (!registry || !visit) return false;
-    guard locked(registry->state->lock);
-    for (const auto &item : registry->state->registrations)
-        if (item->active && !visit(item.get(), ud)) return false;
-    return true;
-}
 char *custom_tools_schema_json(custom_tool_registry *registry) {
     buf_t out;
     buf_init(&out);

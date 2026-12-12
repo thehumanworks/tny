@@ -1024,7 +1024,7 @@ TEST continuation_trails_partial_then_user_turn(void) {
     ASSERT(strstr(nudge, "do not repeat"));
 
     /* the responses wire translates the pair into two message items in order */
-    char *input = tny_openai_responses_input_with_summary(msgs, NULL);
+    char *input = tny_openai_responses_input(msgs, false);
     ASSERT(input);
     yyjson_doc *doc = jparse(input, strlen(input));
     ASSERT(doc);
@@ -2601,26 +2601,27 @@ TEST plan_input_uses_developer_role(void) {
     yyjson_mut_doc *view = yyjson_mut_doc_new(NULL);
     yyjson_mut_val *msgs = yyjson_mut_arr(view);
     yyjson_mut_doc_set_root(view, msgs);
-    const char *roles[] = {"system", "user"}, *texts[] = {"be brief", "hi"};
-    for (int i = 0; i < 2; i++) {
+    const char *roles[] = {"assistant", "system", "user"},
+               *texts[] = {"earlier: x", "be brief", "hi"};
+    for (int i = 0; i < 3; i++) {
         yyjson_mut_val *m = yyjson_mut_obj(view);
         yyjson_mut_obj_add_str(view, m, "role", roles[i]);
         yyjson_mut_obj_add_str(view, m, "content", texts[i]);
         yyjson_mut_arr_add_val(msgs, m);
     }
-    char *plan = tny_openai_responses_input_developer(msgs, "earlier: x");
-    char *key = tny_openai_responses_input_with_summary(msgs, "earlier: x");
+    char *plan = tny_openai_responses_input(msgs, true);
+    char *key = tny_openai_responses_input(msgs, false);
     ASSERT(plan && key);
     yyjson_doc *pd = jparse(plan, strlen(plan)), *kd = jparse(key, strlen(key));
     yyjson_val *pi = yyjson_doc_get_root(pd), *ki = yyjson_doc_get_root(kd);
     ASSERT_EQ(3, (int)yyjson_arr_size(pi));
     ASSERT_EQ(3, (int)yyjson_arr_size(ki));
     /* the plan route rejects role:system items; the key route keeps them */
-    ASSERT_STR_EQ("developer", jget_str(yyjson_arr_get(pi, 0), "role"));
+    ASSERT_STR_EQ("assistant", jget_str(yyjson_arr_get(pi, 0), "role"));
     ASSERT_STR_EQ("developer", jget_str(yyjson_arr_get(pi, 1), "role"));
     ASSERT_STR_EQ("be brief", jget_str(yyjson_arr_get(pi, 1), "content"));
     ASSERT_STR_EQ("user", jget_str(yyjson_arr_get(pi, 2), "role"));
-    ASSERT_STR_EQ("system", jget_str(yyjson_arr_get(ki, 0), "role"));
+    ASSERT_STR_EQ("assistant", jget_str(yyjson_arr_get(ki, 0), "role"));
     ASSERT_STR_EQ("system", jget_str(yyjson_arr_get(ki, 1), "role"));
     ASSERT(strstr(jget_str(yyjson_arr_get(pi, 0), "content"), "earlier: x"));
     ASSERT_FALSE(strstr(plan, "\"system\""));

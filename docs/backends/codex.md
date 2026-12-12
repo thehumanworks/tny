@@ -170,10 +170,10 @@ shadowing user profile, see below).
 
 ## Native web search
 
-Builtin ChatGPT Responses requests expose only `run_code`, like other native
-profiles. Code calls the shared `web_search` operation; provider-hosted search
-is not an alternate execution path. Unsolicited hosted search is rejected and
-historical hosted search items are not replayed to the provider.
+The default shell profile uses `tny web search QUERY`. With `TNY_TOOLS=all`,
+Python cells can call the same service through `web_search`. The harness
+rejects unsolicited provider-hosted searches and omits historical hosted
+search items from subsequent requests.
 Explicit `web_search_command` or `web_search_url` settings retain priority.
 **The Codex login powers search independently of the conversation provider.**
 `tny web search QUERY` uses that same independent service with Codex selected.

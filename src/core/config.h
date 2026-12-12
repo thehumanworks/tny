@@ -47,6 +47,7 @@ typedef enum {
     TNY_TOOLS_ALL = 0,
     TNY_TOOLS_TERMINAL_EDIT,
     TNY_TOOLS_TERMINAL,
+    TNY_TOOLS_SHELL, /* direct terminal only */
 } tny_tool_profile;
 
 typedef struct tny_ctx {
@@ -65,6 +66,7 @@ typedef struct tny_ctx {
                            * saved models */
     tny_perm_mode perm_mode;
     tny_tool_profile tool_profile; /* native-loop built-ins advertised/accepted */
+    bool use_shell_default;        /* only for native HTTP turns without an explicit profile */
     bool json_out;
     bool no_save;
     bool no_color;            /* --no-color | --color=never: no SGR at all */
@@ -188,10 +190,9 @@ typedef struct tny_ctx {
 /* Load settings + env + repo config for the given --cwd (NULL = getcwd).
  * Cheap: two small file reads, no network, no backend spawn. */
 tny_ctx *tny_ctx_load(const char *cwd_flag);
-/* Internal durable-child load: settings and authority resolve normally, but
- * ambient project instructions are not read before a private snapshot is
- * restored by the CLI child-init seam. */
-tny_ctx *tny_ctx_load_child(const char *cwd_flag);
+/* Native turns and standalone services have different tool defaults.
+ * Durable children skip ambient instructions before restoring their snapshot. */
+tny_ctx *tny_ctx_load_cli(const char *cwd_flag, bool collect_instructions, bool native_turn);
 /* Deterministic embedding context: no settings, repo config, or environment
  * provider/authority loading. Caller supplies an existing workspace and an
  * explicit state directory. Defaults to ask mode and the OpenAI backend. */

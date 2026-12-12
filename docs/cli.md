@@ -123,10 +123,10 @@ With the openai Sign in with ChatGPT login, `tny status` prints
 See [subscription usage](backends/codex.md#subscription-usage-status-tny-status)
 for the endpoint, JSON fields, and unavailable-data behavior.
 
-`TNY_TOOLS=all|terminal+edit|terminal` overrides the `tools` user setting for
-the native OpenAI-compatible loop. `all` is the unchanged default; the shell
-profiles reduce both advertised and accepted built-ins as documented in
-[Tools, MCP, skills, subagents](features/mcp-and-skills.md#native-tool-profiles).
+`TNY_TOOLS=shell|all|terminal+edit|terminal` overrides the `tools` user setting.
+Native HTTP turns default to `shell`, the single direct `terminal` tool.
+See [working context](features/sessions.md#working-context) for agent commands
+and [profiles](features/mcp-and-skills.md#native-tool-profiles) for code mode.
 `tny status` and `tny doctor` print the effective `tools` profile and expose it
 as the JSON string field `"tools"`. libtny and wasm keep `all`; an
 explicit profile ignored by wasm emits one status line.
@@ -1081,8 +1081,8 @@ Code cells (`run_code`) and the tool host run on the user's own python3
 path, or a command looked up on `PATH`); `TNY_PYTHON=off` (or `0`, `none`,
 `false`) means none. Otherwise tny uses the first `python3` on `PATH`, keeping a
 virtual environment's interpreter as is. Cells need Python 3.8 or newer, tool
-extensions 3.10 or newer. With no usable interpreter the model gets the native
-tools directly instead of `run_code`; `tny doctor` says which applies.
+extensions 3.10 or newer. Code profiles fall back to native tools without a usable interpreter.
+The default `shell` profile always uses the terminal directly.
 
 ## Background one-shots (`tny ask -B`)
 

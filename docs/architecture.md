@@ -11,12 +11,10 @@ login/refresh path. Tokens are not interchangeable between these profiles.
 ```text
 CLI / TUI / C ABI / Python / Node SDKs
                 |
-       runtime + sessions + tool authority
-          |                        |
- native HTTP + SSE             run_code RPC
-          |                        |
- gateways / providers     fresh execution server
-                            tools + MCP -> host-authorized Python cell
+       runtime + session writer
+         |                 |
+  native HTTP + SSE     terminal -> host shell or session operation
+                        optional run_code -> execution server -> Python
 ```
 
 The event vocabulary remains `text_delta`, `thinking`, `tool_start`, `tool_end`,
@@ -34,9 +32,16 @@ supersedes the older adapter admission and direct registry exposure.
 version pin with stable SemVer >= 0.75.1 while retaining exact identity and ACP
 protocol checks on every connection, including resume.
 
-## Execution server
+## Native shell and working context
 
-Agent tools use the singleton `run_code` surface on both HTTP wires and ACP
+Native HTTP turns default to `shell`. The writer runs admitted terminal calls,
+including [context commands](features/sessions.md#working-context). A selection
+stores indices into the original transcript. Both wires use one repaired view.
+See [ADR 0223](adr/0223-agent-context.md).
+
+## Optional execution server
+
+Code profiles use the singleton `run_code` surface on both HTTP wires and ACP
 whenever the user's python3 (3.8 or newer: `TNY_PYTHON`, else the first
 `python3` on `PATH`) can run cells; otherwise the native tool catalog is
 model-facing directly ([ADR 0222](adr/0222-host-python3-code-cells.md)).
@@ -94,7 +99,7 @@ its workspace or provider context changes.
 ## Process rules
 
 - One tny process, one primary workspace (`cwd` unless `--cwd`).
-- **Turns run in a detached session runner** ([ADR 0053](adr/0053-forked-turn-isolation.md), [ADR 0166](adr/0166-global-sessions-and-immediate-backgrounding.md)): on native builds, `ask` and the TUI spawn a fresh executable in a detached process session. The runner owns the backend, engine and every `session.json` write, streaming normalized events over `<session>/sock` (NDJSON). Execution children own nested tools and their MCP clients; state changes return to the runner for persistence. A caller crash or SIGKILL detaches the turn. Explicit interrupts, foreground TUI exit and foreground terminal hangup stop it, with a verified process kill if cancellation stalls ([ADR 0081](adr/0081-reliable-session-interruption.md)). Caller-side macOS TLS initialization does not disable isolation. wasm, `--ephemeral`, and `TNY_ISOLATE=0` keep the turn in-process; supported native tools still require execution children. Library-hosted model tools fail closed unless explicitly configured with the native ABI 1.5 worker (ADR 0215).
+- **Turns run in a detached session runner** ([ADR 0053](adr/0053-forked-turn-isolation.md), [ADR 0166](adr/0166-global-sessions-and-immediate-backgrounding.md)): on native builds, `ask` and the TUI spawn a fresh executable in a detached process session. The runner owns the backend, engine and every `session.json` write, streaming normalized events over `<session>/sock` (NDJSON). Execution children own nested tools and their MCP clients; state changes return to the runner for persistence. A caller crash or SIGKILL detaches the turn. Explicit interrupts, foreground TUI exit and foreground terminal hangup stop it, with a verified process kill if cancellation stalls ([ADR 0081](adr/0081-reliable-session-interruption.md)). Caller-side macOS TLS initialization does not disable isolation. wasm, `--ephemeral`, and `TNY_ISOLATE=0` keep the turn in-process; Python cells still require execution children. Library-hosted model tools fail closed unless explicitly configured with the native ABI 1.5 worker (ADR 0215).
 - Always have a RAII-style shutdown path: cancel turn → close stream → release resources.
 - Never log bearer tokens, `.env` values.
 

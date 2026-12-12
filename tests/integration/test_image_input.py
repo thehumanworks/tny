@@ -126,6 +126,7 @@ class ImageInputTests(unittest.TestCase):
             "OPENAI_API_KEY": "fixture-openai-key",
             "OPENAI_WIRE_API": "chat",
             "TNY_ISOLATE": "0",
+            "TNY_TOOLS": "all",
         }
 
     def tearDown(self):

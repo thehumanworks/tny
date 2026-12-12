@@ -38,7 +38,7 @@ typedef struct {
     bool ephemeral;         /* --ephemeral | --no-save */
     bool agents_dashboard;  /* tny agents entry; no prewarm */
     const char *agents_run; /* --run ID: job-backed DAG task tree, status only */
-    bool standalone_web;    /* web/tool service entry; no conversation-provider resolution */
+    bool standalone_tools;  /* headless tool service, provider optional */
     bool resume_picker;     /* -r */
     bool resume_last;       /* -c / --continue */
     const char *resume;     /* --resume value */

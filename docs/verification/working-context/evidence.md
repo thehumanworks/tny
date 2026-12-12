@@ -1,6 +1,6 @@
 # Recoverable working context evidence
 
-Scope: ADR 0192. No live provider credentials or inference used.
+Historical measurements for ADR 0192. [ADR 0223](../../adr/0223-agent-context.md) replaces this policy and describes current verification.
 
 ## Reproducible local evidence
 

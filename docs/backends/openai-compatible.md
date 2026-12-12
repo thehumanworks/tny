@@ -421,9 +421,9 @@ wasm: same source, same header; the gateway's CORS policy must allow it.
 
 ## Agent loop
 
-1. Assemble messages: tny preamble + `AGENTS.md` chain + skill catalog (names only) + bounded history. Over `--ssh` the chain is `$HOME/.tny/` then the remote cwd ([ADR 0040](../adr/0040-ssh-agents-md.md)).
-2. POST with exactly the `run_code` schema. Nested discovery returns the permitted builtin/MCP catalog.
-3. Reject direct provider tool names other than `run_code`. Start a fresh bounded execution server for each code cell. For nested calls, run `pre_tool_use` before validation, fold rewrite/deny, schema-validate and permission-check the effective call, resolve a real outstanding permission, execute admitted calls serially in stable provider order, run success/failure and batch hooks, then persist the effective `role: tool` messages. Original/effective values stay separately attributed in the top-level extension audit. `read_image` then injects a **user** message with `image_url` data-URL parts (providers reject image parts on `role: tool`; [ADR 0008](../adr/0008-native-loop-images.md)) → POST again.
+1. Assemble messages: tny preamble + `AGENTS.md` chain + skill catalog + the selected transcript view. Over `--ssh` the chain is `$HOME/.tny/` then the remote cwd ([ADR 0040](../adr/0040-ssh-agents-md.md)).
+2. Advertise only `terminal` in the default native shell profile. Other [profiles](../features/mcp-and-skills.md#native-tool-profiles) can use `run_code` with nested tools.
+3. Reject unadvertised provider calls. Validate and authorize calls, execute in order, persist the results and build the next request from the [current view](../features/sessions.md#working-context).
 4. Stop on final text, cancel, permission deny, or the optional step limit (unlimited by default; `--max-steps` / `/max-steps` / `.tny.json` `"steps"` set a cap — [ADR 0024](../adr/0024-unlimited-steps-default.md)).
 
 Native HTTP and the verified ACP bridge use [features/permissions.md](../features/permissions.md) and [features/mcp-and-skills.md](../features/mcp-and-skills.md) as the execution engine.

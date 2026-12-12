@@ -21,9 +21,15 @@ See [image preview](../images.md#explicit-conversation-preview-adr-0097).
 
 Native loop only, unless noted.
 
-## Code-only agent interface
+## Agent interface
 
-When the user's python3 (3.8 or newer) can run cells, agents receive exactly
+The native HTTP default exposes only `terminal` and runs shell commands
+without Python. The agent can [select its working context](sessions.md#working-context)
+through this same tool.
+
+### Optional code mode
+
+In the other profiles, when the user's python3 (3.8 or newer) can run cells, agents receive exactly
 `run_code({code, timeout_ms?, reason?})`; without one they receive the native
 tools directly ([ADR 0222](../adr/0222-host-python3-code-cells.md)). A Python script
 (timeout 600 s by default, up to 600 s) composes the tools below through
@@ -159,13 +165,14 @@ The user setting `tools` and higher-precedence `TNY_TOOLS` select what the
 native OpenAI-compatible loop both advertises and accepts ([ADR
 0062](../adr/0062-native-tool-profiles-advertise-and-enforce.md)):
 
-| Profile | Advertised built-ins |
+| Profile | Available tools (nested under Python in code mode) |
 | --- | --- |
-| `all` (default) | The complete table above |
+| `shell` (default) | Direct `terminal` only, including the session commands above |
+| `all` | The complete table above |
 | `terminal+edit` | `terminal`, `edit_file`, `read_image`; also `ask_user_question` in an interactive session |
 | `terminal` | `terminal`, plus `read_image` because pixels cannot ride terminal stdout (ADR 0008) |
 
-libtny custom tools are appended in every profile. Shell profiles hide the MCP
+ACP keeps its existing default catalog. libtny retains its custom tool registry. Shell profiles hide the MCP
 meta-tools and use `tny mcp call SERVER/TOOL`; replaying or directly requesting
 any hidden built-in, including `mcp_select_tool`, returns `unknown tool` before
 dispatch. The one exception is `subagent`, which answers with its stable
@@ -173,19 +180,14 @@ dispatch. The one exception is `subagent`, which answers with its stable
 ([Subagents](#subagents)). libtny and wasm keep `all`. wasm retains the existing
 clean error for `terminal`; profiles do not add a browser shell.
 
-Foreground terminal results in either shell profile begin with `exit:`,
+Foreground terminal results in shell profiles begin with `exit:`,
 `bytes:`, and `cwd:`. The preview is capped at the smaller of the configured
 tool-result limit and 8 KiB. A truncated result adds `full: PATH`; the `0600`
 file contains output from byte zero and lives under the session's `results/`
-directory, or `~/.tny/results/` without a session. Collection has a 64 MiB
-hard cap. The `all` profile keeps the existing result shape and
-`read_tool_result` handles.
-
-Which profile should be the default is a measured question, not a taste
-question: `tests/bench/bench_tools.py` runs all three arms over a frozen task
-set and the numbers are recorded in the Measurement section of [ADR
-0057](../adr/0057-shell-first-native-loop.md). See
-[ci.md](../ci.md#benchmarks) for how to run it.
+directory. SSH sessions return a handle for this local file. Ephemeral sessions keep the bytes in memory. Use
+`tny context read @HANDLE [BYTE_OFFSET]` to read it. Retention is capped at
+64 MiB per saved result or 1 MiB across ephemeral session captures.
+The `all` profile keeps its existing result shape and `read_tool_result` handles.
 
 `memory` writes `~/.tny/memories.json` only when asked. Do not inject it into every prompt. In [ephemeral mode](../adr/0020-ephemeral-sessions.md), `memory set` is rejected so a conversation cannot create durable user memory; `get` and `list` may still read existing memories.
 
@@ -255,7 +257,7 @@ recogniser.
 `terminal` with `background: true` returns JSON with an opaque `task_id`, a
 `log` path and a `collect` call. Use `terminal` with `{"task_id":"…"}` to
 inspect, or `{"task_id":"…","wait_s":30}` to wait (0–600 seconds). Do not
-combine a task ID with a command. All three tool profiles use the same JSON;
+combine a task ID with a command. All tool profiles use the same JSON;
 a launch result is not an `exit: 0` claim about the command.
 
 Only `completed` with `exit_code: 0` proves success. Nonzero exits are `failed`;
@@ -277,10 +279,8 @@ retention and loss semantics. Foreground timeout/cancellation is unchanged.
 
 ### Web search providers
 
-Every native provider uses `web_search` as a nested code operation. The
-conversation request advertises only `run_code`; unsolicited provider-hosted
-search is rejected. The nested operation uses a separate Codex search-only
-request whenever a Codex/ChatGPT login exists.
+The shell exposes `tny web search`. Code mode provides `web_search`.
+Both use a separate Codex search-only request whenever a Codex/ChatGPT login exists.
 The active model, its credentials, transcript and project instructions are not
 sent to the search service. Only absence of that login selects DuckDuckGo; API-key-only
 Codex auth is not a subscription login. Invalid/failed logged-in search reports an
@@ -378,7 +378,7 @@ Calls within one cell share its MCP connections. Connections close when that
 cell ends; stateful MCP workflows must keep dependent calls in the same cell.
 Cross-cell transport/session continuity is not preserved in this implementation.
 
-The provider function array contains only `run_code`. MCP discovery and calls
+In code mode the provider function array contains only `run_code`. MCP discovery and calls
 remain nested operations (`mcp_search_tools`, `mcp_select_tool`, `mcp_features`);
 full MCP schemas are not promoted into provider function entries. The permission
 identity remains `mcp:server/tool`.

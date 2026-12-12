@@ -12,7 +12,7 @@
 #include <string.h>
 
 tny_ctx *cli_make_ctx(const cli_globals *g) {
-    tny_ctx *ctx = g->child_context ? tny_ctx_load_child(g->cwd) : tny_ctx_load(g->cwd);
+    tny_ctx *ctx = tny_ctx_load_cli(g->cwd, !g->child_context, !g->standalone_tools);
     if (!ctx) return NULL;
 
     if (g->child_context) {
@@ -151,7 +151,7 @@ tny_ctx *cli_make_ctx(const cli_globals *g) {
     /* Dashboard entry applies local controls without starting or selecting
      * an unrelated provider. Selection resolves the stored row lazily. */
     if (g->agents_dashboard) return ctx;
-    if (g->standalone_web) {
+    if (g->standalone_tools && !g->backend) {
         /* This service owns native tools even when no conversation provider
          * is selected. SSH setup must not depend on that unrelated choice. */
         ctx->backend = TNY_BK_OPENAI;

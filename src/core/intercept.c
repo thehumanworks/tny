@@ -739,6 +739,18 @@ static tny_intercept *parse_verb(tools_env *env, const tny_words *w, const buf_t
         }
     }
     const char *verb = argv[i++];
+    if (strcmp(verb, "context") == 0) {
+        tny_intercept *ic = ic_new(TNY_INTERCEPT_CONTEXT, "terminal");
+        if (!ic) return NULL;
+        ic->action = xstrdup(payload || argc - i > 3 || i == argc ? "" : argv[i]);
+        if (i + 1 < argc) ic->target = xstrdup(argv[i + 1]);
+        if (i + 2 < argc) ic->value = xstrdup(argv[i + 2]);
+        if (!ic->action || (i + 1 < argc && !ic->target) || (i + 2 < argc && !ic->value)) {
+            tny_intercept_free(ic);
+            return NULL;
+        }
+        return ic_label(ic, "tny context %s", ic->action);
+    }
     if (strcmp(verb, "web") == 0) return parse_web(argv, argc, i, json);
     if (strcmp(verb, "edit") == 0) return parse_edit(env, argv, argc, i, json);
     if (strcmp(verb, "mcp") == 0) return parse_mcp(argv, argc, i, json);
@@ -786,6 +798,7 @@ tny_intercept *tny_intercept_parse(tools_env *env, const char *command) {
     }
 
     tny_intercept *ic = ok ? parse_verb(env, verb_words, has_payload ? &payload : NULL) : NULL;
+    if (ic && ic->kind == TNY_INTERCEPT_CONTEXT) ic->detail = xstrdup(command);
     if (ic && has_payload) {
         ic->stdin_len = payload.len;
         ic->stdin_data = buf_detach(&payload);
@@ -1193,9 +1206,98 @@ static char *exec_web(tools_env *env, const tny_intercept *ic) {
     return result ? result : tool_err("web operation failed");
 }
 
+static char *context_read(tny_session_state *s, const char *arg, const char *extra, buf_t *out) {
+    if (extra && (!*extra || strspn(extra, "0123456789") != strlen(extra)))
+        return tool_err("invalid byte offset");
+    size_t offset = extra ? strtoul(extra, NULL, 10) : 0;
+    if (!arg || !*arg) return tool_err("use tny context read INDEX [BYTE_OFFSET]");
+    size_t limit = s->ctx->max_tool_result_bytes / 2;
+    if (limit < 32) return tool_err("tool result budget too small for context reads");
+    if (limit > 16384) limit = 16384;
+    size_t len = 0;
+    char *data;
+    size_t start = 0;
+    if (*arg == '@') {
+        data = session_read_result(s, arg + 1, offset, limit + 1, &len);
+    } else {
+        if (strspn(arg, "0123456789") != strlen(arg)) return tool_err("invalid index");
+        size_t index = strtoul(arg, NULL, 10);
+        yyjson_mut_val *m = yyjson_mut_arr_get(session_messages(s), index);
+        data = m ? jwrite_mut_val(m) : NULL;
+        if (data) {
+            len = strlen(data);
+            if (offset > len) {
+                free(data);
+                return tool_err("invalid byte offset");
+            }
+            len -= offset;
+            start = offset;
+        }
+    }
+    if (!data) return tool_err("unknown message or result");
+    const char *bytes = data + start;
+    size_t end = len > limit ? limit : len;
+    while (end && end < len && ((unsigned char)bytes[end] & 0xc0) == 0x80) end--;
+    if (!end && len) end = limit;
+    if (utf8_valid_bytes(bytes, end)) buf_append(out, bytes, end);
+    else {
+        buf_appends(out, "base64: ");
+        b64_encode((const uint8_t *)bytes, end, out);
+    }
+    if (end < len) buf_appendf(out, "\n[next offset %zu]", offset + end);
+    free(data);
+    return NULL;
+}
+
+/* These verbs require the live transcript owner. Keep the current call
+ * and its receipt together, and never hide a sibling call's effects. */
+static char *exec_context(tools_env *env, const tny_intercept *ic) {
+    tny_session_state *s = env->session;
+    if (!s || env->ctx->backend != TNY_BK_OPENAI ||
+        (s->execution_snapshot &&
+         !(ic->target && ic->target[0] == '@' && strcmp(ic->action, "read") == 0)))
+        return tool_err("context requires the native shell session");
+    const char *action = ic->action;
+    const char *arg = ic->target;
+    const char *extra = ic->value;
+    buf_t out, err;
+    buf_init(&out);
+    buf_init(&err);
+    if (strcmp(action, "list") == 0) {
+        if (arg && (!*arg || strspn(arg, "0123456789") != strlen(arg)))
+            return tool_err("use tny context list [START [QUERY]]");
+        size_t index = arg ? strtoul(arg, NULL, 10) : 0;
+        char *hits = session_search_transcript(s, extra ? extra : "", index, 16);
+        if (!hits) return tool_err("cannot search transcript (query limit 256 bytes)");
+        buf_appends(&out, hits);
+        free(hits);
+    } else if (strcmp(action, "read") == 0) {
+        char *error = context_read(s, arg, extra, &out);
+        if (error) return error;
+    } else {
+        bool fork_view = strcmp(action, "fork") == 0;
+        bool clear = strcmp(action, "clear") == 0;
+        if (clear ? arg != NULL : (!arg || (!fork_view && strcmp(action, "compact") != 0)))
+            return tool_err("use context clear or context compact|fork 'SUMMARY' [0,2,...]");
+        if (fork_view && s->ctx->no_save) return tool_err("fork requires a saved session");
+        yyjson_mut_val *messages = session_messages(s);
+        yyjson_mut_val *last = yyjson_mut_arr_get_last(messages);
+        if (yyjson_mut_arr_size(yyjson_mut_obj_get(last, "tool_calls")) != 1)
+            return tool_err("send context changes as a single terminal call");
+        char id[17];
+        if (session_select(s, yyjson_mut_arr_size(messages) - 1, arg, extra,
+                           fork_view ? id : NULL) < 0)
+            return tool_err("context change failed; check prior indices with tny context list");
+        if (fork_view) buf_appendf(&out, "forked session %s", id);
+        else buf_appends(&out, clear ? "context cleared" : "context compacted");
+    }
+    return ic_result(env, 0, &out, &err);
+}
+
 char *tny_intercept_execute(tools_env *env, const tny_intercept *ic) {
     if (!env || !ic) return NULL;
     switch (ic->kind) {
+    case TNY_INTERCEPT_CONTEXT: return exec_context(env, ic);
     case TNY_INTERCEPT_JOBS: return exec_jobs(env, ic);
     case TNY_INTERCEPT_TASK_WORKSPACE: {
         buf_t out, err;

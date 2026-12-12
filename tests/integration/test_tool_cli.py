@@ -66,6 +66,11 @@ class ToolCliTest(unittest.TestCase):
             "skill",
         ):
             self.assertIn(name, names)
+        explicit = self.tny("--provider", "openai", "tool", "list", "--json")
+        self.assertEqual(0, explicit.returncode, explicit.stderr)
+        self.assertIn(
+            "read_file", [t["function"]["name"] for t in json.loads(explicit.stdout)]
+        )
         # Turn-bound tools are not offered outside a turn.
         for name in ("read_image", "ask_user_question", "read_tool_result"):
             self.assertNotIn(name, names)

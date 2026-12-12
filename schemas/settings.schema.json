@@ -79,11 +79,12 @@
     },
     "tools": {
       "enum": [
+        "shell",
         "all",
         "terminal+edit",
         "terminal"
       ],
-      "default": "all",
+      "default": "shell",
       "description": "Built-in tool profile for the native OpenAI-compatible loop. Environment TNY_TOOLS wins. Ignored by libtny, wasm."
     },
     "last_provider": {

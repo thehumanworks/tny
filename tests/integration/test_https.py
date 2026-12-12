@@ -250,6 +250,7 @@ def main():
                 OPENAI_BASE_URL=f"https://127.0.0.1:{port}/v1",
                 OPENAI_API_KEY="test-key-not-real",
                 SSL_CERT_FILE=cert,
+                TNY_TOOLS="all",
             )
             env.pop("SSL_CERT_DIR", None)
             # A Nix-built OpenSSL reads NIX_SSL_CERT_FILE in preference to

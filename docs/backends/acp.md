@@ -63,7 +63,7 @@ Reasoning effort is selectable only when the agent advertises a compatible
 
 ## Tools and policy
 
-The bridge exposes the same singleton `run_code` schema as native HTTP.
+The bridge exposes `run_code` using the native Python profile’s schema.
 Bounded Python discovers and calls the filtered native catalog through
 `tools.list`, `tools.describe` and `tools.call`. Direct MCP calls to native tool
 names are rejected. Nested operations retain prepared validation, permissions,

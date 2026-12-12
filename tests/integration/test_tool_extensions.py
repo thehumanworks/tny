@@ -112,6 +112,7 @@ class ToolExtensionsTest(unittest.TestCase):
             if key.endswith("_API_KEY") or key.endswith("_BASE_URL"):
                 del self.env[key]
         self.env["HOME"] = str(self.home)
+        self.env["TNY_TOOLS"] = "all"
         self.marker = base / "imports.log"
         self.env["TNY_TEST_IMPORT_MARKER"] = str(self.marker)
         self.write(self.global_dir, "call_advisor.py", ADVISOR)

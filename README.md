@@ -1,12 +1,8 @@
 # tny
 
-A C11 coding-agent harness for agents, built by agents, focused on the
-agent: an interactive TUI shell and a noninteractive-first CLI that drive
-native OpenAI-compatible HTTP profiles and optional verified Claude ACP through
-one normalized event loop. User
-constraints and tasks are the goal. Keep it fast, portable and small
-through measurement; there is no binary-size ceiling
-([ADR 0150](docs/adr/0150-agent-first-harness-and-measured-footprint.md)).
+tny is a C11 and C++20 agent harness with a CLI and an interactive terminal.
+The native HTTP loop gives the agent one tool, `terminal`. Commands run as your
+OS user by default. Use `--permission-mode ask` for approvals.
 
 ```text
 tny                          # interactive shell (lazy backend, ~4 ms first paint)
@@ -14,7 +10,6 @@ tny --ephemeral              # multi-turn shell with no local conversation store
 tny ask --json "fix the failing test"
 tny ask --ephemeral "review this without saving the session"
 tny --task review ask "inspect the current diff"
-tny acp                      # serve tny's native loop to any ACP client
 ```
 
 Task presets (`--task NAME`) configure a native task independently of the HTTP provider.
@@ -24,16 +19,28 @@ Sign in with ChatGPT flow uses the public Responses API. Legacy Codex credential
 no longer silently choose the old provider; explicit legacy selections remain
 compatible. See [migration and credential boundaries](docs/backends/openai-chatgpt.md).
 
-Tool extensions are plain Python modules with `@tny.tool` functions. Agents call
-them from code mode (`tools.call("jira.projects.list", ...)`), people run them as
-CLI commands (`tny jira projects list`), and `tny mcp serve` exposes them to other
-harnesses; see the [tool extension guide](docs/extensions.md).
-Code mode and tool extensions run on your own `python3` (or `TNY_PYTHON`), with
-your environment and installed packages; tny embeds no interpreter. Without a
-usable python3, agents call the native tools directly
-([ADR 0222](docs/adr/0222-host-python3-code-cells.md)).
-Agents changing the harness can start with the [development map](docs/development-map.md)
-and its targeted checks rather than traversing the entire codebase.
+## The agent chooses what to carry forward
+
+The agent can save scripts in the workspace, keep notes with `tny memory`
+and edit `AGENTS.md` for future sessions. Within a turn it can issue these
+standalone commands through `terminal`.
+
+```sh
+tny context list
+tny context read 4
+tny context compact 'Build fixed. Verify the migration.' 0,4
+tny context fork 'Investigate the flaky test separately.' 0,7
+tny context clear
+```
+
+Compaction changes the next request. The originals stay searchable, even
+after a clear. A fork returns a new session ID for `tny ask --resume ID`.
+There is no automatic compaction. See [working context](docs/features/sessions.md#working-context)
+for the exact semantics.
+
+For Python cells and the nested tool catalog, set `TNY_TOOLS=all`.
+[Tool extensions](docs/extensions.md) use the host Python interpreter.
+Start with the [development map](docs/development-map.md) to change tny.
 
 ## Ephemeral sessions
 
@@ -43,61 +50,15 @@ remains an alias.
 
 The session stays multi-turn in memory while the process runs, but tny does not
 write session JSON, recovery checkpoints, large tool-result blobs, or TUI
-prompt history. Saved-session resume/import paths are disabled. Codex also
-receives its native `thread/start` `ephemeral:true` flag; the OpenAI Responses
-wire uses `store:false`. Other host agents can still apply their own remote
-retention policy. See [ADR 0020](docs/adr/0020-ephemeral-sessions.md).
+prompt history. Shell commands still have their normal effects. Remote
+providers may retain data under their own policies.
 
 ## Backends
 
-| Profile | Transport | Provider process |
-| --- | --- | --- |
-| `openai` (default) | OpenAI-compatible `/v1/chat/completions`, SSE streaming, native tool loop | none — tny owns tools/MCP/skills/permissions |
-| `codex` | ChatGPT Responses backend (`chatgpt.com/backend-api/codex`), native tool loop; `tny --provider codex login` (browser or `--device`), `CHATGPT_ACCESS_TOKEN`, or an existing `codex login` | none ([ADR 0065](docs/adr/0065-codex-chatgpt-responses-backend.md), [0066](docs/adr/0066-native-chatgpt-login-and-credential-sources.md)) |
-
-All four normalize onto one event set (text/thinking/tool/permission/plan/
-usage/turn-end) rendered by the same TUI and CLI. See
-[docs/architecture.md](docs/architecture.md).
-
-## Historical bake-off vs fx (not a product goal)
-
-Dated measurements against the real [vercel-labs/fx](https://github.com/vercel-labs/fx)
-v0.0.3 binary, macOS arm64, hyperfine, same machine (fx 2026-08-19,
-tny 2026-08-20). The binary-size row is refreshed for v0.3.0; startup and RSS
-rows retain that historical v0.1.0 bake-off until they are remeasured. These
-numbers are evidence, not a goal to beat fx ([ADR 0150](docs/adr/0150-agent-first-harness-and-measured-footprint.md)):
-
-| Metric | fx 0.0.3 | tny | Result |
-| --- | --- | --- | --- |
-| Stripped binary | 6,748,416 B (6.4 MiB) | **749,264 B (0.71 MiB)** | 9.0× smaller |
-| `tny --version` | 2.2 ms ± 0.3 | **1.7 ms ± 0.2** | 1.3× faster |
-| Max RSS (`--version`) | 3.0 MiB | **2.1 MiB** | 1.4× less memory |
-| TUI first prompt | — | 3.3–4.3 ms | budget < 10 ms |
-
-Feature parity notes and deliberate deferrals:
-[docs/features/parity-with-fx.md](docs/features/parity-with-fx.md).
-
-## Time to first token
-
-The native runner starts lazily and reuses HTTP connections during a session.
-Current [interaction measurements](docs/verification/interaction-latency/report.md)
-separate startup, provider inference and tool continuation. A buffered-response
-scheduling fix removes a measured 100–200 ms pause on large tool-call frames;
-small live turns remain dominated by provider/model latency.
-
-The following table records historical prewarm work (ADRs 0002 and 0004),
-using `tests/bench/bench_ttft.py` and a scripted host with 400 ms injected
-RPC delay. Its Codex spawn/attach path has since been retired; these figures
-are not current native HTTP measurements.
-
-| Path | before | after |
-| --- | --- | --- |
-| TUI: Enter → first output | 411 ms | **6 ms** |
-| `ask` with piped stdin | 875 ms | **449 ms** |
-| codex one-shot (attach vs spawn) | 235 ms | **11 ms** |
-
-Reproduce current results with the benchmark commands in the linked report;
-harness-only measurements do not predict live model response time.
+Native OpenAI-compatible HTTP profiles support Chat Completions and Responses.
+[Optional ACP clients](docs/backends/acp.md) own their inference loop.
+See [architecture](docs/architecture.md) and
+[interaction measurements](docs/verification/interaction-latency/report.md).
 
 ## Install with Nix
 

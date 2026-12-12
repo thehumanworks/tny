@@ -70,9 +70,13 @@ char *tool_bound_result(tools_env *env, const char *data, size_t len) {
     char *handle = env->session ? session_store_result(env->session, data, len) : NULL;
     buf_t b;
     buf_init(&b);
-    buf_append(&b, data, maxb / 2);
-    buf_appendf(&b, "\n…[truncated: %zu of %zu bytes shown]", maxb / 2, len);
-    if (handle)
+    size_t shown = maxb / 2;
+    while (shown && ((unsigned char)data[shown] & 0xc0) == 0x80) shown--;
+    buf_append(&b, data, shown);
+    buf_appendf(&b, "\n…[truncated: %zu of %zu bytes shown]", shown, len);
+    if (handle && env->ctx->tool_profile == TNY_TOOLS_SHELL)
+        buf_appendf(&b, "\nfull: tny context read @%s", handle);
+    else if (handle)
         buf_appendf(&b,
                     "\nFull output stored as handle \"%s\" — read more with "
                     "read_tool_result(handle, offset, length).",
@@ -83,6 +87,19 @@ char *tool_bound_result(tools_env *env, const char *data, size_t len) {
 
 /* ---- schema ----
  * Compact hand-written JSON; one entry per tool. */
+#define TERMINAL_SCHEMA                                                                         \
+    "{\"type\":\"function\",\"function\":{\"name\":\"terminal\",\"description\":\"Run a shell " \
+    "command in the workspace. command, optional timeout_s (default 120), background. "         \
+    "Background returns JSON with task_id and log; inspect with task_id, or wait with "         \
+    "task_id and wait_s (0-600). Wait timeout/cancellation does not cancel work. Never poll "   \
+    "PIDs. "                                                                                    \
+    "Optional owned_check (native Linux, foreground only) rejects live background leftovers. "  \
+    "Do not combine task_id with command/background.\",\"parameters\":{\"type\":\"object\","    \
+    "\"properties\":{\"command\":{\"type\":\"string\"},\"timeout_s\":{\"type\":\"integer\"},"   \
+    "\"owned_check\":{\"type\":\"boolean\"},"                                                   \
+    "\"background\":{\"type\":\"boolean\"},\"task_id\":{\"type\":\"string\"},"                  \
+    "\"wait_s\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":600}}}}}"
+
 static const char *SCHEMA_JSON =
     "["
     "{\"type\":\"function\",\"function\":{\"name\":\"list_files\",\"description\":\"List directory "
@@ -159,17 +176,7 @@ static const char *SCHEMA_JSON =
     "{\"type\":\"function\",\"function\":{\"name\":\"open_file\",\"description\":\"Open a file or "
     "URL with the OS default "
     "handler.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}"
-    ",\"required\":[\"path\"]}}},"
-    "{\"type\":\"function\",\"function\":{\"name\":\"terminal\",\"description\":\"Run a shell "
-    "command in the workspace. command, optional timeout_s (default 120), background. "
-    "Background returns JSON with task_id and log; inspect with task_id, or wait with "
-    "task_id and wait_s (0-600). Wait timeout/cancellation does not cancel work. Never poll PIDs. "
-    "Optional owned_check (native Linux, foreground only) rejects live background leftovers. "
-    "Do not combine task_id with command/background.\",\"parameters\":{\"type\":\"object\","
-    "\"properties\":{\"command\":{\"type\":\"string\"},\"timeout_s\":{\"type\":\"integer\"},"
-    "\"owned_check\":{\"type\":\"boolean\"},"
-    "\"background\":{\"type\":\"boolean\"},\"task_id\":{\"type\":\"string\"},"
-    "\"wait_s\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":600}}}}},"
+    ",\"required\":[\"path\"]}}}," TERMINAL_SCHEMA ","
     "{\"type\":\"function\",\"function\":{\"name\":\"web_fetch\",\"description\":\"HTTP GET a URL "
     "and return original body text, without HTML/Markdown conversion. Large bodies return a saved "
     "content path/handle for scoped reading (memory only in ephemeral "
@@ -511,7 +518,9 @@ static bool profile_allows_builtin(const tools_env *env, const char *name) {
     if (!env || !env->ctx || !name || env->ctx->library_mode ||
         env->ctx->tool_profile == TNY_TOOLS_ALL)
         return true;
-    if (strcmp(name, "terminal") == 0 || strcmp(name, "read_image") == 0) return true;
+    if (strcmp(name, "terminal") == 0) return true;
+    if (env->ctx->tool_profile == TNY_TOOLS_SHELL) return false;
+    if (strcmp(name, "read_image") == 0) return true;
     return env->ctx->tool_profile == TNY_TOOLS_TERMINAL_EDIT &&
            (strcmp(name, "edit_file") == 0 ||
             (strcmp(name, "ask_user_question") == 0 && env->prompt));
@@ -639,6 +648,7 @@ static const char RUN_CODE_SCHEMA[] =
     "\"required\":[\"code\"],\"additionalProperties\":false}}}]";
 
 bool tools_code_mode(const tny_ctx *ctx) {
+    if (ctx && ctx->tool_profile == TNY_TOOLS_SHELL && ctx->backend == TNY_BK_OPENAI) return false;
     /* Builds that cannot start cells (libtny, wasm, MSYS2) and embedded hosts
      * keep the run_code surface and its explicit refusal (tny_execution_run):
      * they never fall back to direct native tools. */
@@ -650,7 +660,11 @@ bool tools_code_mode(const tny_ctx *ctx) {
 }
 
 char *tools_schema_json(tools_env *env) {
-    if (!tools_code_mode(env ? env->ctx : NULL)) return tools_catalog_json(env);
+    if (!tools_code_mode(env ? env->ctx : NULL)) {
+        if (env && env->ctx && env->ctx->tool_profile == TNY_TOOLS_SHELL)
+            return xstrdup("[" TERMINAL_SCHEMA "]");
+        return tools_catalog_json(env);
+    }
     if (tny_settings_ui_tool_call_reasons(env ? env->ctx : NULL)) return xstrdup(RUN_CODE_SCHEMA);
     yyjson_doc *doc = jparse(RUN_CODE_SCHEMA, strlen(RUN_CODE_SCHEMA));
     yyjson_mut_doc *out = doc ? yyjson_doc_mut_copy(doc, NULL) : NULL;
@@ -804,7 +818,8 @@ static int validate_parameters(const char *name, yyjson_val *args, yyjson_val *p
 }
 
 static int validate_call_schema(const char *name, yyjson_val *args, char **error) {
-    yyjson_doc *schemas = jparse(SCHEMA_JSON, strlen(SCHEMA_JSON));
+    const char *schema = strcmp(name, "terminal") == 0 ? "[" TERMINAL_SCHEMA "]" : SCHEMA_JSON;
+    yyjson_doc *schemas = jparse(schema, strlen(schema));
     yyjson_val *root = schemas ? yyjson_doc_get_root(schemas) : NULL;
     yyjson_val *parameters = NULL;
     if (root && yyjson_is_arr(root)) {

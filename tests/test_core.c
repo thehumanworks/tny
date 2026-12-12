@@ -1063,352 +1063,6 @@ TEST session_result_sparse_slices(void) {
     PASS();
 }
 
-TEST session_working_context_reversible_and_stable(void) {
-    ensure_env();
-    write_settings("{}");
-    tny_ctx *ctx = tny_ctx_load(g_ws);
-    tny_session_state *s = session_new(ctx);
-    char payload[8193];
-    memset(payload, 'x', sizeof payload - 1);
-    payload[sizeof payload - 1] = '\0';
-    memcpy(payload + 4096, "verified outcome: exit 7, unfinished", 35);
-    const char *goal =
-        "Keep all user constraints, including unresolved work. Do not claim success.";
-    session_add_text(s, "user", goal);
-    for (int i = 0; i < 12; i++) {
-        char calls[256], id[32];
-        snprintf(id, sizeof id, "call_%d", i);
-        snprintf(calls, sizeof calls,
-                 "[{\"id\":\"%s\",\"type\":\"function\",\"function\":{\"name\":\"run_code\","
-                 "\"arguments\":\"{\\\"code\\\":\\\"print(1)\\\"}\"}}]",
-                 id);
-        session_add_assistant(s, "Work remains; this is not completion evidence.", calls);
-        session_add_tool_result(s, id, payload);
-    }
-    char *original = jwrite(s->doc);
-    int repairs = -1;
-    yyjson_mut_doc *unfolded = session_provider_view(s, 0, &repairs);
-    ASSERT(unfolded);
-    char *baseline = jwrite(unfolded);
-    ASSERT(baseline);
-    size_t baseline_bytes = strlen(baseline);
-    free(baseline);
-    yyjson_mut_doc_free(unfolded);
-    yyjson_mut_doc *view = session_working_view(s, 0, &repairs, 32768);
-    ASSERT(view);
-    ASSERT_EQ(0, repairs);
-    char *first = jwrite(view);
-    ASSERT(first);
-    ASSERT(strlen(first) < 32768);
-    ASSERT(strstr(first, goal));
-    ASSERT_EQ(25, yyjson_mut_arr_size(yyjson_mut_doc_get_root(view)));
-    for (size_t i = 21; i <= 24; i++) {
-        char *expected = jwrite_mut_val(yyjson_mut_arr_get(session_messages(s), i));
-        char *actual = jwrite_mut_val(yyjson_mut_arr_get(yyjson_mut_doc_get_root(view), i));
-        ASSERT_STR_EQ(expected, actual);
-        free(expected);
-        free(actual);
-    }
-    const char *folded = yyjson_mut_get_str(
-        yyjson_mut_obj_get(yyjson_mut_arr_get(yyjson_mut_doc_get_root(view), 2), "content"));
-    const char *ref_start = strstr(folded, "transcript:");
-    ASSERT(ref_start);
-    const char *ref_end = strchr(ref_start, '"');
-    ASSERT(ref_end);
-    char *reference = xstrndup(ref_start, (size_t)(ref_end - ref_start));
-    size_t got = 0;
-    char *recovered = session_read_result(s, reference, 0, sizeof payload, &got);
-    ASSERT(recovered);
-    ASSERT_EQ(sizeof payload - 1, got);
-    ASSERT_STR_EQ(payload, recovered);
-    free(recovered);
-    char *unchanged = jwrite(s->doc);
-    ASSERT_STR_EQ(original, unchanged);
-    free(unchanged);
-    ASSERT_EQ(0, session_save(s));
-    char *id = xstrdup(s->id);
-    session_close(s);
-    s = session_open(ctx, id);
-    ASSERT(s);
-    yyjson_mut_doc *again = session_working_view(s, 0, &repairs, 32768);
-    ASSERT(again);
-    char *second = jwrite(again);
-    ASSERT_STR_EQ(first, second);
-    recovered = session_read_result(s, reference, 4096, 35, &got);
-    ASSERT(recovered);
-    ASSERT_EQ(35, got);
-    ASSERT_EQ(0, memcmp(payload + 4096, recovered, 35));
-    free(recovered);
-    recovered = session_read_result(s, reference, SIZE_MAX, 10, &got);
-    ASSERT(recovered);
-    ASSERT_EQ(0, got);
-    free(recovered);
-    ASSERT_EQ(NULL, session_read_result(s, "transcript:2:0000000000000000", 0, 10, &got));
-    ASSERT_EQ(NULL, session_read_result(s, "transcript:999999999999999999999:0000000000000000", 0,
-                                        10, &got));
-    ASSERT_EQ(NULL,
-              session_read_result(s, "transcript:../../secret:0000000000000000", 0, 10, &got));
-    fprintf(stderr,
-            "working-context fixture: %zu -> %zu view bytes (%zu fewer); exact resume and "
-            "recovery\n",
-            baseline_bytes, strlen(first), baseline_bytes - strlen(first));
-    free(original);
-    free(first);
-    free(second);
-    free(reference);
-    free(id);
-    yyjson_mut_doc_free(view);
-    yyjson_mut_doc_free(again);
-    session_close(s);
-    tny_ctx_free(ctx);
-    PASS();
-}
-
-TEST session_working_context_preserves_protected_overflow(void) {
-    ensure_env();
-    write_settings("{}");
-    tny_ctx *ctx = tny_ctx_load(g_ws);
-    ctx->no_save = true;
-    tny_session_state *s = session_new(ctx);
-    session_add_text(s, "user", "All constraints remain exact, even beyond the soft budget.");
-    session_add_assistant(s, "unresolved",
-                          "[{\"id\":\"pending\",\"type\":\"function\","
-                          "\"function\":{\"name\":\"run_code\",\"arguments\":\"{}\"}}]");
-    int repairs = 0;
-    yyjson_mut_doc *baseline = session_provider_view(s, 0, &repairs);
-    ASSERT_EQ(1, repairs);
-    yyjson_mut_doc *bounded = session_working_view(s, 0, &repairs, 1);
-    ASSERT(bounded);
-    ASSERT_EQ(1, repairs);
-    char *expected = jwrite(baseline), *actual = jwrite(bounded);
-    ASSERT_STR_EQ(expected, actual);
-    ASSERT_EQ(2, session_message_count(s));
-    yyjson_mut_doc_free(baseline);
-    yyjson_mut_doc_free(bounded);
-    free(expected);
-    free(actual);
-    session_close(s);
-    tny_ctx_free(ctx);
-    PASS();
-}
-
-static void working_context_add_batch(tny_session_state *s, const char *id, const char *payload,
-                                      const char *extras) {
-    char calls[256];
-    snprintf(calls, sizeof calls,
-             "[{\"id\":\"%s\",\"type\":\"function\",\"function\":{\"name\":\"run_code\","
-             "\"arguments\":\"{\\\"code\\\":\\\"print(1)\\\"}\"}}]",
-             id);
-    session_add_assistant_ex(s, "Still working.", calls, extras);
-    if (payload) session_add_tool_result(s, id, payload);
-}
-
-static const char *working_context_result(yyjson_mut_doc *view, const char *id) {
-    size_t i, n;
-    yyjson_mut_val *message;
-    yyjson_mut_arr_foreach(yyjson_mut_doc_get_root(view), i, n, message) {
-        const char *call_id = yyjson_mut_get_str(yyjson_mut_obj_get(message, "tool_call_id"));
-        if (call_id && strcmp(call_id, id) == 0)
-            return yyjson_mut_get_str(yyjson_mut_obj_get(message, "content"));
-    }
-    return NULL;
-}
-
-TEST session_working_context_ephemeral_utf8_and_reasoning(void) {
-    ensure_env();
-    write_settings("{}");
-    tny_ctx *ctx = tny_ctx_load(g_ws);
-    ASSERT(ctx);
-    ctx->no_save = true;
-    ctx->tool_profile = TNY_TOOLS_ALL;
-    tny_session_state *s = session_new(ctx);
-    ASSERT(s);
-    char payload[8193];
-    memset(payload, 'x', sizeof payload - 1);
-    payload[sizeof payload - 1] = '\0';
-    /* Both 256-byte excerpt boundaries land inside a four-byte code point. */
-    memcpy(payload + 254, "\xf0\x9f\x98\x80", 4);
-    memcpy(payload + sizeof payload - 1 - 258, "\xf0\x9f\x98\x80", 4);
-    memcpy(payload + 32, "\"\\\n\t", 4);
-    memcpy(payload + sizeof payload - 1 - 32, "\"\\\n\t", 4);
-    session_add_text(s, "user", "Preserve every instruction and reasoning signature.");
-    working_context_add_batch(
-        s, "old_utf8", payload,
-        "{\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":\"private\","
-        "\"signature\":\"signed\"}],\"reasoning_content\":\"plain\","
-        "\"reasoning_items\":[{\"type\":\"reasoning\",\"id\":\"rs_1\","
-        "\"encrypted_content\":\"encrypted\",\"summary\":[]}]}");
-    working_context_add_batch(s, "recent_1", "first recent result", NULL);
-    working_context_add_batch(s, "recent_2", "second recent result", NULL);
-    char *original = jwrite(s->doc);
-    ASSERT(original);
-    int repairs = -1;
-    yyjson_mut_doc *baseline = session_provider_view(s, 0, &repairs);
-    ASSERT(baseline);
-    ASSERT_EQ(0, repairs);
-    yyjson_mut_doc *disabled = session_working_view(s, 0, &repairs, 0);
-    ASSERT(disabled);
-    char *expected = jwrite(baseline), *actual = jwrite(disabled);
-    ASSERT(expected && actual);
-    ASSERT_STR_EQ(expected, actual);
-    free(expected);
-    free(actual);
-    yyjson_mut_doc_free(disabled);
-
-    yyjson_mut_doc *folded = session_working_view(s, 0, &repairs, 4096);
-    ASSERT(folded);
-    ASSERT_EQ(0, repairs);
-    actual = jwrite(folded);
-    ASSERT(actual);
-    ASSERT(strlen(actual) <= 4096);
-    yyjson_doc *valid_json = jparse(actual, strlen(actual));
-    ASSERT(valid_json); /* Rejects excerpts containing partial UTF-8 code points. */
-    yyjson_doc_free(valid_json);
-    free(actual);
-    const char *content = working_context_result(folded, "old_utf8");
-    ASSERT(content && strstr(content, "transcript:2:"));
-    ASSERT_FALSE(strstr(content, "\xf0\x9f\x98\x80"));
-    const char *start = strstr(content, "transcript:"), *end = strchr(start, '"');
-    ASSERT(end);
-    char *reference = xstrndup(start, (size_t)(end - start));
-    ASSERT(reference);
-    size_t got = 0;
-    char *recovered = session_read_result(s, reference, 0, sizeof payload, &got);
-    ASSERT(recovered);
-    ASSERT_EQ(sizeof payload - 1, got);
-    ASSERT_STR_EQ(payload, recovered);
-    free(recovered);
-    ASSERT_EQ(0, s->n_mem_results); /* Recovery needs neither a spill nor a saved session. */
-    expected = jwrite_mut_val(yyjson_mut_arr_get(yyjson_mut_doc_get_root(baseline), 1));
-    actual = jwrite_mut_val(yyjson_mut_arr_get(yyjson_mut_doc_get_root(folded), 1));
-    ASSERT(expected && actual);
-    ASSERT_STR_EQ(expected, actual); /* Calls, arguments and every reasoning member survive. */
-    free(expected);
-    free(actual);
-    actual = jwrite(s->doc);
-    ASSERT(actual);
-    ASSERT_STR_EQ(original, actual);
-    free(actual);
-    free(original);
-    free(reference);
-    yyjson_mut_doc_free(baseline);
-    yyjson_mut_doc_free(folded);
-    session_close(s);
-    tny_ctx_free(ctx);
-    PASS();
-}
-
-TEST session_working_context_restricted_profiles_keep_results(void) {
-    ensure_env();
-    write_settings("{}");
-    tny_ctx *ctx = tny_ctx_load(g_ws);
-    ASSERT(ctx);
-    ctx->no_save = true;
-    tny_session_state *s = session_new(ctx);
-    ASSERT(s);
-    char payload[8193];
-    memset(payload, 'p', sizeof payload - 1);
-    payload[sizeof payload - 1] = '\0';
-    session_add_text(s, "user", "Keep outputs recoverable under the selected profile.");
-    working_context_add_batch(s, "older", payload, NULL);
-    working_context_add_batch(s, "recent_1", "one", NULL);
-    working_context_add_batch(s, "recent_2", "two", NULL);
-    yyjson_mut_doc *baseline = session_provider_view(s, 0, NULL);
-    ASSERT(baseline);
-    char *expected = jwrite(baseline);
-    ASSERT(expected);
-    const tny_tool_profile profiles[] = {TNY_TOOLS_TERMINAL, TNY_TOOLS_TERMINAL_EDIT};
-    perm_engine *perm = perm_new(ctx);
-    ASSERT(perm);
-    tools_env env = {.ctx = ctx, .session = s, .perm = perm};
-    for (size_t i = 0; i < sizeof profiles / sizeof profiles[0]; i++) {
-        ctx->tool_profile = profiles[i];
-        ASSERT_FALSE(tool_schema_has(&env, "read_tool_result"));
-        char *result = tools_execute(&env, "read_tool_result", "{\"handle\":\"unused\"}");
-        ASSERT(result && strstr(result, "unknown tool read_tool_result"));
-        free(result);
-        yyjson_mut_doc *view = session_working_view(s, 0, NULL, 1);
-        ASSERT(view);
-        char *actual = jwrite(view);
-        ASSERT(actual);
-        ASSERT_STR_EQ(expected, actual);
-        free(actual);
-        yyjson_mut_doc_free(view);
-    }
-    /* Embedded mode intentionally ignores the shell profile in the existing
-     * tool catalogue, so the working view follows that same capability. */
-    ctx->library_mode = true;
-    ASSERT(tool_schema_has(&env, "read_tool_result"));
-    yyjson_mut_doc *view = session_working_view(s, 0, NULL, 4096);
-    ASSERT(view);
-    const char *content = working_context_result(view, "older");
-    ASSERT(content && strstr(content, "transcript:2:"));
-    yyjson_mut_doc_free(view);
-    free(expected);
-    yyjson_mut_doc_free(baseline);
-    perm_free(perm);
-    session_close(s);
-    tny_ctx_free(ctx);
-    PASS();
-}
-
-TEST session_working_context_repaired_source_indices(void) {
-    ensure_env();
-    write_settings("{}");
-    tny_ctx *ctx = tny_ctx_load(g_ws);
-    ASSERT(ctx);
-    ctx->no_save = true;
-    ctx->tool_profile = TNY_TOOLS_ALL;
-    tny_session_state *s = session_new(ctx);
-    ASSERT(s);
-    char payload[8193];
-    memset(payload, 'm', sizeof payload - 1);
-    payload[sizeof payload - 1] = '\0';
-    session_add_text(s, "user", "Outside the requested boundary.");
-    session_add_tool_result(s, "outside", payload);
-    session_add_text(s, "user", "Current task."); /* boundary = 2 */
-    session_add_tool_result(s, "orphan", payload);
-    working_context_add_batch(s, "missing", NULL, NULL);
-    session_add_text(s, "user", "Continue after interruption.");
-    session_add_assistant(s, "", NULL);
-    working_context_add_batch(s, "older", payload, NULL); /* source result index = 8 */
-    session_add_tool_result(s, "older", "Duplicate answer must not reach the provider.");
-    working_context_add_batch(s, "recent_1", "one", NULL);
-    working_context_add_batch(s, "recent_2", "two", NULL);
-    char *original = jwrite(s->doc);
-    ASSERT(original);
-    int repairs = 0;
-    yyjson_mut_doc *view = session_working_view(s, 2, &repairs, 4096);
-    ASSERT(view);
-    ASSERT_EQ(4, repairs); /* Orphan, missing result, empty assistant, duplicate. */
-    ASSERT_EQ(10, yyjson_mut_arr_size(yyjson_mut_doc_get_root(view)));
-    const char *content = working_context_result(view, "older");
-    ASSERT(content && strstr(content, "transcript:8:"));
-    const char *start = strstr(content, "transcript:"), *end = strchr(start, '"');
-    ASSERT(end);
-    char *reference = xstrndup(start, (size_t)(end - start));
-    ASSERT(reference);
-    size_t got = 0;
-    char *recovered = session_read_result(s, reference, 1024, 4096, &got);
-    ASSERT(recovered);
-    ASSERT_EQ((size_t)4096, got);
-    ASSERT_EQ(0, memcmp(payload + 1024, recovered, got));
-    free(recovered);
-    content = working_context_result(view, "missing");
-    ASSERT(content && strstr(content, "error: tool result missing"));
-    ASSERT_FALSE(strstr(content, "transcript:"));
-    char *actual = jwrite(s->doc);
-    ASSERT(actual);
-    ASSERT_STR_EQ(original, actual);
-    free(actual);
-    free(original);
-    free(reference);
-    yyjson_mut_doc_free(view);
-    session_close(s);
-    tny_ctx_free(ctx);
-    PASS();
-}
-
 TEST session_transcript_search_and_exact_recovery(void) {
     ensure_env();
     write_settings("{}");
@@ -1771,67 +1425,6 @@ TEST session_transcript_budget_preserves_legacy_unbounded_spills(void) {
     yyjson_doc_free(page);
     free(handle);
     free(content);
-    session_close(s);
-    tny_ctx_free(ctx);
-    PASS();
-}
-
-TEST session_compaction_unicode_is_durable(void) {
-    ensure_env();
-    write_settings("{}");
-    tny_ctx *ctx = tny_ctx_load(g_ws);
-    tny_session_state *s = session_new(ctx);
-    char content[170];
-    memset(content, 'x', 159);
-    strcpy(content + 159, "€tail");
-    session_add_text(s, "user", content);
-    session_add_assistant(s, content, NULL);
-    session_add_text(s, "user", "latest");
-    ASSERT_EQ(1, session_compact(s, true));
-    ASSERT_EQ(0, session_save(s));
-    char *serialized = jwrite(s->doc);
-    ASSERT(serialized);
-    free(serialized);
-    session_close(s);
-    tny_ctx_free(ctx);
-    PASS();
-}
-
-TEST session_compaction(void) {
-    ensure_env();
-    write_settings("{}");
-    tny_ctx *ctx = tny_ctx_load(g_ws);
-    tny_session_state *s = session_new(ctx);
-    for (int i = 0; i < 9; i++) {
-        char q[64], a[64];
-        snprintf(q, sizeof q, "question %d", i);
-        snprintf(a, sizeof a, "answer %d", i);
-        session_add_text(s, "user", q);
-        session_add_assistant(s, a, NULL);
-        session_bump_turns(s);
-    }
-    const char *summary = NULL;
-    ASSERT_EQ_FMT(0, session_compact_boundary(s, &summary), "%d");
-
-    session_compact(s, false); /* 9 turns ≥ 8: keep last 4 verbatim */
-    int b = session_compact_boundary(s, &summary);
-    ASSERT_EQ_FMT(10, b, "%d"); /* 18 msgs, last 4 user turns start at 10 */
-    ASSERT(summary);
-    ASSERT(strstr(summary, "user asked") != NULL);
-    ASSERT(strstr(summary, "question 0") != NULL);
-    ASSERT(strstr(summary, "question 8") == NULL); /* kept verbatim */
-
-    session_compact(s, true); /* force: keep only the latest turn */
-    b = session_compact_boundary(s, &summary);
-    ASSERT_EQ_FMT(16, b, "%d");
-    ASSERT(strstr(summary, "question 7") != NULL);
-    ASSERT(strstr(summary, s->id));
-    ASSERT(strstr(summary, "message indices [0, 10)"));
-    ASSERT(strstr(summary, "message indices [10, 16)"));
-    yyjson_mut_val *compact = yyjson_mut_obj_get(yyjson_mut_doc_get_root(s->doc), "compact");
-    ASSERT_STR_EQ(s->id, yyjson_mut_get_str(yyjson_mut_obj_get(compact, "source_session")));
-    ASSERT_EQ(0u, yyjson_mut_get_uint(yyjson_mut_obj_get(compact, "source_first")));
-    ASSERT_EQ(16u, yyjson_mut_get_uint(yyjson_mut_obj_get(compact, "source_end")));
     session_close(s);
     tny_ctx_free(ctx);
     PASS();
@@ -4530,6 +4123,176 @@ static const char *view_str(yyjson_mut_doc *v, int i, const char *key) {
     return yyjson_mut_get_str(yyjson_mut_obj_get(view_at(v, i), key));
 }
 
+TEST shell_output_is_recoverable_without_disk(void) {
+    ensure_env();
+    write_settings("{}");
+    tny_ctx *ctx = tny_ctx_load(g_ws);
+    ctx->no_save = true;
+    ctx->tool_profile = TNY_TOOLS_SHELL;
+    ctx->backend = TNY_BK_OPENAI;
+    tny_session_state *s = session_new(ctx);
+    perm_engine *perm = perm_new(ctx);
+    tools_env env = {.ctx = ctx, .session = s, .perm = perm};
+    char *r = tools_execute(&env, "terminal", "{\"command\":\"printf '%08191d€tail' 0\"}");
+    ASSERT(r && strstr(r, "tny context read @"));
+    ASSERT(utf8_valid_bytes(r, strlen(r)));
+    char args[160];
+    snprintf(args, sizeof args, "{\"command\":\"%s 8191\"}", strstr(r, "tny context read @"));
+    free(r);
+    r = tools_execute(&env, "terminal", args);
+    ASSERT_STR_EQ("exit: 0\n€tail", r);
+    free(r);
+    r = tools_execute(&env, "terminal", "{\"command\":\"printf '\\\\000A\\\\377'\"}");
+    ASSERT(r && strstr(r, "tny context read @"));
+    snprintf(args, sizeof args, "{\"command\":\"%s\"}", strstr(r, "tny context read @"));
+    free(r);
+    r = tools_execute(&env, "terminal", args);
+    ASSERT_STR_EQ("exit: 0\nbase64: AEH/", r);
+    free(r);
+    ASSERT_FALSE(dir_exists(s->dir));
+    session_close(s);
+    /* The saved output is local even when commands run remotely. */
+    ctx->no_save = false;
+    ctx->ssh_host = xstrdup("fixture");
+    s = session_new(ctx);
+    session_result_stream *stream = session_result_stream_new(s, 2);
+    session_result_stream_append(stream, "saved", 5);
+    buf_t hint;
+    buf_init(&hint);
+    session_result_stream_finish_shell(stream, &hint, true);
+    const char *at = strchr(hint.data, '@');
+    ASSERT(at);
+    size_t len;
+    char *part = session_read_result(s, at + 1, 0, 10, &len);
+    ASSERT_STR_EQ("saved", part);
+    free(part);
+    buf_free(&hint);
+    session_close(s);
+    perm_free(perm);
+    tny_ctx_free(ctx);
+    PASS();
+}
+
+TEST fork_remaps_selected_skills(void) {
+    ensure_env();
+    write_settings("{}");
+    tny_ctx *ctx = tny_ctx_load(g_ws);
+    tny_session_state *s = session_new(ctx);
+    session_add_text(s, "user", "omit");
+    session_add_assistant(s, "omit too", NULL);
+    session_add_text(s, "user", "expanded");
+    char *names[] = {"sample"};
+    session_record_skill_injection(s, 2, names, 1, "$sample");
+    ASSERT_EQ(1, session_select(s, 3, "summary", "2", NULL));
+    ASSERT(session_skill_injected(s, "sample"));
+    ASSERT_EQ(1, session_select(s, 3, NULL, NULL, NULL));
+    ASSERT_FALSE(session_skill_injected(s, "sample"));
+    char id[17];
+    ASSERT_EQ(1, session_select(s, 3, "child", "2", id));
+    tny_session_state *child = session_open(ctx, id);
+    ASSERT(child);
+    ASSERT_STR_EQ("$sample", session_message_display(child, 1));
+    ASSERT(session_skill_injected(child, "sample"));
+    ASSERT_FALSE(session_skill_injected(s, "sample"));
+    session_close(child);
+    session_close(s);
+    tny_ctx_free(ctx);
+    PASS();
+}
+
+TEST old_context_references_survive_upgrade(void) {
+    ensure_env();
+    write_settings("{}");
+    tny_ctx *ctx = tny_ctx_load(g_ws);
+    tny_session_state *s = session_new(ctx);
+    session_add_assistant(s, NULL, "[{\"id\":\"a\"}]");
+    session_add_tool_result(s, "a", "original");
+    session_add_text(s, "user", "latest");
+    yyjson_mut_val *old = yyjson_mut_obj(s->doc);
+    yyjson_mut_obj_add_uint(s->doc, old, "before", 2);
+    yyjson_mut_obj_add_str(s->doc, old, "summary", "old note");
+    yyjson_mut_obj_add_val(s->doc, yyjson_mut_doc_get_root(s->doc), "compact", old);
+    yyjson_mut_doc *view = session_provider_view(s, NULL);
+    ASSERT_EQ(2, view_count(view));
+    ASSERT_STR_EQ("old note", view_str(view, 0, "content"));
+    ASSERT_STR_EQ("latest", view_str(view, 1, "content"));
+    yyjson_mut_doc_free(view);
+    char handle[80];
+    snprintf(handle, sizeof handle, "transcript:1:%016llx",
+             (unsigned long long)fnv1a("original", 8));
+    size_t len;
+    char *part = session_read_result(s, handle, 1, 3, &len);
+    ASSERT_STR_EQ("rig", part);
+    free(part);
+    ASSERT_FALSE(session_read_result(s, "transcript:1:0000000000000000", 0, 3, &len));
+    session_close(s);
+    tny_ctx_free(ctx);
+    PASS();
+}
+
+TEST session_selection_preserves_whole_batches(void) {
+    ensure_env();
+    write_settings("{}");
+    tny_ctx *ctx = tny_ctx_load(g_ws);
+    ctx->no_save = true;
+    tny_session_state *s = session_new(ctx);
+    session_add_text(s, "user", "first");
+    session_add_assistant_ex(s, NULL, "[{\"id\":\"a\"},{\"id\":\"b\"}]",
+                             "{\"reasoning_content\":\"signed\"}");
+    session_add_tool_result(s, "a", "one");
+    session_add_tool_result(s, "b", "two");
+    session_add_text(s, "user", "second");
+    session_add_assistant(s, "third", NULL);
+    session_add_text(s, "user", "after");
+    char *original = jwrite_mut_val(session_messages(s));
+    /* All subsets, requested in reverse order. The selection is a set,
+     * not a permutation, and any member of the batch brings all three. */
+    for (unsigned mask = 0; mask < 64; mask++) {
+        char ids[16] = "";
+        for (int i = 5; i >= 0; i--)
+            if (mask & (1u << i)) {
+                size_t used = strlen(ids);
+                if (used) ids[used++] = ',';
+                ids[used] = (char)('0' + i);
+            }
+        ASSERT_EQ(1, session_select(s, 6, "note", ids, NULL));
+        int repairs = -1;
+        yyjson_mut_doc *v = session_provider_view(s, &repairs);
+        ASSERT(v);
+        ASSERT_EQ(0, repairs);
+        ASSERT_STR_EQ("assistant", view_str(v, 0, "role"));
+        ASSERT_STR_EQ("note", view_str(v, 0, "content"));
+        int pos = 1;
+        for (int i = 0; i < 7; i++) {
+            if (i < 6 && !(mask & ((i >= 1 && i <= 3) ? 14u : 1u << i))) continue;
+            char *want = jwrite_mut_val(yyjson_mut_arr_get(session_messages(s), (size_t)i));
+            char *got = jwrite_mut_val(view_at(v, pos++));
+            ASSERT_STR_EQ(want, got);
+            free(want);
+            free(got);
+        }
+        ASSERT_EQ(pos, view_count(v));
+        yyjson_mut_doc_free(v);
+    }
+    char *actual = jwrite_mut_val(session_messages(s));
+    ASSERT_STR_EQ(original, actual);
+    free(original);
+    free(actual);
+    original = jwrite(s->doc);
+    const char *invalid[] = {"-1", "6", "2,3,", ",", "1,a", "1,,2", "9999999999999999999999999"};
+    for (size_t i = 0; i < sizeof invalid / sizeof *invalid; i++)
+        ASSERT_EQ(-1, session_select(s, 6, "bad", invalid[i], NULL));
+    char id[17];
+    ASSERT_EQ(-1, session_select(s, 6, "bad", "1", id));
+    actual = jwrite(s->doc);
+    ASSERT_STR_EQ(original, actual);
+    free(original);
+    free(actual);
+    session_close(s);
+    tny_ctx_free(ctx);
+    PASS();
+}
+
 TEST provider_view_passes_a_sound_transcript_through(void) {
     ensure_env();
     write_settings("{}");
@@ -4542,14 +4305,15 @@ TEST provider_view_passes_a_sound_transcript_through(void) {
     session_add_tool_result(s, "c1", "a.txt");
     session_add_assistant(s, "one file", NULL);
     int repairs = -1;
-    yyjson_mut_doc *v = session_provider_view(s, 0, &repairs);
+    yyjson_mut_doc *v = session_provider_view(s, &repairs);
     ASSERT(v);
     ASSERT_EQ_FMT(0, repairs, "%d");
     ASSERT_EQ_FMT(4, view_count(v), "%d");
     ASSERT_STR_EQ("tool", view_str(v, 2, "role"));
     yyjson_mut_doc_free(v);
     /* the boundary drops earlier messages without inventing repairs */
-    v = session_provider_view(s, 3, &repairs);
+    ASSERT_EQ(1, session_select(s, 3, NULL, NULL, NULL));
+    v = session_provider_view(s, &repairs);
     ASSERT_EQ_FMT(0, repairs, "%d");
     ASSERT_EQ_FMT(1, view_count(v), "%d");
     ASSERT_STR_EQ("one file", view_str(v, 0, "content"));
@@ -4580,7 +4344,7 @@ TEST provider_view_pairs_every_tool_call(void) {
                           "[{\"id\":\"c3\",\"type\":\"function\",\"function\":"
                           "{\"name\":\"terminal\",\"arguments\":\"{}\"}}]");
     int repairs = 0;
-    yyjson_mut_doc *v = session_provider_view(s, 0, &repairs);
+    yyjson_mut_doc *v = session_provider_view(s, &repairs);
     ASSERT(v);
     /* c2 synthesized, duplicate dropped, orphan dropped, c3 synthesized */
     ASSERT_EQ_FMT(4, repairs, "%d");
@@ -4627,7 +4391,7 @@ TEST provider_view_has_no_batch_size_cap(void) {
         session_add_tool_result(s, id, "x");
     }
     int repairs = 0;
-    yyjson_mut_doc *v = session_provider_view(s, 0, &repairs);
+    yyjson_mut_doc *v = session_provider_view(s, &repairs);
     ASSERT(v);
     ASSERT_EQ_FMT(1, repairs, "%d");
     ASSERT_EQ_FMT(72, view_count(v), "%d");
@@ -4650,7 +4414,7 @@ TEST provider_view_skips_empty_assistant_messages(void) {
     session_add_text(s, "user", "again");
     session_add_assistant(s, "hello", NULL);
     int repairs = 0;
-    yyjson_mut_doc *v = session_provider_view(s, 0, &repairs);
+    yyjson_mut_doc *v = session_provider_view(s, &repairs);
     ASSERT(v);
     ASSERT_EQ_FMT(3, repairs, "%d");
     ASSERT_EQ_FMT(3, view_count(v), "%d");
@@ -4690,12 +4454,12 @@ TEST assistant_extras_ride_with_the_tool_calls(void) {
     ASSERT(yyjson_mut_is_arr(yyjson_mut_obj_get(m, "reasoning_items")));
     /* the view keeps them (the chat builder strips reasoning_items itself) */
     int repairs = 0;
-    yyjson_mut_doc *v = session_provider_view(s, 0, &repairs);
+    yyjson_mut_doc *v = session_provider_view(s, &repairs);
     ASSERT_EQ_FMT(0, repairs, "%d");
     ASSERT(yyjson_mut_obj_get(view_at(v, 1), "reasoning_details"));
     /* responses wire: the reasoning item precedes the function_call, and
      * the chat-only members never become items */
-    char *in = tny_openai_responses_input(yyjson_mut_doc_get_root(v), 0, NULL);
+    char *in = tny_openai_responses_input(yyjson_mut_doc_get_root(v), false);
     ASSERT(in);
     yyjson_doc *doc = jparse(in, strlen(in));
     yyjson_val *arr = yyjson_doc_get_root(doc);
@@ -4735,7 +4499,7 @@ TEST responses_input_translates_history(void) {
         "{\"name\":\"list_files\",\"arguments\":\"{\\\"path\\\": \\\".\\\"}\"}}]");
     session_add_tool_result(s, "call_9", "a.txt\nb.txt");
 
-    char *in = tny_openai_responses_input(session_messages(s), 0, NULL);
+    char *in = tny_openai_responses_input(session_messages(s), false);
     ASSERT(in);
     yyjson_doc *doc = jparse(in, strlen(in));
     ASSERT(doc);
@@ -4771,8 +4535,6 @@ TEST responses_input_translates_history(void) {
     PASS();
 }
 
-/* The compaction summary rides as a leading system item and everything
- * before the boundary is dropped from the wire. */
 TEST responses_input_honors_compact_boundary(void) {
     ensure_env();
     write_settings("{}");
@@ -4782,48 +4544,25 @@ TEST responses_input_honors_compact_boundary(void) {
     session_add_assistant(s, "old answer", NULL);
     session_add_text(s, "user", "new question");
 
-    char *in = tny_openai_responses_input(session_messages(s), 2, "the summary");
+    ASSERT_EQ(1, session_compact(s, "exact € summary"));
+    ASSERT_EQ(0, session_compact(s, "no change"));
+    ASSERT_EQ(0, session_save(s));
+    tny_session_state *saved = session_open(ctx, s->id);
+    ASSERT(saved);
+    yyjson_mut_doc *view = session_provider_view(saved, NULL);
+    ASSERT(view);
+    char *in = tny_openai_responses_input(yyjson_mut_doc_get_root(view), false);
     ASSERT(in);
     yyjson_doc *doc = jparse(in, strlen(in));
     yyjson_val *arr = yyjson_doc_get_root(doc);
-    ASSERT_EQ_FMT(2, (int)yyjson_arr_size(arr), "%d");
-    yyjson_val *m0 = yyjson_arr_get(arr, 0);
-    ASSERT_STR_EQ("system", jget_str(m0, "role"));
-    ASSERT_STR_EQ("the summary", jget_str(m0, "content"));
-    yyjson_val *m1 = yyjson_arr_get(arr, 1);
-    ASSERT_STR_EQ("user", jget_str(m1, "role"));
-    ASSERT_STR_EQ("new question", jget_str(m1, "content"));
+    ASSERT_EQ(2, (int)yyjson_arr_size(arr));
+    ASSERT_STR_EQ("assistant", jget_str(yyjson_arr_get(arr, 0), "role"));
+    ASSERT_STR_EQ("exact € summary", jget_str(yyjson_arr_get(arr, 0), "content"));
+    ASSERT_STR_EQ("new question", jget_str(yyjson_arr_get(arr, 1), "content"));
     yyjson_doc_free(doc);
     free(in);
-
-    /* boundary 0 with a summary: no summary item (matches the chat wire) */
-    in = tny_openai_responses_input(session_messages(s), 0, "the summary");
-    ASSERT(in);
-    doc = jparse(in, strlen(in));
-    arr = yyjson_doc_get_root(doc);
-    ASSERT_EQ_FMT(3, (int)yyjson_arr_size(arr), "%d");
-    ASSERT_STR_EQ("user", jget_str(yyjson_arr_get(arr, 0), "role"));
-    yyjson_doc_free(doc);
-    free(in);
-
-    /* the provider view already starts at the boundary: the summary-aware
-     * form leads with it whenever one is given */
-    in = tny_openai_responses_input_with_summary(session_messages(s), "the summary");
-    ASSERT(in);
-    doc = jparse(in, strlen(in));
-    arr = yyjson_doc_get_root(doc);
-    ASSERT_EQ_FMT(4, (int)yyjson_arr_size(arr), "%d");
-    ASSERT_STR_EQ("system", jget_str(yyjson_arr_get(arr, 0), "role"));
-    ASSERT_STR_EQ("the summary", jget_str(yyjson_arr_get(arr, 0), "content"));
-    yyjson_doc_free(doc);
-    free(in);
-    in = tny_openai_responses_input_with_summary(session_messages(s), NULL);
-    ASSERT(in);
-    doc = jparse(in, strlen(in));
-    ASSERT_EQ_FMT(3, (int)yyjson_arr_size(yyjson_doc_get_root(doc)), "%d");
-    yyjson_doc_free(doc);
-    free(in);
-
+    yyjson_mut_doc_free(view);
+    session_close(saved);
     session_close(s);
     tny_ctx_free(ctx);
     PASS();
@@ -4844,7 +4583,7 @@ TEST responses_input_translates_image_parts(void) {
     char err[256];
     ASSERT_EQ(0, session_add_user_images(s, "look at this", paths, err, sizeof err));
 
-    char *in = tny_openai_responses_input(session_messages(s), 0, NULL);
+    char *in = tny_openai_responses_input(session_messages(s), false);
     ASSERT(in);
     yyjson_doc *doc = jparse(in, strlen(in));
     yyjson_val *arr = yyjson_doc_get_root(doc);
@@ -4905,7 +4644,7 @@ TEST responses_input_skips_malformed(void) {
     /* message with no role at all */
     yyjson_mut_arr_add_val(msgs, yyjson_mut_obj(d));
 
-    char *in = tny_openai_responses_input(msgs, 0, NULL);
+    char *in = tny_openai_responses_input(msgs, false);
     ASSERT(in);
     yyjson_doc *doc = jparse(in, strlen(in));
     ASSERT(doc);
@@ -5239,6 +4978,29 @@ TEST optimisation_tools_are_read_only_even_in_yolo(void) {
     }
     perm_free(perm);
     tny_ctx_free(ctx);
+    PASS();
+}
+
+TEST native_profile_follows_backend_until_explicitly_configured(void) {
+    ensure_env();
+    unsetenv("TNY_TOOLS");
+    write_settings("{}");
+    tny_ctx *ctx = tny_ctx_load_cli(g_ws, true, true);
+    ASSERT_EQ(TNY_BK_OPENAI, tny_resolve_backend(ctx, "openai"));
+    ASSERT_EQ(TNY_TOOLS_SHELL, ctx->tool_profile);
+    tools_env env = {.ctx = ctx};
+    ASSERT(tool_schema_has(&env, "terminal"));
+    ASSERT_FALSE(tool_schema_has(&env, "read_image"));
+    ASSERT_EQ(TNY_BK_ACP, tny_resolve_backend(ctx, "acp"));
+    ASSERT_EQ(TNY_TOOLS_ALL, ctx->tool_profile);
+    tny_ctx_free(ctx);
+
+    write_settings("{\"tools\":\"all\"}");
+    ctx = tny_ctx_load_cli(g_ws, true, true);
+    ASSERT_EQ(TNY_BK_OPENAI, tny_resolve_backend(ctx, "openai"));
+    ASSERT_EQ(TNY_TOOLS_ALL, ctx->tool_profile);
+    tny_ctx_free(ctx);
+    write_settings("{}");
     PASS();
 }
 
@@ -7858,6 +7620,7 @@ SUITE(core_suite) {
     RUN_TEST(provider_profile_stored_api_key);
     RUN_TEST(provider_write_profile_rules);
     RUN_TEST(embedded_public_runtime_does_not_claim_library_linkage);
+    RUN_TEST(native_profile_follows_backend_until_explicitly_configured);
     RUN_TEST(tool_profile_parsing_precedence_and_ignored_modes);
     RUN_TEST(tool_profile_filters_schema_enforces_and_keeps_custom_tools);
     RUN_TEST(readonly_workspace_permissions_refuse_writes);
@@ -7907,10 +7670,10 @@ SUITE(core_suite) {
     RUN_TEST(session_transcript_materialize_and_stream_share_snapshot_budget);
     RUN_TEST(session_transcript_repeated_reservations_and_active_capture_budget);
     RUN_TEST(session_transcript_budget_preserves_legacy_unbounded_spills);
-    RUN_TEST(session_compaction_unicode_is_durable);
-    RUN_TEST(session_compaction);
-    RUN_TEST(session_working_context_reversible_and_stable);
-    RUN_TEST(session_working_context_preserves_protected_overflow);
+    RUN_TEST(old_context_references_survive_upgrade);
+    RUN_TEST(session_selection_preserves_whole_batches);
+    RUN_TEST(shell_output_is_recoverable_without_disk);
+    RUN_TEST(fork_remaps_selected_skills);
     RUN_TEST(session_recovery_roundtrip);
     RUN_TEST(image_mime_from_magic);
     RUN_TEST(image_data_url_roundtrip);
@@ -7966,7 +7729,4 @@ SUITE(core_suite) {
     RUN_TEST(ui_settings_defaults_and_generated_roundtrips);
     RUN_TEST(ui_global_flags_last_override_wins);
     RUN_TEST(version_string_is_sane);
-    RUN_TEST(session_working_context_ephemeral_utf8_and_reasoning);
-    RUN_TEST(session_working_context_restricted_profiles_keep_results);
-    RUN_TEST(session_working_context_repaired_source_indices);
 }

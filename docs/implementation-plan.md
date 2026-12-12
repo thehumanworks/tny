@@ -25,14 +25,11 @@ the native HTTP tool loop through fetch and `tny_poll`. Streaming decoders must
 retain split-boundary tests. Use fixtures and synthetic credentials, never
 live inference without authorization. Nix invokes the same Makefile.
 
-## Execution server and code-only tools (ADR 0174)
+## Native shell and optional code mode
 
-Replace the provider-facing native tool registry with `run_code`, preserve the
-filtered nested catalog, and execute each bounded Python cell in a fresh process
-of the user's python3 ([ADR 0179](adr/0179-python-code-mode-cpython.md),
-[ADR 0222](adr/0222-host-python3-code-cells.md)) with the OS user's host
-authority ([ADR 0180](adr/0180-host-authorized-python-code-cells.md)). Without
-a usable python3 the native tools stay model-facing.
+[ADR 0223](adr/0223-agent-context.md) makes direct terminal execution and
+agent-selected context the native default. Code mode remains available with
+`TNY_TOOLS=all` ([ADR 0222](adr/0222-host-python3-code-cells.md)).
 Native Chat/Responses and verified ACP share the same authority checks. The
 [acceptance contract](verification/execution-code-mode/contract.md) and
 [evidence ledger](verification/execution-code-mode/evidence.md) track protocol,

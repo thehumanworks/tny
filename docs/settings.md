@@ -11,7 +11,7 @@ get validation, documentation, and completions in JSON-aware editors:
   "effort": { "codex": "xhigh", "openai": "medium" },
   "fast": { "codex": true, "openai": false },
   "permission_mode": "yolo",
-  "tools": "terminal+edit"
+  "tools": "shell"
 }
 ```
 
@@ -133,7 +133,7 @@ child. See [the retrieval contract](adr/0214-explicit-retrieval-agent-presets.md
 | `effort` | string, or per-provider object | `--effort LEVEL` |
 | `fast` | boolean/string, or per-provider object | `--fast` when true/`fast`/`priority`; `--ultrafast` when `ultrafast` (openai Responses, gpt-6-astra or gpt-6.1-sol only); standard tier when false/`default` |
 | `permission_mode` | `ask`, `auto`, or `yolo` | `--permission-mode` |
-| `tools` | `all`, `terminal+edit`, or `terminal` | Native-loop tool profile; `TNY_TOOLS` wins; default `all` ([ADR 0062](adr/0062-native-tool-profiles-advertise-and-enforce.md)) |
+| `tools` | `shell`, `all`, `terminal+edit`, or `terminal` | Native HTTP turns default to `shell`. `TNY_TOOLS` overrides this [profile](features/mcp-and-skills.md#native-tool-profiles). |
 | `web_search_command` | shell command template with `{query}` or `{{query}}` | overrides automatic Codex-login/DDG search; runs like `terminal` ([ADR 0055](adr/0055-web-search-gating-and-command-provider.md)); wins over `web_search_url` |
 | `web_search_url` | URL template with `{query}` or `{{query}}` | overrides automatic Codex-login/DDG search; fetched like `web_fetch` |
 | `web_search_model` | nonempty supported Codex model ID | Independent search service model; default `gpt-5.6-sol`, never the conversation model |

@@ -80,11 +80,11 @@ class Ctx:
             open(os.path.join(self.ws, name), "w").write("x\n")
 
     def env(self, port, **kw):
-        # This fixture exercises the default full tool surface and durable
+        # This fixture exercises the full code-mode tool surface and durable
         # runner behavior. A parent shell or toolchain shim may inject a
         # narrower TNY_TOOLS profile even when the caller unsets it.
         env = dict(os.environ)
-        env.pop("TNY_TOOLS", None)
+        env["TNY_TOOLS"] = "all"
         return dict(
             env,
             HOME=self.home,

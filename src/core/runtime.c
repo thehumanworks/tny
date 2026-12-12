@@ -771,15 +771,14 @@ char *tny_engine_openai_usage_json(tny_engine *e) {
     return e->bk->id == TNY_BK_OPENAI ? tny_backend_openai_usage_json(e->bk) : NULL;
 }
 
-int tny_engine_compact(tny_engine *e, bool force) {
+int tny_engine_compact(tny_engine *e, const char *summary) {
     if (!e || !e->session || e->active) return -1;
-    if (!session_compact_needed(e->session, force)) return 0;
     if (tny_alloc_scope_failed()) return -1;
-    int changed = session_compact(e->session, force);
-    if (tny_alloc_scope_failed()) return -1;
-    int saved = changed >= 0 ? session_save(e->session) : -1;
-    if (tny_alloc_scope_failed()) return -1;
-    return changed >= 0 && saved == 0 ? changed : -1;
+    int changed = session_compact(e->session, summary);
+    if (changed <= 0) return changed;
+    return !tny_alloc_scope_failed() && session_save(e->session) == 0 && !tny_alloc_scope_failed()
+               ? changed
+               : -1;
 }
 
 void tny_engine_free(tny_engine *e) {

@@ -97,7 +97,7 @@ int tny_engine_openai_steps(tny_engine *e);
 const char *tny_engine_openai_toolcalls_json(tny_engine *e);
 char *tny_engine_openai_usage_json(tny_engine *e); /* caller frees */
 
-int tny_engine_compact(tny_engine *e, bool force);
+int tny_engine_compact(tny_engine *e, const char *summary);
 
 /* Runner-only parked continuation. Snapshot includes native turn affinity:
  * strip native.turn_state from the disk checkpoint; carry it privately. */

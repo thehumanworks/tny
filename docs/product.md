@@ -53,15 +53,12 @@ Keep the *user-visible harness*, not another vendor's branding:
 
 ## What tny adds
 
-tny owns tools, permissions and context. Agent tool calls use Python through
-`run_code`, with each native invocation in a fresh execution server
-([ADR 0174](adr/0174-execution-server-code-mode.md)) and each cell in a fresh
-child of the user's own python3 ([ADR 0222](adr/0222-host-python3-code-cells.md)) that acts
-on the host with the OS user's authority, environment and installed packages
-([ADR 0180](adr/0180-host-authorized-python-code-cells.md)); without a usable
-python3 the native tools are model-facing directly; nested tools keep
-tny's permissions and hooks, direct Python effects are not mediated by them. HTTP uses the native agent loop;
-optional ACP agents own their loop and reach tny tools through MCP.
+The native harness owns transcript storage and permissions. The agent chooses
+when to [compact, clear or fork its context](features/sessions.md#working-context).
+Its default interface is one terminal tool. Scripts, memory and project
+instructions let it improve its own workflow. Python code mode is opt-in via
+`TNY_TOOLS=all` ([ADR 0223](adr/0223-agent-context.md)). Optional ACP agents
+own their loop and reach tny tools through MCP.
 BYOK keys come from environment variables; OAuth subscription login and
 refresh are native. Claude models work through configured compatible gateways.
 

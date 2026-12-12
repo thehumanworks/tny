@@ -146,7 +146,8 @@ void help_root_with(const char *extensions) {
 static const char *ask_help =
     "Usage: tny ask [options] [prompt]\n"
     "\n"
-    "Run one noninteractive request, then exit.\n"
+    "Run one noninteractive request, then exit. Native agents use the host shell\n"
+    "by default. Set TNY_TOOLS=all for Python code mode and nested tools.\n"
     "\n"
     "Options:\n"
     "  --json               Write one JSON object to stdout\n"

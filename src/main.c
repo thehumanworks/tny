@@ -72,7 +72,7 @@ int main(int argc, char **argv) {
         /* Not a built-in: maybe a Python tool extension module (ADR 0218).
          * Built-in commands always win over a module of the same name. */
         cli_globals tool = g;
-        tool.standalone_web = !g.backend;
+        tool.standalone_tools = true;
         ctx = cli_make_ctx(&tool);
         rc = ctx ? cmd_tool_ext(ctx, &g, cmd, cargc, cargv) : 127;
         if (rc == 127) {
@@ -149,21 +149,22 @@ int main(int argc, char **argv) {
         (strcmp(cmd, "tool") == 0 || strcmp(cmd, "memory") == 0 || strcmp(cmd, "skill") == 0)) {
         /* No provider unless one is named: subagent then inherits it. */
         cli_globals tool = g;
-        tool.standalone_web = !g.backend;
+        tool.standalone_tools = true;
         ctx = cli_make_ctx(&tool);
         if (ctx) rc = cmd_tool(ctx, &g, cmd, cargc, cargv);
         goto done;
     }
     if (cmd && strcmp(cmd, "mcp") == 0 && cargc >= 1 && strcmp(cargv[0], "serve") == 0) {
         cli_globals serve = g;
-        serve.standalone_web = !g.backend;
+        serve.standalone_tools = true;
         ctx = cli_make_ctx(&serve);
         if (ctx) rc = cmd_mcp_serve(ctx, cargc - 1, cargv + 1);
         goto done;
     }
     if (cmd && strcmp(cmd, "web") == 0) {
         cli_globals web = g;
-        web.standalone_web = true;
+        web.standalone_tools = true;
+        web.backend = NULL;
         ctx = cli_make_ctx(&web);
         if (ctx) rc = cmd_web(ctx, &g, cargc, cargv);
         goto done;

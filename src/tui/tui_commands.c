@@ -31,7 +31,7 @@ static const struct {
     {"resume", "/resume [id|last]"},
     {"continue", "continue selected agent (recover checkpoint); otherwise resume latest"},
     {"rename", "/rename TITLE"},
-    {"compact", "condense the transcript now"},
+    {"compact", "keep latest turn and optional summary"},
     {"quit", "leave tny"},
     {"models", "list provider models"},
     {"model", "/model [ID]"},
@@ -789,8 +789,8 @@ void tui_command(tui *t, const char *line) {
         else {
             if (t->rc) tui_runner_invalidate(t); /* same stale-copy rule as /rename */
             int rc =
-                t->engine ? tny_engine_compact(t->engine, true) : session_compact(t->session, true);
-            if (!t->engine && rc >= 0) session_save(t->session);
+                t->engine ? tny_engine_compact(t->engine, arg) : session_compact(t->session, arg);
+            if (!t->engine && rc > 0 && session_save(t->session) != 0) rc = -1;
             if (tui_runner_mode(t) && !t->engine) tui_runner_defer_rebind(t);
             if (rc > 0) tui_sys(t, "transcript compacted");
             else if (rc == 0) tui_sys(t, "nothing to compact");

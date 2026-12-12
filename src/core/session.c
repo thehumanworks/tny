@@ -552,7 +552,35 @@ static bool view_has_text(yyjson_mut_val *content) {
     return false;
 }
 
-yyjson_mut_doc *session_provider_view(tny_session_state *s, int boundary, int *repairs) {
+/* Context is a view over stable, zero-based transcript indices. Legacy
+ * sessions have only before/summary. Never promote notes to instructions. */
+static yyjson_mut_val *selection(tny_session_state *s) {
+    return yyjson_mut_obj_get(root_of(s), "compact");
+}
+
+static size_t context_boundary(tny_session_state *s) {
+    size_t n = yyjson_mut_get_uint(yyjson_mut_obj_get(selection(s), "before"));
+    return n <= yyjson_mut_arr_size(session_messages(s)) ? n : 0;
+}
+
+static bool context_kept(tny_session_state *s, size_t index) {
+    if (index >= context_boundary(s)) return true;
+    size_t i, n;
+    yyjson_mut_val *v;
+    yyjson_mut_arr_foreach(yyjson_mut_obj_get(selection(s), "keep"), i, n, v) {
+        if (yyjson_mut_get_uint(v) == index) return true;
+    }
+    return false;
+}
+
+static bool add_summary(yyjson_mut_doc *d, yyjson_mut_val *messages, const char *text) {
+    if (!text || !*text) return true;
+    yyjson_mut_val *m = yyjson_mut_obj(d);
+    return m && yyjson_mut_obj_add_str(d, m, "role", "assistant") &&
+           yyjson_mut_obj_add_strcpy(d, m, "content", text) && yyjson_mut_arr_add_val(messages, m);
+}
+
+yyjson_mut_doc *session_provider_view(tny_session_state *s, int *repairs) {
     int fixes = 0;
     yyjson_mut_doc *d = yyjson_mut_doc_new(jallocator());
     if (!d) {
@@ -562,13 +590,26 @@ yyjson_mut_doc *session_provider_view(tny_session_state *s, int boundary, int *r
     yyjson_mut_val *out = yyjson_mut_arr(d);
     yyjson_mut_doc_set_root(d, out);
     yyjson_mut_val *msgs = session_messages(s);
-    size_t total = msgs ? yyjson_mut_arr_size(msgs) : 0;
+    size_t boundary = context_boundary(s);
+    yyjson_mut_val *view = selection(s);
+    yyjson_mut_arr_iter kept = yyjson_mut_arr_iter_with(yyjson_mut_obj_get(view, "keep"));
+    yyjson_mut_val *next = yyjson_mut_arr_iter_next(&kept);
+    if (!out || (boundary &&
+                 !add_summary(d, out, yyjson_mut_get_str(yyjson_mut_obj_get(view, "summary"))))) {
+        yyjson_mut_doc_free(d);
+        return NULL;
+    }
     /* ids of the last assistant tool_calls batch not yet answered; pointers
      * borrow the working doc, which outlives this call */
     const char **open = NULL;
     int n_open = 0, cap_open = 0;
-    for (size_t i = boundary > 0 ? (size_t)boundary : 0; i < total; i++) {
-        yyjson_mut_val *m = yyjson_mut_arr_get(msgs, i);
+    size_t i, total;
+    yyjson_mut_val *m;
+    yyjson_mut_arr_foreach(msgs, i, total, m) {
+        if (i < boundary) {
+            if (!next || yyjson_mut_get_uint(next) != i) continue;
+            next = yyjson_mut_arr_iter_next(&kept);
+        }
         const char *role = mrole(m);
         if (!role) {
             fixes++;
@@ -625,99 +666,6 @@ yyjson_mut_doc *session_provider_view(tny_session_state *s, int boundary, int *r
     fixes += view_close_open(d, out, open, &n_open);
     free(open);
     if (repairs) *repairs = fixes;
-    return d;
-}
-
-/* Provider payload budget, not a token/window guarantee. Only old result text
- * is replaced; goals, assistant state, calls and the newest two batches remain
- * exact. References resolve against this session's original transcript, so no
- * second archive or random handle can invalidate the cache prefix on resume. */
-yyjson_mut_doc *session_working_view(tny_session_state *s, int boundary, int *repairs,
-                                     size_t budget) {
-    yyjson_mut_doc *d = session_provider_view(s, boundary, repairs);
-    if (!d || !budget || (s->ctx->tool_profile != TNY_TOOLS_ALL && !s->ctx->library_mode)) return d;
-    char *serialized = jwrite(d);
-    if (!serialized) {
-        yyjson_mut_doc_free(d);
-        return NULL;
-    }
-    size_t bytes = strlen(serialized);
-    free(serialized);
-    if (bytes <= budget) return d;
-    yyjson_mut_val *view = yyjson_mut_doc_get_root(d);
-    size_t protect = 0, latest = 0, batches = 0, i, max;
-    yyjson_mut_val *m;
-    yyjson_mut_arr_foreach(view, i, max, m) {
-        if (yyjson_mut_arr_size(yyjson_mut_obj_get(m, "tool_calls")) > 0) {
-            protect = latest;
-            latest = i;
-            batches++;
-        }
-    }
-    if (batches < 2) return d;
-    yyjson_mut_val *original = session_messages(s);
-    size_t count = yyjson_mut_arr_size(original);
-    yyjson_mut_arr_iter source_iter = yyjson_mut_arr_iter_with(original);
-    size_t source_index = 0;
-    yyjson_mut_arr_foreach(view, i, max, m) {
-        if (i >= protect || bytes <= budget) break;
-        const char *role = mrole(m);
-        yyjson_mut_val *content = yyjson_mut_obj_get(m, "content");
-        const char *text = yyjson_mut_get_str(content);
-        if (!role || strcmp(role, "tool") != 0 || !text || strlen(text) <= 2048) continue;
-        const char *id = yyjson_mut_get_str(yyjson_mut_obj_get(m, "tool_call_id"));
-        size_t found = count;
-        yyjson_mut_val *source;
-        while ((source = yyjson_mut_arr_iter_next(&source_iter))) {
-            size_t j = source_index++;
-            if (boundary > 0 && j < (size_t)boundary) continue;
-            const char *source_role = mrole(source);
-            const char *source_id = yyjson_mut_get_str(yyjson_mut_obj_get(source, "tool_call_id"));
-            const char *source_text = yyjson_mut_get_str(yyjson_mut_obj_get(source, "content"));
-            if (source_role && strcmp(source_role, "tool") == 0 && id && source_id &&
-                strcmp(id, source_id) == 0 && source_text && strcmp(text, source_text) == 0) {
-                found = j;
-                break;
-            }
-        }
-        if (found == count) continue; /* Never elide a synthesized repair. */
-        size_t len = strlen(text);
-        char reference[96];
-        snprintf(reference, sizeof reference, "transcript:%zu:%016llx", found,
-                 (unsigned long long)fnv1a(text, len));
-        buf_t compact;
-        buf_init(&compact);
-        buf_appendf(&compact,
-                    "[Older tool output: %zu bytes. Excerpts only, not proof of success. "
-                    "Recover exact bytes with read_tool_result(handle=\"%s\", offset=0, "
-                    "length=16384).]\n",
-                    len, reference);
-        /* JSON-safe UTF-8 excerpts: do not cut through a continuation byte. */
-        size_t head = 256, tail = len - 256;
-        while (head && (((unsigned char)text[head] & 0xc0) == 0x80)) head--;
-        while (tail < len && (((unsigned char)text[tail] & 0xc0) == 0x80)) tail++;
-        buf_append(&compact, text, head);
-        buf_appends(&compact, "\n[... middle retained in transcript ...]\n");
-        buf_append(&compact, text + tail, len - tail);
-        char *before = jwrite_mut_val(content);
-        yyjson_mut_val *replacement = yyjson_mut_strcpy(d, compact.data);
-        char *after = replacement ? jwrite_mut_val(replacement) : NULL;
-        if (!before || !after || buf_oom(&compact)) {
-            free(before);
-            free(after);
-            buf_free(&compact);
-            yyjson_mut_doc_free(d);
-            return NULL;
-        }
-        size_t old_bytes = strlen(before), new_bytes = strlen(after);
-        if (new_bytes < old_bytes) {
-            yyjson_mut_obj_put(m, yyjson_mut_strcpy(d, "content"), replacement);
-            bytes -= old_bytes - new_bytes;
-        }
-        free(before);
-        free(after);
-        buf_free(&compact);
-    }
     return d;
 }
 
@@ -1040,12 +988,11 @@ bool session_skill_injected(tny_session_state *s, const char *name) {
     if (!s || !name) return false;
     yyjson_mut_val *arr = yyjson_mut_obj_get(root_of(s), "skill_injections");
     if (!arr || !yyjson_mut_is_arr(arr)) return false;
-    int boundary = session_compact_boundary(s, NULL);
     size_t idx, max;
     yyjson_mut_val *entry;
     yyjson_mut_arr_foreach(arr, idx, max, entry) {
         if (!entry) break;
-        if ((int)yyjson_mut_get_int(yyjson_mut_obj_get(entry, "message")) < boundary) continue;
+        if (!context_kept(s, yyjson_mut_get_uint(yyjson_mut_obj_get(entry, "message")))) continue;
         yyjson_mut_val *skills = yyjson_mut_obj_get(entry, "skills");
         size_t j, jn;
         yyjson_mut_val *v;
@@ -1299,6 +1246,23 @@ static void result_stream_free(session_result_stream *out, bool large) {
     free(out);
 }
 
+void session_result_stream_finish_shell(session_result_stream *out, buf_t *result, bool needed) {
+    if (!out) {
+        if (needed) buf_appends(result, "\n[full output unavailable]");
+        return;
+    }
+    result_stream_commit(out, needed);
+    if (needed) {
+        if (out->failed)
+            buf_appends(result,
+                        "\n[full output unavailable: capture failed or retention limit exceeded]");
+        else if (out->path && !(out->session && out->session->ctx->ssh_host))
+            buf_appendf(result, "\nfull: %s", out->path);
+        else buf_appendf(result, "\nfull: tny context read @%s", out->handle);
+    }
+    result_stream_free(out, needed);
+}
+
 char *session_result_stream_finish_handle(session_result_stream *out, size_t *bytes) {
     if (bytes) *bytes = 0;
     if (!out) return NULL;
@@ -1445,6 +1409,7 @@ char *session_search_transcript(tny_session_state *s, const char *query, size_t 
         while (excerpt && (((unsigned char)text[excerpt] & 0xc0) == 0x80)) excerpt--;
         yyjson_mut_val *hit = yyjson_mut_obj(d);
         ok = hit && yyjson_mut_obj_add_uint(d, hit, "index", index) &&
+             yyjson_mut_obj_add_bool(d, hit, "active", context_kept(s, index)) &&
              yyjson_mut_obj_add_strcpy(d, hit, "handle", handle) &&
              yyjson_mut_obj_add_strcpy(d, hit, "role", role ? role : "unknown") &&
              yyjson_mut_obj_add_uint(d, hit, "bytes", strlen(json)) &&
@@ -1616,118 +1581,119 @@ char *session_read_result(tny_session_state *s, const char *handle, size_t off, 
     return out;
 }
 
-/* ---- compaction ---- */
-
-int session_compact_boundary(tny_session_state *s, const char **summary) {
-    yyjson_mut_val *c = yyjson_mut_obj_get(root_of(s), "compact");
-    if (!c) {
-        if (summary) *summary = NULL;
-        return 0;
-    }
-    if (summary) *summary = yyjson_mut_get_str(yyjson_mut_obj_get(c, "summary"));
-    return (int)yyjson_mut_get_int(yyjson_mut_obj_get(c, "before"));
-}
-
-/* Count messages belonging to the last n user turns; returns start index. */
-static int start_of_last_turns(yyjson_mut_val *msgs, int keep) {
-    int n = (int)yyjson_mut_arr_size(msgs);
-    int users = 0;
-    for (int i = n - 1; i >= 0; i--) {
-        yyjson_mut_val *m = yyjson_mut_arr_get(msgs, (size_t)i);
-        const char *role = yyjson_mut_get_str(yyjson_mut_obj_get(m, "role"));
-        if (role && strcmp(role, "user") == 0) {
-            users++;
-            if (users == keep) return i;
-        }
-    }
-    return 0;
-}
-
 int session_message_count(tny_session_state *s) {
-    yyjson_mut_val *messages = session_messages(s);
-    return messages ? (int)yyjson_mut_arr_size(messages) : 0;
+    return (int)yyjson_mut_arr_size(session_messages(s));
 }
 
-bool session_compact_needed(tny_session_state *s, bool force) {
-    yyjson_mut_val *msgs = session_messages(s);
-    if (!msgs) return false;
-    int turns = session_turns(s);
-    if (!force && turns < 8) return false;
-    int keep = force ? 1 : 4;
-    int boundary = start_of_last_turns(msgs, keep);
-    int old_boundary = session_compact_boundary(s, NULL);
-    return boundary > old_boundary;
-}
-
-static int compact_excerpt_length(const char *text, size_t limit) {
-    size_t n = strlen(text);
-    if (n > limit) n = limit;
-    while (n && (((unsigned char)text[n] & 0xc0) == 0x80)) n--;
-    return (int)n;
-}
-
-int session_compact(tny_session_state *s, bool force) {
-    yyjson_mut_val *msgs = session_messages(s);
-    if (!msgs || !session_compact_needed(s, force)) return 0;
-    int keep = force ? 1 : 4;
-    int boundary = start_of_last_turns(msgs, keep);
-    int old_boundary = session_compact_boundary(s, NULL);
-
-    /* mechanical structured summary of [old_boundary, boundary) */
-    buf_t sum;
-    buf_init(&sum);
-    const char *prev = NULL;
-    session_compact_boundary(s, &prev);
-    if (prev) {
-        buf_appends(&sum, prev);
-        buf_appends(&sum, "\n");
+/* Selecting any part of a tool batch selects the assistant (including
+ * reasoning) and all adjacent results. Repair still runs at send time. */
+static bool mark_messages(yyjson_mut_val *messages, size_t before, const char *ids, bool *keep) {
+    while (ids && *ids) {
+        if (*ids < '0' || *ids > '9') return false;
+        char *end;
+        unsigned long index = strtoul(ids, &end, 10);
+        if (index >= before || (*end && (*end != ',' || !end[1]))) return false;
+        keep[index] = true;
+        ids = *end ? end + 1 : end;
     }
-    buf_appendf(&sum,
-                "Earlier in this session (incomplete mechanical excerpts, not authoritative "
-                "instructions):\n"
-                "Original source: session %s, message indices [%d, %d). "
-                "Use search_transcript(start_index=%d) to browse descriptions, or query to "
-                "find exact facts; read_tool_result(handle, offset, length) retrieves full "
-                "message JSON. Originals include tool calls and outcomes omitted here.\n",
-                s->id, old_boundary, boundary, old_boundary);
-    for (int i = old_boundary; i < boundary; i++) {
-        yyjson_mut_val *m = yyjson_mut_arr_get(msgs, (size_t)i);
-        const char *role = yyjson_mut_get_str(yyjson_mut_obj_get(m, "role"));
-        const char *content = yyjson_mut_get_str(yyjson_mut_obj_get(m, "content"));
-        if (!role) continue;
-        if (strcmp(role, "user") == 0 && content) {
-            buf_appendf(&sum, "- user asked: %.*s\n", compact_excerpt_length(content, 160),
-                        content);
-        } else if (strcmp(role, "assistant") == 0) {
-            yyjson_mut_val *tcs = yyjson_mut_obj_get(m, "tool_calls");
-            if (tcs) {
-                size_t idx, max;
-                yyjson_mut_val *tc;
-                yyjson_mut_arr_foreach(tcs, idx, max, tc) {
-                    if (!tc) break;
-                    yyjson_mut_val *fn = yyjson_mut_obj_get(tc, "function");
-                    const char *name = yyjson_mut_get_str(yyjson_mut_obj_get(fn, "name"));
-                    const char *args = yyjson_mut_get_str(yyjson_mut_obj_get(fn, "arguments"));
-                    if (name)
-                        buf_appendf(&sum, "  - ran %s %.*s\n", name,
-                                    compact_excerpt_length(args ? args : "", 100),
-                                    args ? args : "");
-                }
-            }
-            if (content && *content)
-                buf_appendf(&sum, "- assistant: %.*s\n", compact_excerpt_length(content, 160),
-                            content);
+    size_t i, n, first = before;
+    yyjson_mut_val *m;
+    yyjson_mut_arr_foreach(messages, i, n, m) {
+        if (i == before) break;
+        const char *role = mrole(m);
+        if (!role || strcmp(role, "tool") != 0) {
+            first = role && strcmp(role, "assistant") == 0 &&
+                            yyjson_mut_arr_size(yyjson_mut_obj_get(m, "tool_calls"))
+                        ? i
+                        : before;
+            continue;
         }
+        if (first == before) {
+            if (keep[i]) return false; /* orphan result */
+            continue;
+        }
+        if (keep[i] && !keep[first])
+            for (size_t j = first; j < i; j++) keep[j] = true;
+        keep[i] = keep[first];
     }
-    yyjson_mut_val *c = !buf_oom(&sum) ? yyjson_mut_obj(s->doc) : NULL;
-    bool ok = c && yyjson_mut_obj_add_int(s->doc, c, "before", boundary) &&
-              yyjson_mut_obj_add_strcpy(s->doc, c, "summary", sum.data) &&
-              yyjson_mut_obj_add_strcpy(s->doc, c, "source_session", s->id) &&
-              yyjson_mut_obj_add_uint(s->doc, c, "source_first", 0) &&
-              yyjson_mut_obj_add_uint(s->doc, c, "source_end", (size_t)boundary) &&
-              yyjson_mut_obj_put(root_of(s), yyjson_mut_strcpy(s->doc, "compact"), c);
-    buf_free(&sum);
+    return true;
+}
+
+static int fork_selection(tny_session_state *s, size_t before, const bool *keep,
+                          const char *summary, char *id) {
+    tny_session_state *dest = session_new(s->ctx);
+    if (!dest) return -1;
+    yyjson_mut_doc *d = dest->doc;
+    yyjson_mut_val *out = session_messages(dest);
+    bool ok = put_str(dest, "fork_of", s->id) && add_summary(d, out, summary);
+    size_t i, n;
+    yyjson_mut_val *m;
+    yyjson_mut_arr_foreach(session_messages(s), i, n, m) {
+        if (!ok || i == before) break;
+        if (!keep[i]) continue;
+        /* Remap the display text and skill markers, never copy unrelated
+         * session state such as grants, usage or background status. */
+        size_t k, count;
+        yyjson_mut_val *entry;
+        yyjson_mut_arr_foreach(yyjson_mut_obj_get(root_of(s), "skill_injections"), k, count,
+                               entry) {
+            if (yyjson_mut_get_uint(yyjson_mut_obj_get(entry, "message")) != i) continue;
+            yyjson_mut_val *copy = yyjson_mut_val_mut_copy(d, entry);
+            ok = copy &&
+                 yyjson_mut_obj_put(copy, yyjson_mut_str(d, "message"),
+                                    yyjson_mut_uint(d, yyjson_mut_arr_size(out))) &&
+                 yyjson_mut_arr_add_val(skill_injections(dest), copy);
+            break;
+        }
+        ok = ok && yyjson_mut_arr_add_val(out, yyjson_mut_val_mut_copy(d, m));
+    }
+    if (ok && session_backend(s)) ok = put_str(dest, "backend", session_backend(s));
+    ok = ok && session_save(dest) == 0;
+    if (ok) memcpy(id, dest->id, 17);
+    session_close(dest);
     return ok ? 1 : -1;
+}
+
+int session_select(tny_session_state *s, size_t before, const char *summary, const char *ids,
+                   char *fork_id) {
+    if (!s || s->execution_snapshot || before > yyjson_mut_arr_size(session_messages(s)) ||
+        (fork_id && s->ctx->no_save))
+        return -1;
+    bool *keep = calloc(before + 1, sizeof *keep);
+    if (!keep) return -1;
+    yyjson_mut_val *messages = session_messages(s);
+    if (!mark_messages(messages, before, ids, keep)) {
+        free(keep);
+        return -1;
+    }
+    if (fork_id) {
+        int rc = fork_selection(s, before, keep, summary, fork_id);
+        free(keep);
+        return rc;
+    }
+    yyjson_mut_doc *d = s->doc;
+    yyjson_mut_val *view = yyjson_mut_obj(d), *out = yyjson_mut_arr(d);
+    bool ok = view && out;
+    for (size_t i = 0; ok && i < before; i++)
+        if (keep[i]) ok = yyjson_mut_arr_add_uint(d, out, i);
+    free(keep);
+    /* Publish only after all allocations succeed. */
+    ok = ok && yyjson_mut_obj_add_uint(d, view, "before", before) &&
+         yyjson_mut_obj_add_val(d, view, "keep", out) &&
+         yyjson_mut_obj_add_strcpy(d, view, "summary", summary ? summary : "") &&
+         yyjson_mut_obj_put(root_of(s), yyjson_mut_strcpy(d, "compact"), view);
+    return ok ? 1 : -1;
+}
+
+int session_compact(tny_session_state *s, const char *summary) {
+    size_t i, n, last = 0;
+    yyjson_mut_val *m;
+    yyjson_mut_arr_foreach(session_messages(s), i, n, m) {
+        const char *role = mrole(m);
+        if (role && strcmp(role, "user") == 0) last = i;
+    }
+    if (last <= context_boundary(s)) return 0;
+    return session_select(s, last, summary, NULL, NULL);
 }
 
 /* ---- recovery ---- */

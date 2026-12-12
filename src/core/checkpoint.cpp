@@ -275,7 +275,7 @@ context restore(yyjson_val *r) {
     check(c->backend >= unresolved_backend && c->backend < TNY_BK_COUNT);
     restore_number(c->max_steps, jget(r, "max_steps"));
     restore_enum(c->perm_mode, jget(r, "perm_mode"), TNY_MODE_ASK, TNY_MODE_YOLO);
-    restore_enum(c->tool_profile, jget(r, "tool_profile"), TNY_TOOLS_ALL, TNY_TOOLS_TERMINAL);
+    restore_enum(c->tool_profile, jget(r, "tool_profile"), TNY_TOOLS_ALL, TNY_TOOLS_SHELL);
     restore_enum(c->image_input, jget(r, "image_input"), TNY_IMAGE_INPUT_UNKNOWN,
                  TNY_IMAGE_INPUT_CONFIGURED_UNSUPPORTED);
     restore_number(c->max_tool_result_bytes, jget(r, "max_tool_result_bytes"), size_t{32768});
@@ -417,7 +417,7 @@ context recover(const tny_ctx *resolved, yyjson_val *saved) {
           resolved->backend == TNY_BK_OPENAI && jget_int(saved, "backend", -1) == TNY_BK_OPENAI &&
           !jget_bool(saved, "no_save", true) && !jget_bool(saved, "library_mode", true) &&
           jget_int(saved, "perm_mode", -1) >= TNY_MODE_ASK &&
-          jget_int(saved, "tool_profile", 99) <= TNY_TOOLS_TERMINAL);
+          jget_int(saved, "tool_profile", 99) <= TNY_TOOLS_SHELL);
     check(jget_int(saved, "perm_mode", 99) <= resolved->perm_mode &&
           jget_int(saved, "tool_profile", -1) >= resolved->tool_profile); // CP6 authority oracle
     check(!resolved->workspace_read_only || jget_bool(saved, "workspace_read_only", false));

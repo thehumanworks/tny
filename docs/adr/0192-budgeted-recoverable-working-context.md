@@ -1,6 +1,6 @@
 # ADR 0192: Recoverable working context at request boundaries
 
-Status: accepted
+Status: superseded by [0223](0223-agent-context.md)
 
 ## Problem
 
