@@ -4,8 +4,9 @@ Build a small harness agents can understand and change. The user's task and
 verified output come first. The host provides a shell. The agent owns its
 scripts, notes, instructions and working context.
 
-Read [README.md](README.md), [the operating notes](docs/README.md) and
-[ADR 0224](docs/adr/0224-one-terminal.md) before changing behavior.
+Read [README.md](README.md), [the operating notes](docs/README.md),
+[ADR 0224](docs/adr/0224-one-terminal.md) and [ADR 0225](docs/adr/0225-interactive-cli.md)
+before changing behavior.
 Record changes to these decisions in a new ADR. `CLAUDE.md` links here.
 
 ## Invariants
@@ -26,7 +27,9 @@ Record changes to these decisions in a new ADR. `CLAUDE.md` links here.
 
 ## Map
 
-- `src/main.cpp` owns CLI options and runner lifetime.
+- `src/main.cpp` owns CLI options and runner lifetime. `src/tui.hpp` draws the screen.
+- `src/signin.cpp` owns CLI credentials. `src/oauth.cpp` handles the loopback
+  callback and ID token verification.
 - `src/turn.cpp` builds instructions, dispatches terminal calls and owns the loop.
 - `src/host.c` owns process groups, pipes, timeouts and text boundaries.
 - `src/session.cpp` owns history, selection, persistence, memory and output handles.

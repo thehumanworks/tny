@@ -10,28 +10,39 @@ a terminal. It provides no sandbox. Ephemeral runs can still change files.
 
 ## Run
 
-Build on modern Linux or macOS with a C11 compiler, C++20 compiler, make and
-libcurl headers and runtime (7.85+). On Debian or Ubuntu install
-`build-essential libcurl4-openssl-dev`. The JSON parser is vendored.
-
-Set `OPENAI_API_KEY` in your environment. ChatGPT sign-in is no longer supported.
+Build on Linux or macOS with make, C11 and C++20 compilers, libcurl 7.85+
+and OpenSSL 3 development files. On Debian or Ubuntu install
+`build-essential libcurl4-openssl-dev libssl-dev`. On macOS install the
+Command Line Tools and `brew install openssl@3`. The JSON parser is vendored.
 
 ```sh
 make -j4
+build/tny
+```
+
+In the terminal UI, type `/login` to **Continue with ChatGPT** in your browser.
+You can also run `build/tny login` before starting a session. If you prefer an
+API key, set `OPENAI_API_KEY`. A configured key takes precedence over ChatGPT.
+The header shows the active credential, model, permission mode and session.
+Use `/sessions`, `/resume ID`, `/new`, `/status`, `/logout` or `/quit`.
+Run `tny status` or `tny logout` from the shell.
+
+For batch use, pass a prompt or pipe it into `tny ask`.
+
+```sh
 build/tny ask 'Find the smallest failing test and run it'
 build/tny ask --resume last --json 'Fix it and rerun the test'
 build/tny sessions
 build/tny session last
 ```
 
-Run `build/tny` for an interactive line prompt. Use `/new`, `/resume ID` or
-`/quit`. Pipe a prompt into `tny ask` for batch use. `--cwd DIR` selects
-the workspace. `--max-steps N` caps provider requests. `--ephemeral` skips
+`--cwd DIR` selects the workspace. `--max-steps N` caps provider requests. `--ephemeral` skips
 persistent session, output and memory writes. See `tny --help` for options.
 
 The CLI and C library default to `gpt-6.3-astra` for OpenAI. To override the
 CLI default, set `OPENAI_MODEL` or pass `--model gpt-6.2-sol` for one run.
-The Responses API is the default. For another OpenAI-compatible
+ChatGPT sign-in uses OpenAI’s public Responses API. Model availability depends
+on your account. For another OpenAI-compatible
 endpoint set `--base-url` and `--wire-api chat` or `responses`. Only point a
 credential at a server you trust. A named profile such as `--provider local`
 uses `LOCAL_API_KEY`, `LOCAL_BASE_URL` and `LOCAL_MODEL`. It defaults to Chat.
@@ -64,7 +75,7 @@ saved session. A fork shares files with its parent and has independent history.
 ## Build and verify
 
 ```sh
-make test                           # offline, Node 20+ for the HTTP fixture
+make test                           # offline, Node 20+ and Linux util-linux for the TUI test
 make quality                        # also checks clang-format
 make leaks                          # Linux, AddressSanitizer and UBSan
 make install PREFIX="$HOME/.local"  # installs one executable
@@ -74,7 +85,6 @@ nix flake check                     # or nix build, nix develop
 
 The shipped harness has no interpreter dependency beyond the host shell.
 [ADR 0224](docs/adr/0224-one-terminal.md) records the live task comparison,
-latency measurements and compatibility changes. The former SDKs, Python
-execution service, extra tool profiles, external agent bridges, full-screen
-TUI and browser build are retired. See the [migration notes](docs/README.md)
+latency measurements and compatibility changes. [ADR 0225](docs/adr/0225-interactive-cli.md)
+covers the TUI and ChatGPT login. See the [migration notes](docs/README.md)
 before upgrading existing workflows.

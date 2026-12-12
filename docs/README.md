@@ -1,12 +1,34 @@
 # Operating tny
 
-See the [quick start](../README.md) and [decision record](adr/0224-one-terminal.md).
+See the [quick start](../README.md), [agent loop](adr/0224-one-terminal.md)
+and [interactive CLI](adr/0225-interactive-cli.md).
 Earlier ADRs describe earlier releases. The current product has one native
 agent loop.
 
 ## Credentials and instructions
 
-Set the API key in the environment. Never put it in a prompt, instructions,
+Run `tny` in a terminal to use the full-screen UI. Type `/help` for commands.
+`TERM=dumb` uses a line prompt. Piped input and `tny ask` run a single turn.
+
+Use `tny login` or `/login` for ChatGPT. Complete the browser flow on the
+machine running tny. `tny login --no-browser` prints the link without opening
+it. For SSH, forward the loopback port in the link's `redirect_uri` (normally
+1455) to the same port on the remote machine. Keep the link private.
+
+`tny login work` creates or reauthorizes a separate registration. Use
+`tny login default` to return to the original account. `tny status` shows
+the active credential without calling OpenAI. The CLI only sends ChatGPT
+credentials to the public OpenAI Responses API. An explicit API key takes
+precedence. Unset `OPENAI_API_KEY` to use a saved ChatGPT login.
+
+The default registration is stored in `~/.tny/openai-auth.json`, named ones
+in `~/.tny/openai-accounts/`. Tokens refresh on demand. `tny logout` attempts
+revocation and clears local tokens for the selected account. Use
+`tny logout --forget` to remove that registration too. Neither deletes the
+stable host ID in `~/.tny/openai-host-id`. Protect these files like API keys.
+The C library continues to use caller-supplied credentials.
+
+If using an API key, set it in the environment. Never put it in a prompt, instructions,
 URL or settings file. The CLI unsets the selected credential variable before
 starting shell commands. A process running with your permissions can still
 access other credentials and files. Shell output may be sent to the model.
@@ -74,8 +96,8 @@ Multimodal messages are unsupported. Finish any old runners before switching.
 | --- | --- |
 | Tool profiles, Python cells, extension SDKs, MCP and ACP | One terminal. Use ordinary host commands or scripts. The old profile variable has no effect. |
 | Background jobs, worker pools, workflows and remote adapters | Use the host's scheduler or shell utilities. There is no built-in job supervision. |
-| OAuth, subscription backends and vendor launchers | Set credentials for a native OpenAI-compatible HTTP endpoint. |
-| Full-screen TUI and browser runtime | The native CLI has an interactive line prompt and batch mode. |
+| Subscription backends and vendor launchers | Use ChatGPT sign-in for OpenAI Responses or a key for an OpenAI-compatible endpoint. |
+| Previous terminal dashboard and browser runtime | The CLI has a small full-screen TUI and batch mode. |
 | Automatic release jobs, website generator, language packages and Nix modules | Build with make or the pinned flake. The native executable and optional C library have separate install targets. |
 
 ### C clients

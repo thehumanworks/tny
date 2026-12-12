@@ -205,6 +205,7 @@ async function test() {
     assert.equal(requests[0].model, defaultModel)
     await ask([], ['--ephemeral', '--model', 'gpt-6.2-sol'])
     assert.equal(requests[0].model, 'gpt-6.2-sol')
+    env.OPENAI_MODEL = 'gpt-6.2-sol'
     await ask([
         { name: 'run_code', args: { code: "open('hidden','w')" } },
         { name: 'write_file', args: { path: 'hidden', content: 'wrong' } },

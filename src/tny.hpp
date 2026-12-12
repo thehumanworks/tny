@@ -39,7 +39,7 @@ struct Lock {
     int fd = -1;
     Lock() = default;
     Lock(const Lock &) = delete;
-    void acquire(const fs::path &path);
+    void acquire(const fs::path &path, bool wait = false);
     ~Lock();
 };
 struct Session {
@@ -65,6 +65,8 @@ struct Usage {
     string json() const;
 };
 struct IO {
+    std::function<string()> access_token;
+    std::function<void(string_view)> command;
     std::function<bool()> cancelled = [] { return false; };
     std::function<void(string_view)> text = [](string_view) {};
     std::function<bool(const Call &, const string &)> allow;
@@ -75,12 +77,13 @@ struct Result {
     int status = 0;
     string json(const Session &s) const;
 };
+void publish(const fs::path &path, string_view data, bool sync = true);
 string read_file(const fs::path &path);
 string optional_file(const fs::path &path);
 string memory(const Config &cfg, const vector<string> &words);
 string instructions(const Config &cfg);
 vector<string> sessions(const Config &cfg);
-string stamp();
+string stamp(size_t seconds = 0);
 string random_id();
 string prefix(string_view text, size_t limit);
 Result turn(Session &session, const string &prompt, IO &io);

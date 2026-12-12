@@ -1,0 +1,247 @@
+// A real loopback callback and signed ID tokens, with no account or network access.
+import assert from 'node:assert/strict'
+import { execFile, spawn } from 'node:child_process'
+import { createHash, generateKeyPairSync, sign } from 'node:crypto'
+import { once } from 'node:events'
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:http'
+import { tmpdir } from 'node:os'
+import { resolve } from 'node:path'
+import { promisify } from 'node:util'
+
+const binary = resolve(process.argv[2], 'tny')
+const home = mkdtempSync(tmpdir() + '/tny-signin-')
+const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 })
+const jwk = { ...publicKey.export({ format: 'jwk' }), kid: 'signing', alg: 'RS256' }
+const json = JSON.stringify
+const b64 = obj => Buffer.from(json(obj)).toString('base64url')
+const resource = 'https://api.openai.com/v1'
+const scope = 'openid profile email offline_access resource.invoke chatgpt.tokens.use.direct'
+let pending, fault, host, refreshes = 0, exchanges = 0, revoked, turns = 0, interactive = false
+let client = 'oaiapp_test', expected = 'fixture-access'
+function jwt() {
+    const header = b64({ alg: 'RS256', kid: jwk.kid })
+    const payload = b64({
+        iss: fault === 'issuer' ? 'https://wrong.invalid' : issuer,
+        aud: [fault === 'audience' ? 'another' : client],
+        sub: fault === 'subject' ? 'other' : 'subject', email: 'user@example.org',
+        exp: Math.floor(Date.now()/1000) + (fault === 'expired' ? -60 : 600),
+        nonce: fault === 'nonce' ? 'wrong' : pending.nonce,
+    })
+    const data = header + '.' + payload
+    const signature = sign('RSA-SHA256', Buffer.from(data), privateKey)
+    if (fault === 'signature') signature[0] ^= 1
+    return data + '.' + signature.toString('base64url')
+}
+
+const server = createServer(async (req, res) => {
+    let body = ''
+    for await (const chunk of req) body += chunk
+    if (req.url === '/v1/responses') {
+        assert.equal(req.headers.authorization, 'Bearer ' + expected)
+        const request = JSON.parse(body)
+        assert.equal(request.model, 'gpt-6.2-sol')
+        assert.deepEqual(request.tools.map(tool => tool.name), ['terminal'])
+        assert.equal(request.store, false)
+        ++turns
+        const event = interactive && !request.input.some(x => x.type === 'function_call_output')
+            ? { type: 'response.output_item.done', output_index: 0, item: {
+                type: 'function_call', name: 'terminal', call_id: 'tui',
+                arguments: json({ command: 'printf visible' }),
+            } }
+            : { type: 'response.output_text.delta', delta: interactive ? 'answer\u001b[2Jok' : 'done' }
+        const done = { type: 'response.completed', response: { status: 'completed' } }
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+        return res.end([event, done].map(e => 'data: ' + json(e) + '\n\n').join(''))
+    }
+    assert.equal(req.headers.authorization, undefined)
+    if (req.url === '/.well-known/jwks.json') return res.end(json({ keys: [jwk] }))
+    assert.equal(req.method, 'POST')
+    assert.match(req.headers['content-type'], /^application\/x-www-form-urlencoded/)
+    const form = Object.fromEntries(new URLSearchParams(body))
+    assert.equal(form.client_id, client)
+    if (req.url === '/api/accounts/oauth/revoke') {
+        assert.equal(form.token_type_hint, 'refresh_token')
+        revoked = form.token
+        return res.end()
+    }
+    assert.equal(req.url, '/api/accounts/oauth/token')
+    assert.equal(form.resource, resource)
+    if (form.grant_type === 'refresh_token') {
+        ++refreshes
+        assert.equal(form.refresh_token, 'fixture-refresh')
+        assert.equal(form.scope, undefined)
+        if (fault === 'invalid_grant') {
+            res.writeHead(400)
+            return res.end(json({ error: 'invalid_grant', error_description: 'fixture-secret' }))
+        }
+        return res.end(json({ access_token: 'rotated-access', refresh_token: 'rotated-refresh', expires_in: 3600 }))
+    }
+    ++exchanges
+    assert.equal(form.grant_type, 'authorization_code')
+    assert.equal(form.code, 'fixture+code=')
+    assert.equal(form.redirect_uri, pending.redirect_uri)
+    assert.equal(createHash('sha256').update(form.code_verifier).digest('base64url'), pending.code_challenge)
+    res.end(json({
+        id_token: jwt(), scope: fault === 'scope' ? 'openid chatgpt.tokens.use.direct.extra' : scope,
+        access_token: 'fixture-access', refresh_token: 'fixture-refresh', token_type: 'Bearer', expires_in: 3600,
+    }))
+})
+server.listen(0, '127.0.0.1')
+await once(server, 'listening')
+const port = server.address().port
+const issuer = 'http://127.0.0.1:' + port
+const env = {
+    HOME: home, PATH: process.env.PATH, OPENAI_MODEL: 'gpt-6.2-sol',
+    ASAN_OPTIONS: process.env.ASAN_OPTIONS, UBSAN_OPTIONS: process.env.UBSAN_OPTIONS,
+    TNY_OPENAI_OAUTH_ISSUER: issuer, OPENAI_BASE_URL: issuer + '/v1',
+}
+const dir = home + '/.tny/loopback-' + port
+const file = dir + '/openai-auth.json'
+const saved = () => JSON.parse(readFileSync(file))
+const expire = () => writeFileSync(file, json({ ...saved(), expires_at: '2000-01-01T00:00:00Z' }))
+const opts = { cwd: home, env, timeout: 15000 }
+const run = (args, extra) => promisify(execFile)(binary, args, { ...opts, env: { ...env, ...extra } })
+const ask = ['ask', '--ephemeral', 'check']
+const noSecrets = text => assert.doesNotMatch(text, /fixture-|rotated-|fixture\+code|eyJhbGci/)
+
+async function callback(url, returning) {
+    const start = new URL(url)
+    assert.equal(start.origin + start.pathname, issuer + '/api/accounts/authorize')
+    pending = Object.fromEntries(start.searchParams)
+    assert.equal(pending.client_id, returning ? client : 'dynamic_agent_client')
+    assert.equal(pending.agent_name_hint, returning ? undefined : 'tny')
+    assert.equal(pending.resource, resource)
+    assert.equal(pending.scope, scope)
+    assert.equal(pending.code_challenge_method, 'S256')
+    assert.match(pending.redirect_uri, /^http:\/\/127\.0\.0\.1:\d+\/auth\/callback$/)
+    assert.match(pending.ext_agent_host_id, /^urn:uuid:[a-f0-9-]{36}$/)
+    host ??= pending.ext_agent_host_id
+    assert.equal(pending.ext_agent_host_id, host)
+    const target = pending.redirect_uri + '?state=' + pending.state
+    const get = async path => {
+        const reply = await fetch(path, { signal: AbortSignal.timeout(3000) })
+        noSecrets(await reply.text())
+        return reply.status
+    }
+    assert.equal(await get(target + 'x&code=stray'), 400)
+    assert.equal(await get(target + '&state=duplicate'), 400)
+    const id = fault === 'client' ? '&client_id=other' : returning ? '' : '&client_id=' + client
+    const grant = fault === 'denied' ? '&error=access_denied' : '&code=fixture%2Bcode%3D' + id
+    assert.equal(await get(target + grant), 200)
+}
+
+async function login({ returning = false, error, name } = {}) {
+    fault = error
+    const child = spawn(binary, ['login', '--no-browser', ...(name ? [name] : [])], opts)
+    const done = once(child, 'close')
+    let stdout = '', stderr = ''
+    child.stderr.on('data', chunk => { stderr += chunk })
+    let sent = false
+    for await (const chunk of child.stdout) {
+        stdout += chunk
+        const link = stdout.match(/http:.*\n/)
+        if (!sent && link) {
+            sent = true
+            await callback(link[0].trim(), returning)
+        }
+    }
+    const [code] = await done
+    noSecrets(stdout + stderr)
+    assert(sent, stderr)
+    assert.equal(code, error ? 1 : 0, stderr)
+    if (!error) assert.match(stdout, /Signed in with ChatGPT/)
+    fault = undefined
+}
+
+try {
+    await assert.rejects(run(['ask','no account yet']), /tny login/)
+    assert.equal((await run(['sessions'])).stdout, '')
+    for (const error of ['denied', 'signature', 'nonce', 'expired', 'issuer', 'audience']) {
+        await login({ error })
+        assert(!existsSync(file))
+    }
+    assert.equal(exchanges, 5)
+    await login()
+    assert.equal(statSync(file).mode & 0o777, 0o600)
+    assert.equal(saved().client_id, client)
+    const status = await run(['status'])
+    assert.match(status.stdout, /ChatGPT \(default\)/)
+    noSecrets(status.stdout + status.stderr)
+    await login({ returning: true, error: 'client' })
+    await login({ returning: true, error: 'subject' })
+    assert.equal(saved().subject, 'subject')
+    await assert.rejects(run([...ask, '--base-url', issuer + '/custom']), /API key/)
+    await assert.rejects(run([...ask, '--wire-api', 'chat']), /API key/)
+    assert.equal(turns, 0)
+    assert.equal((await run(ask)).stdout.trim(), 'done')
+    expected = 'fixture-user-key'
+    await run(ask, { OPENAI_API_KEY: expected })
+    expected = 'rotated-access'
+    expire()
+    await Promise.all([run(ask), run(ask)])
+    assert.equal(refreshes, 1)
+    assert.equal(saved().refresh_token, 'rotated-refresh')
+    assert(saved().scopes.includes('chatgpt.tokens.use.direct'))
+
+    await run(['logout'])
+    assert.equal(revoked, 'rotated-refresh')
+    assert.equal(saved().client_id, client)
+    for (const field of ['id_token', 'access_token', 'refresh_token']) assert(!(field in saved()))
+
+    // Start signed out. Drive /login, a real terminal call and return to the shell.
+    if (process.platform === 'linux') {
+        expected = 'fixture-access'
+        interactive = true
+        const pty = spawn('script', ['-qefc', 'exec "$TNY"', '/dev/null'],
+            { ...opts, env: { ...env, TERM: 'xterm-256color', TNY: binary, SHELL: process.env.SHELL || '/bin/sh' } })
+        const closed = once(pty, 'close')
+        let screen = ''
+        pty.stderr.on('data', chunk => { screen += chunk })
+        pty.stdin.write('/help\n/login\n')
+        let sent = false
+        for await (const chunk of pty.stdout) {
+            screen += chunk
+            const link = screen.match(/http:.*\r?\n/)
+            if (!sent && link) {
+                sent = true
+                await callback(link[0].trim(), true)
+                pty.stdin.end('/status\ncheck\n/sessions\n/new\n/resume last\n/quit\n')
+            }
+        }
+        assert.equal((await closed)[0], 0, screen)
+        assert.match(screen, /\x1b\[\?1049h/)
+        assert.match(screen, /Continue with ChatGPT/)
+        assert.match(screen, /Signed in with ChatGPT/)
+        assert.match(screen, /[a-f0-9]{16}  \|  /)
+        assert.match(screen, /tny  \|  gpt-6\.2-sol  \|  ChatGPT \(default\)/)
+        assert.match(screen, /\$ printf visible/)
+        assert.match(screen, /answer\?\[2Jok/)
+        assert.match(screen, /\x1b\[\?1049l/)
+        noSecrets(screen)
+        interactive = false
+    } else await login({ returning: true })
+    const original = saved()
+    client = 'oaiapp_work'
+    await login({ name: 'work', error: 'scope' })
+    assert.match((await run(['status'])).stdout, /ChatGPT \(default\)/)
+    await login({ name: 'work', returning: true })
+    assert.match((await run(['status'])).stdout, /ChatGPT \(work\)/)
+    assert.deepEqual(saved(), original)
+    await run(['logout', '--forget'])
+    assert(!existsSync(dir + '/openai-accounts/work.json'))
+    client = 'oaiapp_test'
+    await login({ name: 'default', returning: true })
+    expire()
+    fault = 'invalid_grant'
+    await assert.rejects(run(ask), error => {
+        noSecrets(error.stderr)
+        return error.stderr.includes('tny login')
+    })
+    assert(!saved().refresh_token)
+    console.log('ChatGPT login, identity, refresh, account isolation, logout and terminal checks passed')
+} finally {
+    server.close()
+    server.closeAllConnections()
+    rmSync(home, { recursive: true, force: true })
+}

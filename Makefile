@@ -17,6 +17,11 @@ LDLIBS += -pthread
 CPPFLAGS += -DTNY_CURL='"$(CURL_LIB)"'
 ifeq ($(shell uname),Darwin)
 CPPFLAGS += -D_DARWIN_C_SOURCE
+OPENSSL_PREFIX ?= $(shell brew --prefix openssl@3 2>/dev/null)
+ifneq ($(OPENSSL_PREFIX),)
+$(BUILD)/obj/oauth.o: CPPFLAGS += -I$(OPENSSL_PREFIX)/include
+CRYPTO_FLAGS = -L$(OPENSSL_PREFIX)/lib
+endif
 CURL_LIB ?= /usr/lib/libcurl.4.dylib
 GC = -Wl,-dead_strip
 else
@@ -28,8 +33,8 @@ CORE := $(addprefix $(BUILD)/obj/,host.o yyjson.o session.o message.o provider.o
 BIN := $(BUILD)/tny
 .PHONY: all clean
 all: $(BIN)
-$(BIN): $(CORE) $(BUILD)/obj/main.o
-	$(CXX) $(LDFLAGS) $(EXEFLAGS) $(GC) -o $@ $(filter %.o %.cpp,$^) $(LDLIBS)
+$(BIN): $(CORE) $(addprefix $(BUILD)/obj/,main.o signin.o oauth.o)
+	$(CXX) $(LDFLAGS) $(EXEFLAGS) $(GC) -o $@ $(filter %.o %.cpp,$^) $(LDLIBS) $(CRYPTO_FLAGS) -lcrypto
 	$(STRIP) $@
 $(BUILD)/obj:
 	mkdir -p $@
@@ -71,6 +76,7 @@ test: $(BIN) $(BUILD)/core $(CONSUMERS) $(BUILD)/cpp-client $(BUILD)/client
 	$(BUILD)/core
 	@for exe in $(CONSUMERS) $(BUILD)/cpp-client; do $$exe "$(CURDIR)" http://127.0.0.1:1/v1 || exit $$?; done
 	node tests/harness.mjs $(BUILD)
+	SHELL=$(HOST_SHELL) node tests/signin.mjs $(BUILD)
 quality: test
 	clang-format --dry-run --Werror $(SRC)/* tests/core.cpp tests/client.c
 format:

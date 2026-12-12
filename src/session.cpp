@@ -8,8 +8,8 @@
 #include <unistd.h>
 
 namespace tny {
-string stamp() {
-    time_t now = time(nullptr);
+string stamp(size_t seconds) {
+    time_t now = time(nullptr) + seconds;
     struct tm tm{};
     gmtime_r(&now, &tm);
     char buf[32];
@@ -42,7 +42,7 @@ string read_file(const fs::path &path) {
 }
 string optional_file(const fs::path &p) { return fs::exists(p) ? read_file(p) : ""; }
 
-static void publish(const fs::path &path, string_view data, bool sync = true) {
+void publish(const fs::path &path, string_view data, bool sync) {
     string tmp = path.string() + "." + random_id();
     int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     if (fd < 0) throw Error("cannot create " + tmp);
@@ -58,9 +58,10 @@ static void publish(const fs::path &path, string_view data, bool sync = true) {
         throw Error("cannot publish " + path.string());
     }
 }
-void Lock::acquire(const fs::path &p) {
+void Lock::acquire(const fs::path &p, bool wait) {
     fd = open(p.c_str(), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
-    if (fd < 0 || flock(fd, LOCK_EX | LOCK_NB)) throw Error("busy or inaccessible: " + p.string());
+    if (fd < 0 || flock(fd, wait ? LOCK_EX : LOCK_EX | LOCK_NB))
+        throw Error("busy or inaccessible: " + p.string());
 }
 Lock::~Lock() {
     if (fd >= 0) close(fd);
