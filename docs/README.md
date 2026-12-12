@@ -10,11 +10,10 @@ agent loop.
 Run `tny` in a terminal to use the full-screen UI. Type `/help` for commands.
 `TERM=dumb` uses a line prompt. Piped input and `tny ask` run a single turn.
 
-Use `tny login` or `/login` for ChatGPT. Complete the browser flow on the
-machine running tny. `tny login --no-browser` prints the link without opening
-it. For SSH, forward the loopback port in the link's `redirect_uri` (normally
-1455) to the same port on the remote machine. Keep the link private. When
-reconnecting, it can include your saved email as an account hint.
+Use `tny login` or `/login` for ChatGPT. A browser on the same machine
+returns to tny automatically. `tny login --no-browser` prints the link without
+opening it. Keep the link private. When reconnecting, it can include your
+saved email as an account hint.
 
 `tny login work` creates or reauthorizes a separate registration. Use
 `tny login default` to return to the original account. `tny status` shows
@@ -33,6 +32,24 @@ If using an API key, set it in the environment. Never put it in a prompt, instru
 URL or settings file. The CLI unsets the selected credential variable before
 starting shell commands. A process running with your permissions can still
 access other credentials and files. Shell output may be sent to the model.
+
+### Sign in from a phone or another computer
+
+1. In your SSH terminal, run `tny login --device` or use `/login --device` in
+   the TUI. Append a name, such as `work`, to select a separate registration.
+2. Open the printed link on your other device and complete ChatGPT sign-in.
+3. Copy the full final URL from the browser address bar. It starts with
+   `http://127.0.0.1:` and includes `/auth/callback?` and a query string.
+   The page may fail to load because that address points to the other device.
+4. Paste it into the same waiting terminal and press Enter. Terminal echo is
+   disabled during sign-in. Use an interactive SSH session (`ssh -t` when
+   running a remote command) to keep the paste hidden.
+
+The callback URL contains a one-time authorization code. Only paste it
+into the login you started. Never put it in a shell command, prompt or chat.
+A paste also works during ordinary interactive login. The listener stays on
+loopback. Ctrl-C cancels the attempt and the link expires in tny after ten
+minutes. If you restart, use the new link and its matching callback.
 
 ### Workspace access errors
 

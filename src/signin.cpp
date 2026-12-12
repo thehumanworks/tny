@@ -139,13 +139,14 @@ static string exchange(const fs::path &file, const string &issuer, const string 
     return access;
 }
 
-void ChatGPT::login(string name, bool browser, const std::function<bool()> &cancelled) const {
+void ChatGPT::login(string name, LoginMode mode, const std::function<bool()> &cancelled) const {
     if (!eligible()) throw Error("ChatGPT requires OpenAI Responses at " + endpoint);
     if (name.empty()) {
         name = selected();
         // Workspace denials can stop at OpenAI's page without a callback.
         // Let the user choose a different registration before opening it.
-        if (browser && isatty(STDIN_FILENO) && isatty(STDOUT_FILENO) && fs::exists(record(name))) {
+        if (mode == LoginMode::browser && isatty(STDIN_FILENO) && isatty(STDOUT_FILENO) &&
+            fs::exists(record(name))) {
             std::cout
                 << "Press Enter to reconnect [" << name
                 << "] or type a new name (e.g. work) for another ChatGPT account or workspace > "
@@ -164,7 +165,8 @@ void ChatGPT::login(string name, bool browser, const std::function<bool()> &canc
         lock.acquire(state / "openai-auth.lock", true);
         host = host_id(state / "openai-host-id", prior);
     }
-    auto grant = authorize(issuer, host, prior, browser && endpoint == openai_base, cancelled);
+    if (mode == LoginMode::browser && endpoint != openai_base) mode = LoginMode::no_browser;
+    auto grant = authorize(issuer, host, prior, mode, cancelled);
     Lock lock;
     lock.acquire(state / "openai-auth.lock", true);
     if (load(file, issuer).dump() != prior.dump())

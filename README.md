@@ -31,6 +31,12 @@ To reconnect, press Enter at the saved account prompt. For another ChatGPT
 workspace, pick a new name, for example `tny login personal` or `/login personal`.
 See [workspace access errors](docs/README.md#workspace-access-errors).
 
+**Signing in over SSH** — Run `tny login --device` or type `/login --device`
+in the TUI. Open the printed link on your phone and sign in. The browser may
+show a connection error. Copy the full `http://127.0.0.1:…/auth/callback?…`
+address from the address bar, paste it into the waiting terminal and press
+Enter. The paste stays hidden. No port forwarding is needed.
+
 For batch use, pass a prompt or pipe it into `tny ask`.
 
 ```sh

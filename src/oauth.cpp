@@ -1,5 +1,4 @@
 #include "oauth.hpp"
-#include "signin.hpp"
 #include <algorithm>
 #include <chrono>
 #include <ctime>
@@ -14,6 +13,7 @@
 #include <poll.h>
 #include <spawn.h>
 #include <sys/wait.h>
+#include <termios.h>
 #include <unistd.h>
 
 extern char **environ;
@@ -69,35 +69,46 @@ struct Socket {
     }
 };
 using Clock = std::chrono::steady_clock;
-static bool readable(int fd, Clock::time_point until, const std::function<bool()> &cancelled) {
+static int ready(int fd, Clock::time_point until, const std::function<bool()> &cancelled,
+                 int input = -1) {
+    pollfd fds[] = {{fd, POLLIN, 0}, {input, POLLIN, 0}};
     while (Clock::now() < until) {
         if (cancelled()) throw Error("sign-in cancelled");
-        pollfd p{fd, POLLIN, 0};
-        int n = poll(&p, 1, 200);
-        if (n > 0) return p.revents & POLLIN;
+        int n = poll(fds, 2, 200);
+        if (n > 0) {
+            if (fds[1].revents) return input;
+            return fds[0].revents & POLLIN ? fd : -1;
+        }
         if (n < 0 && errno != EINTR) throw Error("sign-in listener failed");
     }
-    return false;
+    return -1;
 }
 
-using Params = std::map<string, string>;
-static Params callback(int fd, const std::function<bool()> &cancelled) {
-    auto until = Clock::now() + std::chrono::seconds(3);
-    string request;
-    while (request.find("\r\n\r\n") == string::npos) {
-        if (request.size() >= 16384 || !readable(fd, until, cancelled)) return {};
-        char buf[2048];
-        auto n = read(fd, buf, sizeof buf);
-        if (n <= 0) return {};
-        request.append(buf, n);
+// The redirect contains a one-use code. Hide it before showing the link and
+// restore the terminal on every exit, including cancellation and timeout.
+struct HiddenInput {
+    termios saved{};
+    bool tty = isatty(STDIN_FILENO);
+    HiddenInput() {
+        if (!tty) return;
+        if (tcgetattr(STDIN_FILENO, &saved)) throw Error("cannot read terminal settings");
+        auto hidden = saved;
+        hidden.c_lflag &= ~(ECHO | ECHONL);
+        if (tcsetattr(STDIN_FILENO, TCSANOW, &hidden)) throw Error("cannot hide sign-in input");
     }
-    string_view q(request);
-    constexpr string_view path = "GET /auth/callback?";
-    if (!q.starts_with(path)) return {};
-    q.remove_prefix(path.size());
-    auto end = q.find(' ');
-    if (end >= q.find('\r')) return {};
-    q = q.substr(0, end);
+    ~HiddenInput() {
+        if (tty)
+            while (tcsetattr(STDIN_FILENO, TCSAFLUSH, &saved) && errno == EINTR) {}
+    }
+};
+
+using Params = std::map<string, string>;
+static Params parse_callback(string_view url, string_view expected) {
+    auto sep = url.find('?');
+    if (sep == string_view::npos || url.substr(0, sep) != expected ||
+        url.find_first_of(" \t\r\n#") != string_view::npos)
+        return {};
+    auto q = url.substr(sep + 1);
     Params params;
     try {
         while (!q.empty()) {
@@ -112,6 +123,75 @@ static Params callback(int fd, const std::function<bool()> &cancelled) {
         }
     } catch (const Error &) { return {}; }
     return params;
+}
+
+static Params callback(int fd, const std::function<bool()> &cancelled) {
+    auto until = Clock::now() + std::chrono::seconds(3);
+    string request;
+    while (request.find("\r\n\r\n") == string::npos) {
+        if (request.size() >= 16384 || ready(fd, until, cancelled) < 0) return {};
+        char buf[2048];
+        auto n = read(fd, buf, sizeof buf);
+        if (n <= 0) return {};
+        request.append(buf, n);
+    }
+    string_view q(request);
+    if (!q.starts_with("GET ")) return {};
+    q.remove_prefix(4);
+    auto end = q.find(' ');
+    if (end >= q.find('\r')) return {};
+    return parse_callback(q.substr(0, end), "/auth/callback");
+}
+
+static Params wait_callback(int listener, int input, const string &uri, const string &state,
+                            const std::function<bool()> &cancelled) {
+    auto matches = [&](Params &p) {
+        return p["state"] == state &&
+               (!p["code"].empty() || p.contains("error") || p.contains("error_code"));
+    };
+    auto until = Clock::now() + std::chrono::minutes(10);
+    string line;
+    for (;;) {
+        int fd = ready(listener, until, cancelled, input);
+        if (fd < 0) throw Error("ChatGPT sign-in timed out");
+        if (fd == input) {
+            char buf[2048];
+            auto n = read(input, buf, sizeof buf);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) throw Error("sign-in cancelled");
+            for (char c : string_view(buf, n)) {
+                if (c != '\n') {
+                    if (line.size() >= 16384) throw Error("callback URL too long");
+                    line += c;
+                    continue;
+                }
+                auto first = line.find_first_not_of(" \t\r");
+                if (first == string::npos) {
+                    line.clear();
+                    continue;
+                }
+                auto last = line.find_last_not_of(" \t\r");
+                auto p = parse_callback(string_view(line).substr(first, last - first + 1), uri);
+                if (matches(p)) return p;
+                line.clear();
+                std::cout << "Invalid callback. Paste the full callback URL from this login and "
+                             "press Enter.\n"
+                          << std::flush;
+            }
+            continue;
+        }
+        Socket peer{accept(listener, nullptr, nullptr)};
+        if (peer.fd < 0) continue;
+        auto p = callback(peer.fd, cancelled);
+        bool valid = matches(p);
+        string reply = valid ? "HTTP/1.1 200 OK" : "HTTP/1.1 400 Bad Request";
+        reply +=
+            "\r\nContent-Type: text/plain\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
+        reply += valid ? "Return to tny to check sign-in."
+                       : "Invalid callback. Return to the sign-in page.";
+        (void)send(peer.fd, reply.data(), reply.size(), 0);
+        if (valid) return p;
+    }
 }
 
 // Service the callback even when a browser launcher waits for the page to load.
@@ -131,7 +211,7 @@ struct Browser {
     }
 };
 
-Grant authorize(const string &issuer, const string &host, Value account, bool browser,
+Grant authorize(const string &issuer, const string &host, Value account, LoginMode mode,
                 const std::function<bool()> &cancelled) {
     Socket listener{socket(AF_INET, SOCK_STREAM, 0)};
     sockaddr_in addr{};
@@ -164,45 +244,39 @@ Grant authorize(const string &issuer, const string &host, Value account, bool br
            encode("openid profile email offline_access resource.invoke chatgpt.tokens.use.direct") +
            "&resource=" + encode(openai_base) + "&state=" + state + "&nonce=" + nonce +
            "&code_challenge_method=S256&code_challenge=" + challenge(verifier);
+    if (listener.fd == STDIN_FILENO && mode == LoginMode::device)
+        throw Error("device login needs standard input");
+    HiddenInput hidden;
+    int input = hidden.tty || mode == LoginMode::device ? STDIN_FILENO : -1;
     std::cout << "Continue with ChatGPT\n" << url << "\n";
+    if (input >= 0)
+        std::cout << "On another device, copy the final 127.0.0.1 address even if the page fails "
+                     "to load.\n"
+                     "Paste the full callback URL here and press Enter."
+                  << (hidden.tty ? " Input is hidden.\n" : "\n");
     if (!client.empty())
         std::cout << "If the browser denies this workspace, press Ctrl-C and use a new name "
                      "with /login NAME or tny login NAME.\n";
     std::cout << std::flush;
     Browser opener;
-    if (browser) opener.open(url);
-    auto until = Clock::now() + std::chrono::minutes(10);
-    while (readable(listener.fd, until, cancelled)) {
-        Socket peer{accept(listener.fd, nullptr, nullptr)};
-        if (peer.fd < 0) continue;
-        auto p = callback(peer.fd, cancelled);
-        bool matches = p["state"] == state;
-        string reply = matches ? "HTTP/1.1 200 OK" : "HTTP/1.1 400 Bad Request";
-        reply +=
-            "\r\nContent-Type: text/plain\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
-        reply += matches ? "Return to tny to check sign-in."
-                         : "Invalid callback. Return to the sign-in page.";
-        (void)send(peer.fd, reply.data(), reply.size(), 0);
-        if (!matches) continue;
-        if (p.contains("error") || p.contains("error_code")) {
-            constexpr auto denied = "3p_login_workspace_scope_denied";
-            if (p["error"] != denied && p["error_code"] != denied)
-                throw Error("ChatGPT authorization denied");
-            throw Error(
-                string("ChatGPT denied workspace access (") + denied + "). " +
-                (client.empty()
-                     ? "Choose an eligible workspace or check with its admin."
-                     : "Use the original account or run tny login NAME with an unused name."));
-        }
-        if (client.empty()) client = p["client_id"];
-        if (client.empty() || client == "dynamic_agent_client" ||
-            (p.contains("client_id") && p["client_id"] != client) || p["code"].empty())
-            throw Error("incomplete or mismatched ChatGPT authorization");
-        return {client, nonce,
-                "grant_type=authorization_code&code=" + encode(p["code"]) +
-                    "&code_verifier=" + verifier + "&redirect_uri=" + encode(uri)};
+    if (mode == LoginMode::browser) opener.open(url);
+    auto p = wait_callback(listener.fd, input, uri, state, cancelled);
+    if (p.contains("error") || p.contains("error_code")) {
+        constexpr auto denied = "3p_login_workspace_scope_denied";
+        if (p["error"] != denied && p["error_code"] != denied)
+            throw Error("ChatGPT authorization denied");
+        throw Error(string("ChatGPT denied workspace access (") + denied + "). " +
+                    (client.empty()
+                         ? "Choose an eligible workspace or check with its admin."
+                         : "Use the original account or run tny login NAME with an unused name."));
     }
-    throw Error("ChatGPT sign-in timed out");
+    if (client.empty()) client = p["client_id"];
+    if (client.empty() || client == "dynamic_agent_client" ||
+        (p.contains("client_id") && p["client_id"] != client) || p["code"].empty())
+        throw Error("incomplete or mismatched ChatGPT authorization");
+    return {client, nonce,
+            "grant_type=authorization_code&code=" + encode(p["code"]) +
+                "&code_verifier=" + verifier + "&redirect_uri=" + encode(uri)};
 }
 
 static string unbase64(string s) {

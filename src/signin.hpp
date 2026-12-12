@@ -4,6 +4,8 @@
 namespace tny {
 inline constexpr char openai_base[] = "https://api.openai.com/v1";
 
+enum class LoginMode { browser, no_browser, device };
+
 struct AuthResponse {
     long status = 0;
     string body;
@@ -22,7 +24,7 @@ class ChatGPT {
   public:
     explicit ChatGPT(const Config &);
     string status() const;
-    void login(string name, bool browser, const std::function<bool()> &cancelled) const;
+    void login(string name, LoginMode mode, const std::function<bool()> &cancelled) const;
     void logout(bool forget) const;
     std::function<string()> credentials() const;
 };
