@@ -4,12 +4,16 @@
 
 static tny_bytes bytes(const char *s) { return (tny_bytes){s, strlen(s)}; }
 int main(int argc, char **argv) {
-    assert(argc == 3);
+    assert(argc == 3 || argc == 4);
     tny_runtime_options_v0 o;
     assert(tny_runtime_options_init(&o, sizeof o) == 0);
     o.workspace = bytes(argv[1]);
     o.api_key = bytes("fixture");
     o.base_url = bytes(argv[2]);
+    if (argc == 4) {
+        o.wire_api = bytes(argv[3]);
+        o.model = bytes("openai/gpt-6.2-sol");
+    }
     tny_runtime *r = NULL;
     assert(tny_runtime_create(&o, sizeof o, &r, NULL) == 0);
     tny_capabilities_v0 caps;

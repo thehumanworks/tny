@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
 import { execFile, spawn } from 'node:child_process'
-import { mkdtempSync, mkdirSync, existsSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, existsSync, readFileSync, writeFileSync, rmSync } from 'node:fs'
 import { once } from 'node:events'
 import { promisify } from 'node:util'
 import { resolve } from 'node:path'
@@ -16,6 +16,10 @@ mkdirSync(cwd + '/.git')
 const run = promisify(execFile)
 const json = JSON.stringify
 let commands, requests, incomplete, embedded
+const details = [
+    { type: 'reasoning.summary', summary: 'fixture', index: 0 },
+    { type: 'reasoning.encrypted', data: 'opaque', index: 1 },
+]
 const server = createServer(async (req, res) => {
     let data = ''
     req.setEncoding('utf8')
@@ -24,8 +28,10 @@ const server = createServer(async (req, res) => {
     const step = requests.length
     requests.push(body)
     const chat = !!body.messages
-    assert.equal(req.url, chat ? '/v1/chat/completions' : '/v1/responses')
-    assert.equal(req.headers.authorization, 'Bearer fixture')
+    const router = req.url.startsWith('/api/')
+    assert.equal(body.stream, true)
+    assert.equal(req.url, (router ? '/api' : '') + (chat ? '/v1/chat/completions' : '/v1/responses'))
+    assert.equal(req.headers.authorization, router ? 'Bearer router-fixture' : 'Bearer fixture')
     const names = (body.tools ?? []).map(t => (t.function ?? t).name)
     assert.deepEqual(names, embedded ? [] : ['terminal'])
     const cmd = commands[step]
@@ -37,6 +43,9 @@ const server = createServer(async (req, res) => {
     }))
     const events = []
     if (chat) {
+        if (router && cmd) for (const detail of details) {
+            events.push({ choices: [{ delta: { reasoning_details: [detail] }, finish_reason: null }] })
+        }
         const delta = cmd ? { tool_calls: calls.map((c, index) => ({
             index, id: c.call_id, type: 'function',
             function: { name: c.name, arguments: c.arguments },
@@ -44,6 +53,8 @@ const server = createServer(async (req, res) => {
         events.push({ choices: [{ delta, finish_reason: cmd ? 'tool_calls' : 'stop' }] })
         events.push({ choices: [], usage: { prompt_tokens: 17, completion_tokens: 3 } })
     } else {
+        assert.equal(body.store, false)
+        assert.equal(body.previous_response_id, undefined)
         calls.forEach((item, output_index) =>
             events.push({ type: 'response.output_item.done', item, output_index }))
         const size = embedded && step > 0 ? 200 : 1
@@ -86,6 +97,57 @@ async function ask(script, flags = [], status = 0) {
         assert.equal(response.usage.output_tokens, requests.length * 3)
     }
     return response
+}
+
+async function providers() {
+    const flags = ['--provider', 'openrouter']
+    // The OpenAI credentials in opts must never be the fallback for another profile.
+    await assert.rejects(run(build + '/tny', [...flags, 'status'], opts), /set OPENROUTER_API_KEY/)
+    env.OPENROUTER_API_KEY = 'router-fixture'
+    await run(build + '/tny', [...flags, 'status'], opts) // no settings.json or base URL
+    env.OPENROUTER_BASE_URL = new URL('/api/v1/', base).href
+    await ask([], [...flags, '--ephemeral'])
+    assert.equal(requests[0].model, 'openai/gpt-6.3-astra')
+    assert.ok(requests[0].input)
+    env.OPENROUTER_MODEL = 'openai/gpt-6.2-sol'
+    const chat = [...flags, '--wire-api', 'chat']
+    const result = await ask(['test -z "$OPENROUTER_API_KEY" && printf routed'], chat)
+    assert.equal(result.provider, 'openrouter')
+    assert.equal(requests[0].model, env.OPENROUTER_MODEL)
+    assert.equal(output(1), 'exit: 0\nrouted')
+    const assistant = requests[1].messages.at(-2)
+    assert.deepEqual(assistant.reasoning_details, details)
+    assert.equal(assistant.tool_calls[0].id, requests[1].messages.at(-1).tool_call_id)
+    await ask([], [...chat, '--resume', result.session_id])
+    assert.deepEqual(requests[0].messages.find(m => m.tool_calls).reasoning_details, details)
+    const responses = [...flags, '--resume', result.session_id, '--wire-api', 'responses']
+    await ask(['printf responses'], responses)
+    assert.doesNotMatch(json(requests[0].input), /reasoning_details|opaque/)
+    assert.equal(requests[0].model, env.OPENROUTER_MODEL)
+    assert.equal(output(1), 'exit: 0\nresponses')
+    const [call, receipt] = requests[1].input.slice(-2)
+    assert.equal(call.type, 'function_call')
+    assert.equal(receipt.type, 'function_call_output')
+    assert.equal(receipt.call_id, call.call_id)
+    await ask([], responses)
+    assert.ok(requests[0].input.some(item => item.output === receipt.output))
+
+    const settings = home + '/.tny/settings.json'
+    writeFileSync(settings, json({ openrouter: { wire_api: 'chat' } }))
+    await ask([], [...flags, '--ephemeral'])
+    assert.ok(requests[0].messages)
+    await ask([], [...flags, '--ephemeral', '--wire-api', 'responses'])
+    assert.ok(requests[0].input)
+    rmSync(settings)
+
+    env.MY_GATEWAY_API_KEY = 'fixture'
+    env.MY_GATEWAY_BASE_URL = base
+    const custom = ['--provider', 'my-gateway', '--model', 'gpt-6.2-sol', '--ephemeral']
+    await ask([], custom)
+    assert.ok(requests[0].messages)
+    assert.equal(requests[0].model, 'gpt-6.2-sol')
+    await ask([], [...custom, '--wire-api', 'responses'])
+    assert.ok(requests[0].input)
 }
 
 async function context(chat, saved) {
@@ -240,13 +302,18 @@ async function test() {
     assert.match(stopped.error, /step limit/)
     assert.equal(requests.length, 1)
     await isolation()
+    await providers()
     embedded = true
     requests = []
     commands = []
     await run(build + '/client', [cwd, base], opts)
     assert.equal(requests.length, 2)
     assert.equal(requests[0].model, defaultModel)
-    console.log('CLI, C embedding, shell, memory, context, fork, resume and protocol failures OK')
+    requests = []
+    await run(build + '/client', [cwd, base, 'chat'], opts)
+    assert.ok(requests[0].messages)
+    assert.equal(requests[0].model, 'openai/gpt-6.2-sol')
+    console.log('CLI, C embedding, terminal, context, resume, OpenRouter and compatible providers OK')
 }
 try {
     if (process.argv[3]) await measure(process.argv[3])

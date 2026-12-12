@@ -42,11 +42,26 @@ persistent session, output and memory writes. See `tny --help` for options.
 The CLI and C library default to `gpt-6.3-astra` for OpenAI. To override the
 CLI default, set `OPENAI_MODEL` or pass `--model gpt-6.2-sol` for one run.
 ChatGPT sign-in uses OpenAI’s public Responses API. Model availability depends
-on your account. For another OpenAI-compatible
-endpoint set `--base-url` and `--wire-api chat` or `responses`. Only point a
-credential at a server you trust. A named profile such as `--provider local`
-uses `LOCAL_API_KEY`, `LOCAL_BASE_URL` and `LOCAL_MODEL`. It defaults to Chat.
-See [configuration and storage](docs/README.md).
+on your account.
+
+### OpenRouter and other OpenAI-compatible providers
+
+Set `OPENROUTER_API_KEY` and run either command. OpenRouter uses the
+Responses API by default. Choose Chat Completions with `--wire-api chat`.
+
+```sh
+tny --provider openrouter ask 'Run the tests'
+tny --provider openrouter --wire-api chat ask 'Check the diff'
+```
+
+OpenRouter defaults to `openai/gpt-6.3-astra`. Set `OPENROUTER_MODEL` or pass
+`--model openai/gpt-6.2-sol` to choose another tool-capable model. Omit
+`ask` and the prompt to use the same options in the TUI.
+
+For any other compatible service, use a name such as `--provider local`
+and set `LOCAL_API_KEY`, `LOCAL_BASE_URL` and `LOCAL_MODEL`. Custom profiles
+use Chat Completions by default and accept `--wire-api responses`. Only point
+credentials at a server you trust. See [provider settings](docs/README.md#provider-settings).
 
 ## What the agent can do
 

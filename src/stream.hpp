@@ -92,6 +92,10 @@ struct Stream {
         auto d = choice["delta"] ? choice["delta"] : choice["message"];
         emit(d["content"].str(d["refusal"].str()));
         msg.reasoning_text += d["reasoning_content"].str();
+        // Keep signed Chat Completions blocks in arrival order across tool calls.
+        auto details = d["reasoning_details"];
+        for (size_t i = 0; i < details.count(); ++i)
+            append(msg.reasoning_details, details.at(i).dump());
         auto list = d["tool_calls"];
         for (size_t i = 0; i < list.count(); ++i) {
             auto x = list.at(i);

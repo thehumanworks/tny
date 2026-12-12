@@ -21,7 +21,7 @@ struct Call {
 struct Message {
     string role, content, id;
     vector<Call> calls;
-    string reasoning, reasoning_text;
+    string reasoning, reasoning_text, reasoning_details;
     string json() const;
     static Message from(Value v);
     string wire(bool chat) const;

@@ -22,9 +22,9 @@ static void print_help() {
   tny memory list|get KEY|set KEY VALUE
 
   --cwd DIR                      workspace for commands and sessions
-  --model NAME                   default OPENAI_MODEL or )"
+  --model NAME                   OpenAI defaults to )"
          << default_openai_model << R"(
-  --provider NAME                settings.json profile (default openai)
+  --provider NAME                openai (default), openrouter or named profile
   --base-url URL                 API root including /v1
   --wire-api responses|chat      API protocol
   --effort LEVEL                 reasoning effort
@@ -36,6 +36,7 @@ static void print_help() {
   --json                         emit one result with output, usage and calls
 
   tny --model gpt-6.2-sol ask --json 'Run the tests and summarize'
+  tny --provider openrouter --wire-api responses ask 'Check the diff'
   echo 'Check the diff' | tny ask --resume last
 )";
 }
@@ -61,22 +62,25 @@ static void configure(Config &cfg, string wire) {
     auto path = cfg.state / "settings.json";
     Doc settings(fs::exists(path) ? read_file(path) : "{}");
     auto profile = settings[name.c_str()];
-    bool openai = name == "openai";
+    bool openai = name == "openai", router = name == "openrouter";
+    string base = openai ? openai_base : "";
+    string model = openai ? default_openai_model : "default";
+    if (router) {
+        base = "https://openrouter.ai/api/v1";
+        model = string("openai/") + default_openai_model;
+    }
     auto key_var = profile["api_key_env"].str(stem + "_API_KEY");
     cfg.key = env(key_var);
     if (!openai && cfg.key.empty()) throw Error("set " + key_var);
-    if (cfg.base.empty())
-        cfg.base = env(stem + "_BASE_URL", profile["base_url"].str(openai ? openai_base : ""));
+    if (cfg.base.empty()) cfg.base = env(stem + "_BASE_URL", profile["base_url"].str(base));
     if (cfg.base.empty()) throw Error("set " + stem + "_BASE_URL");
     while (cfg.base.ends_with('/')) cfg.base.pop_back();
     if (!cfg.base.starts_with("https://") && !cfg.base.starts_with("http://"))
         throw Error("expected an HTTP API URL");
     if (cfg.model.empty())
         cfg.model =
-            env(stem + "_MODEL",
-                env(stem + "_DEFAULT_MODEL",
-                    profile["default_model"].str(openai ? default_openai_model : "default")));
-    if (wire.empty()) wire = profile["wire_api"].str(openai ? "responses" : "chat");
+            env(stem + "_MODEL", env(stem + "_DEFAULT_MODEL", profile["default_model"].str(model)));
+    if (wire.empty()) wire = profile["wire_api"].str(openai || router ? "responses" : "chat");
     if (wire != "chat" && wire != "responses") throw Error("expected responses or chat");
     cfg.chat = wire == "chat";
     unsetenv(key_var.c_str());
