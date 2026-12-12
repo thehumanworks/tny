@@ -1,7 +1,7 @@
-{ tny, nodejs }:
+{ tny, nodejs, lib, stdenv, util-linux }:
 tny.overrideAttrs (old: {
   pname = "tny-tested";
   doCheck = true;
-  nativeCheckInputs = [ nodejs ];
+  nativeCheckInputs = [ nodejs ] ++ lib.optional stdenv.hostPlatform.isLinux util-linux;
   checkTarget = "test";
 })

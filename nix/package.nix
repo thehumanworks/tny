@@ -1,9 +1,9 @@
-{ lib, stdenv, curl, runtimeShell, library ? false }:
+{ lib, stdenv, curl, openssl, runtimeShell, library ? false }:
 stdenv.mkDerivation {
   pname = if library then "libtny" else "tny";
   version = (builtins.fromJSON (builtins.readFile ../release.json)).version;
   src = import ./source.nix { inherit lib; };
-  buildInputs = [ curl ];
+  buildInputs = [ curl ] ++ lib.optional (!library) openssl;
   strictDeps = true;
   enableParallelBuilding = true;
   makeFlags = [

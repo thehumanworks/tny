@@ -1,4 +1,5 @@
-#include "tny.hpp"
+#include "signin.hpp"
+#include "tui.hpp"
 #include <csignal>
 #include <iostream>
 #include <sys/stat.h>
@@ -8,17 +9,22 @@
 using namespace tny;
 using std::cerr;
 using std::cout;
-static constexpr auto help = R"(tny — an agent with one terminal (full host access)
+static void print_help() {
+    cout << R"(tny — an agent with one terminal (full host access)
 
-  tny [options]                      interactive (/new, /resume ID, /quit)
+  tny [options]                      interactive terminal UI (/help)
+  tny login [NAME] [--no-browser]    Continue with ChatGPT
+  tny status                         show active credentials
+  tny logout [--forget]              sign out of ChatGPT
   tny ask [options] [PROMPT]         read stdin if omitted
   tny sessions                       list saved IDs, newest first
   tny session ID                     print the saved transcript
   tny memory list|get KEY|set KEY VALUE
 
   --cwd DIR                      workspace for commands and sessions
-  --model NAME                   default OPENAI_MODEL or gpt-4.1-mini
-  --provider NAME                settings.json profile (default openai)
+  --model NAME                   OpenAI defaults to )"
+         << default_openai_model << R"(
+  --provider NAME                openai (default), openrouter or named profile
   --base-url URL                 API root including /v1
   --wire-api responses|chat      API protocol
   --effort LEVEL                 reasoning effort
@@ -30,8 +36,10 @@ static constexpr auto help = R"(tny — an agent with one terminal (full host ac
   --json                         emit one result with output, usage and calls
 
   tny --model gpt-6.2-sol ask --json 'Run the tests and summarize'
+  tny --provider openrouter --wire-api responses ask 'Check the diff'
   echo 'Check the diff' | tny ask --resume last
 )";
+}
 
 static string env(const string &key, string fallback = {}) {
     auto s = getenv(key.c_str());
@@ -54,53 +62,71 @@ static void configure(Config &cfg, string wire) {
     auto path = cfg.state / "settings.json";
     Doc settings(fs::exists(path) ? read_file(path) : "{}");
     auto profile = settings[name.c_str()];
-    bool openai = name == "openai";
+    bool openai = name == "openai", router = name == "openrouter";
+    string base = openai ? openai_base : "";
+    string model = openai ? default_openai_model : "default";
+    if (router) {
+        base = "https://openrouter.ai/api/v1";
+        model = string("openai/") + default_openai_model;
+    }
     auto key_var = profile["api_key_env"].str(stem + "_API_KEY");
     cfg.key = env(key_var);
-    if (cfg.key.empty()) throw Error("set " + key_var);
-    if (cfg.base.empty())
-        cfg.base = env(stem + "_BASE_URL",
-                       profile["base_url"].str(openai ? "https://api.openai.com/v1" : ""));
+    if (!openai && cfg.key.empty()) throw Error("set " + key_var);
+    if (cfg.base.empty()) cfg.base = env(stem + "_BASE_URL", profile["base_url"].str(base));
     if (cfg.base.empty()) throw Error("set " + stem + "_BASE_URL");
     while (cfg.base.ends_with('/')) cfg.base.pop_back();
     if (!cfg.base.starts_with("https://") && !cfg.base.starts_with("http://"))
         throw Error("expected an HTTP API URL");
     if (cfg.model.empty())
-        cfg.model = env(stem + "_MODEL",
-                        env(stem + "_DEFAULT_MODEL",
-                            profile["default_model"].str(openai ? "gpt-4.1-mini" : "default")));
-    if (wire.empty()) wire = profile["wire_api"].str(openai ? "responses" : "chat");
+        cfg.model =
+            env(stem + "_MODEL", env(stem + "_DEFAULT_MODEL", profile["default_model"].str(model)));
+    if (wire.empty()) wire = profile["wire_api"].str(openai || router ? "responses" : "chat");
     if (wire != "chat" && wire != "responses") throw Error("expected responses or chat");
     cfg.chat = wire == "chat";
     unsetenv(key_var.c_str());
 }
 
-static int run(Session &s, const string &prompt, bool json) {
+static IO cli_io(const Config &cfg, bool json, bool interactive) {
     IO io;
+    io.access_token = ChatGPT(cfg).credentials();
     io.cancelled = []() { return stopped != 0; };
-    if (!json) io.text = [](string_view t) { cout << t << std::flush; };
+    if (interactive && !json) {
+        io.text = [](string_view t) { cout << display(t) << std::flush; };
+        if (!cfg.confirm)
+            io.command = [](string_view cmd) {
+                cout << "\n$ " << display(prefix(cmd, 240)) << (cmd.size() > 240 ? "..." : "")
+                     << "\n"
+                     << std::flush;
+            };
+    } else if (!json) io.text = [](string_view t) { cout << t << std::flush; };
     io.allow = [](const Call &, const string &cmd) {
         if (!isatty(STDIN_FILENO)) return false;
-        cerr << "\n$ " << cmd << "\nAllow? [y/N] " << std::flush;
+        cerr << "\n$ " << display(cmd) << "\nAllow? [y/N] " << std::flush;
         string reply;
         return std::getline(std::cin, reply) && (reply == "y" || reply == "yes");
     };
+    return io;
+}
+
+static int run(Session &s, const string &prompt, bool json, IO io) {
     auto result = turn(s, prompt, io);
     if (json) cout << result.json(s) << "\n";
     else {
         cout << "\n";
-        if (result.status) cerr << "tny: " << result.error << "\n";
+        if (result.status) cerr << "tny: " << display(result.error) << "\n";
     }
     return result.status;
 }
 
 // Fork from a single-threaded CLI before opening any network connection. The
 // child owns the lock and writes its last checkpoint even if stdout disappears.
-static int submit(const Config &cfg, string &resume, const string &prompt, bool json) {
+static int submit(const Config &cfg, string &resume, const string &prompt, bool json,
+                  bool interactive = false) {
     stopped = 0;
+    auto io = cli_io(cfg, json, interactive);
     Session session(cfg, resume);
     if (cfg.save) resume = session.id;
-    if (!cfg.save || env("TNY_ISOLATE") == "0") return run(session, prompt, json);
+    if (!cfg.save || env("TNY_ISOLATE") == "0") return run(session, prompt, json, std::move(io));
     cout.flush();
     cerr.flush();
     pid_t child = fork();
@@ -109,7 +135,7 @@ static int submit(const Config &cfg, string &resume, const string &prompt, bool 
         signal(SIGHUP, SIG_IGN);
         if (setsid() < 0) _exit(125);
         try {
-            int code = run(session, prompt, json);
+            int code = run(session, prompt, json, std::move(io));
             cout.flush();
             _exit(code);
         } catch (const std::exception &e) {
@@ -129,11 +155,14 @@ static int submit(const Config &cfg, string &resume, const string &prompt, bool 
 static int cli(int argc, char **argv) {
     umask(0077);
     signal(SIGPIPE, SIG_IGN);
-    signal(SIGINT, interrupt);
-    signal(SIGTERM, interrupt);
+    struct sigaction action{};
+    sigemptyset(&action.sa_mask);
+    action.sa_handler = interrupt;
+    sigaction(SIGINT, &action, nullptr);
+    sigaction(SIGTERM, &action, nullptr);
     Config cfg;
     string resume, wire, mode;
-    bool json = false;
+    bool json = false, browser = true, forget = false;
     vector<string> args;
     for (int i = 1; i < argc; ++i) {
         string a = argv[i];
@@ -142,7 +171,7 @@ static int cli(int argc, char **argv) {
             return argv[i];
         };
         if (a == "--help" || a == "-h" || (mode.empty() && a == "help")) {
-            cout << help;
+            print_help();
             return 0;
         }
         if (a == "--version" || (mode.empty() && a == "version")) {
@@ -163,6 +192,8 @@ static int cli(int argc, char **argv) {
         else if (a == "--cwd") cfg.cwd = val();
         else if (a == "--resume") resume = val();
         else if (a == "--no-save" || a == "--ephemeral") cfg.save = false;
+        else if (a == "--no-browser" && mode == "login") browser = false;
+        else if (a == "--forget" && mode == "logout") forget = true;
         else if (a == "--json") json = true;
         else if (a == "--yolo") cfg.confirm = false;
         else if (a == "--permission-mode") {
@@ -198,8 +229,30 @@ static int cli(int argc, char **argv) {
         cout << memory(cfg, args) << "\n";
         return 0;
     }
-    if (mode != "ask" && !mode.empty()) throw Error("unknown command " + mode + " (try --help)");
     configure(cfg, wire);
+    ChatGPT account(cfg);
+    auto login = [&](string name) {
+        account.login(name, browser, [] { return stopped != 0; });
+        cout << "Signed in with ChatGPT. "
+             << (cfg.key.empty() ? account.status() : "The configured API key takes precedence.")
+             << "\n";
+    };
+    auto logout = [&]() {
+        account.logout(forget);
+        cout << "Signed out of ChatGPT.\n";
+    };
+    if (mode == "login") {
+        if (args.size() > 1) throw Error("expected at most one account name");
+        login(args.empty() ? "" : args[0]);
+        return 0;
+    }
+    if (mode == "status" || mode == "logout") {
+        if (!args.empty()) throw Error("unexpected argument");
+        if (mode == "logout") logout();
+        else cout << account.status() << "\n";
+        return 0;
+    }
+    if (mode != "ask" && !mode.empty()) throw Error("unknown command " + mode + " (try --help)");
     if (mode == "ask" || !isatty(STDIN_FILENO)) {
         string prompt;
         if (args.empty() || (args.size() == 1 && args[0] == "-"))
@@ -213,25 +266,35 @@ static int cli(int argc, char **argv) {
     }
     std::optional<Session> ephemeral;
     if (!cfg.save) ephemeral.emplace(cfg, resume);
+    Screen screen(!json && env("TERM") != "dumb");
     string line;
-    while (cout << "> " << std::flush && std::getline(std::cin, line)) {
-        if (line == "/quit" || line == "/exit") break;
-        if (line == "/new") {
-            resume.clear();
-            if (ephemeral) ephemeral.emplace(cfg);
-            continue;
-        }
-        if (line.starts_with("/resume ")) {
-            if (ephemeral) cerr << "ephemeral sessions cannot resume saved history\n";
-            else resume = line.substr(8);
-            continue;
-        }
+    while (cout) {
+        screen.prompt(cfg, account.status(), resume);
+        if (!std::getline(std::cin, line) || line == "/quit" || line == "/exit") break;
         if (line.empty()) continue;
         try {
             stopped = 0;
-            if (ephemeral) run(*ephemeral, line, json);
-            else submit(cfg, resume, line, json);
-        } catch (const std::exception &e) { cerr << "tny: " << e.what() << "\n"; }
+            if (line == "/help")
+                cout
+                    << "/login [NAME]  /status  /logout  /sessions  /resume ID|last  /new  /quit\n";
+            else if (line == "/status") cout << account.status() << "\n";
+            else if (line == "/login" || line.starts_with("/login "))
+                login(line.size() > 7 ? line.substr(7) : "");
+            else if (line == "/logout") logout();
+            else if (line == "/sessions") {
+                auto ids = sessions(cfg);
+                if (ids.empty()) cout << "No saved sessions in this workspace.\n";
+                for (auto &id : ids) cout << id << "\n";
+            } else if (line == "/new") {
+                resume.clear();
+                if (ephemeral) ephemeral.emplace(cfg);
+            } else if (line.starts_with("/resume ")) {
+                if (ephemeral) throw Error("ephemeral sessions cannot resume saved history");
+                if (line.size() == 8) throw Error("expected session ID");
+                resume = Session(cfg, line.substr(8)).id;
+            } else if (ephemeral) run(*ephemeral, line, json, cli_io(cfg, json, true));
+            else submit(cfg, resume, line, json, true);
+        } catch (const std::exception &e) { cerr << "tny: " << display(e.what()) << "\n"; }
     }
     return 0;
 }

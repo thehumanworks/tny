@@ -1,12 +1,12 @@
 #include "stream.hpp"
+#include "signin.hpp"
 #include <dlfcn.h>
 
 namespace tny {
 static constexpr auto tool =
     R"("name":"terminal","description":"Run a shell command in the workspace. Default timeout 120 seconds.","parameters":{"type":"object","properties":{"command":{"type":"string"},"timeout_s":{"type":"integer","minimum":1,"maximum":86400}},"required":["command"],"additionalProperties":false},"strict":false)";
 
-// Local commands have no dependency on a TLS stack at startup. Resolve the
-// system libcurl ABI once, leaving its connection cache scoped to one turn.
+// Resolve libcurl on the first network request. Keep its connection cache scoped to one turn.
 struct Http {
     void *lib = dlopen(TNY_CURL, RTLD_LAZY | RTLD_LOCAL);
     template <typename T> T symbol(const char *name) {
@@ -26,8 +26,44 @@ static const Http &http() {
     static const Http api;
     return api;
 }
+static void option(CURL *curl, CURLoption key, auto value) {
+    if (http().setopt(curl, key, value) != CURLE_OK) throw Error("cannot set HTTP option");
+}
+
+static void prepare(CURL *curl, const string &url) {
+    option(curl, CURLOPT_URL, url.c_str());
+    option(curl, CURLOPT_PROTOCOLS_STR, "http,https");
+    option(curl, CURLOPT_NOSIGNAL, 1L);
+    option(curl, CURLOPT_CONNECTTIMEOUT, 15L);
+}
+
+// A separate handle keeps issuer requests free of inference headers and
+// disables redirects. Never include a token endpoint body in diagnostics.
+static size_t collect(char *data, size_t size, size_t n, void *out) noexcept {
+    auto &body = *static_cast<string *>(out);
+    if (size * n > 1024 * 1024 - body.size()) return 0;
+    try {
+        body.append(data, size * n);
+        return size * n;
+    } catch (...) { return 0; }
+}
+
+AuthResponse auth_request(const string &url, const string &form) {
+    std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> handle(http().init(), http().cleanup);
+    if (!handle) throw Error("curl initialization failed");
+    CURL *curl = handle.get();
+    AuthResponse result;
+    prepare(curl, url);
+    option(curl, CURLOPT_TIMEOUT, 30L);
+    option(curl, CURLOPT_WRITEFUNCTION, collect);
+    option(curl, CURLOPT_WRITEDATA, &result.body);
+    if (!form.empty()) option(curl, CURLOPT_POSTFIELDS, form.c_str());
+    auto code = http().perform(curl);
+    if (code != CURLE_OK) throw Error(http().strerror(code));
+    http().getinfo(curl, CURLINFO_RESPONSE_CODE, &result.status);
+    return result;
+}
 Provider::Provider(const Config &c) : cfg(c), system(instructions(c)) {
-    if (cfg.key.find_first_of("\r\n") != string::npos) throw Error("invalid API key");
     curl = http().init();
     if (!curl) throw Error("curl initialization failed");
 }
@@ -62,32 +98,29 @@ Message Provider::next(const Session &s, Usage &usage, IO &io) {
     string url = cfg.base + (cfg.chat ? "/chat/completions" : "/responses");
     Stream stream(io, usage, cfg.chat);
     http().reset(curl);
-    auto set = [&](CURLoption option, auto value) {
-        if (http().setopt(curl, option, value) != CURLE_OK) throw Error("cannot set HTTP option");
-    };
-    set(CURLOPT_URL, url.c_str());
-    set(CURLOPT_PROTOCOLS_STR, "http,https");
-    set(CURLOPT_NOSIGNAL, 1L);
-    set(CURLOPT_CONNECTTIMEOUT, 15L);
-    set(CURLOPT_LOW_SPEED_TIME, 180L);
-    set(CURLOPT_LOW_SPEED_LIMIT, 1L);
-    set(CURLOPT_WRITEFUNCTION, Stream::receive);
-    set(CURLOPT_WRITEDATA, &stream);
-    set(CURLOPT_NOPROGRESS, 0L);
-    set(CURLOPT_XFERINFOFUNCTION, Stream::progress);
-    set(CURLOPT_XFERINFODATA, &io);
-    set(CURLOPT_POSTFIELDS, body.c_str());
-    set(CURLOPT_POSTFIELDSIZE_LARGE, curl_off_t(body.size()));
-    string auth = "Authorization: Bearer " + cfg.key;
+    prepare(curl, url);
+    option(curl, CURLOPT_LOW_SPEED_TIME, 180L);
+    option(curl, CURLOPT_LOW_SPEED_LIMIT, 1L);
+    option(curl, CURLOPT_WRITEFUNCTION, Stream::receive);
+    option(curl, CURLOPT_WRITEDATA, &stream);
+    option(curl, CURLOPT_NOPROGRESS, 0L);
+    option(curl, CURLOPT_XFERINFOFUNCTION, Stream::progress);
+    option(curl, CURLOPT_XFERINFODATA, &io);
+    option(curl, CURLOPT_POSTFIELDS, body.c_str());
+    option(curl, CURLOPT_POSTFIELDSIZE_LARGE, curl_off_t(body.size()));
+    string auth = "Authorization: Bearer " + (io.access_token ? io.access_token() : cfg.key);
+    if (auth.find_first_of("\r\n") != string::npos) throw Error("invalid credential");
     curl_slist bearer{auth.data(), nullptr};
     char json[] = "Content-Type: application/json", no_continue[] = "Expect:";
     curl_slist headers{json, &bearer}, first{no_continue, &headers};
-    set(CURLOPT_HTTPHEADER, &first);
+    option(curl, CURLOPT_HTTPHEADER, &first);
     ++usage.requests;
     auto code = http().perform(curl);
     long status = 0;
     http().getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
     if (status && status != 200) {
+        if (io.access_token && (status == 401 || status == 403))
+            throw Error("ChatGPT access denied. Check plan access or run tny login again.");
         string why;
         try {
             why = Doc(stream.pending)["error"]["message"].str();

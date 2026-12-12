@@ -92,6 +92,7 @@ static string terminal(Session &s, const Call &c, IO &io, bool single, bool &suc
         yyjson_obj_size(args.v) != (args["timeout_s"] ? 2u : 1u))
         throw Error("expected command and optional timeout_s (1..86400)");
     if (io.cancelled()) throw Error("interrupted");
+    if (io.command) io.command(cmd);
     if (s.cfg.confirm && (!io.allow || !io.allow(c, cmd))) throw Error("permission denied");
     auto words = builtin(cmd);
     if (!words.empty()) {

@@ -10,30 +10,58 @@ a terminal. It provides no sandbox. Ephemeral runs can still change files.
 
 ## Run
 
-Build on modern Linux or macOS with a C11 compiler, C++20 compiler, make and
-libcurl headers and runtime (7.85+). On Debian or Ubuntu install
-`build-essential libcurl4-openssl-dev`. The JSON parser is vendored.
+Build on Linux or macOS with make, C11 and C++20 compilers, libcurl 7.85+
+and OpenSSL 3 development files. On Debian or Ubuntu install
+`build-essential libcurl4-openssl-dev libssl-dev`. On macOS install the
+Command Line Tools and `brew install openssl@3`. The JSON parser is vendored.
 
 ```sh
 make -j4
-# Set OPENAI_API_KEY in the environment.
-build/tny --model gpt-6.2-sol ask 'Find the smallest failing test and run it'
+build/tny
+```
+
+In the terminal UI, type `/login` to **Continue with ChatGPT** in your browser.
+You can also run `build/tny login` before starting a session. If you prefer an
+API key, set `OPENAI_API_KEY`. A configured key takes precedence over ChatGPT.
+The header shows the active credential, model, permission mode and session.
+Use `/sessions`, `/resume ID`, `/new`, `/status`, `/logout` or `/quit`.
+Run `tny status` or `tny logout` from the shell.
+
+For batch use, pass a prompt or pipe it into `tny ask`.
+
+```sh
+build/tny ask 'Find the smallest failing test and run it'
 build/tny ask --resume last --json 'Fix it and rerun the test'
 build/tny sessions
 build/tny session last
 ```
 
-Run `build/tny` for an interactive prompt. Use `/new`, `/resume ID` or
-`/quit`. Pipe a prompt into `tny ask` for batch use. `--cwd DIR` selects
-the workspace. `--max-steps N` caps provider requests. `--ephemeral` skips
+`--cwd DIR` selects the workspace. `--max-steps N` caps provider requests. `--ephemeral` skips
 persistent session, output and memory writes. See `tny --help` for options.
 
-The default OpenAI model is `gpt-4.1-mini`. Set `OPENAI_MODEL` or pass
-`--model`. The Responses API is the default. For another OpenAI-compatible
-endpoint set `--base-url` and `--wire-api chat` or `responses`. Only point a
-credential at a server you trust. A named profile such as `--provider local`
-uses `LOCAL_API_KEY`, `LOCAL_BASE_URL` and `LOCAL_MODEL`. It defaults to Chat.
-See [configuration and storage](docs/README.md).
+The CLI and C library default to `gpt-6.3-astra` for OpenAI. To override the
+CLI default, set `OPENAI_MODEL` or pass `--model gpt-6.2-sol` for one run.
+ChatGPT sign-in uses OpenAI’s public Responses API. Model availability depends
+on your account.
+
+### OpenRouter and other OpenAI-compatible providers
+
+Set `OPENROUTER_API_KEY` and run either command. OpenRouter uses the
+Responses API by default. Choose Chat Completions with `--wire-api chat`.
+
+```sh
+tny --provider openrouter ask 'Run the tests'
+tny --provider openrouter --wire-api chat ask 'Check the diff'
+```
+
+OpenRouter defaults to `openai/gpt-6.3-astra`. Set `OPENROUTER_MODEL` or pass
+`--model openai/gpt-6.2-sol` to choose another tool-capable model. Omit
+`ask` and the prompt to use the same options in the TUI.
+
+For any other compatible service, use a name such as `--provider local`
+and set `LOCAL_API_KEY`, `LOCAL_BASE_URL` and `LOCAL_MODEL`. Custom profiles
+use Chat Completions by default and accept `--wire-api responses`. Only point
+credentials at a server you trust. See [provider settings](docs/README.md#provider-settings).
 
 ## What the agent can do
 
@@ -62,7 +90,7 @@ saved session. A fork shares files with its parent and has independent history.
 ## Build and verify
 
 ```sh
-make test                           # offline, Node 20+ for the HTTP fixture
+make test                           # offline, Node 20+ and Linux util-linux for the TUI test
 make quality                        # also checks clang-format
 make leaks                          # Linux, AddressSanitizer and UBSan
 make install PREFIX="$HOME/.local"  # installs one executable
@@ -72,7 +100,6 @@ nix flake check                     # or nix build, nix develop
 
 The shipped harness has no interpreter dependency beyond the host shell.
 [ADR 0224](docs/adr/0224-one-terminal.md) records the live task comparison,
-latency measurements and compatibility changes. The former SDKs, Python
-execution service, extra tool profiles, external agent bridges, subscription
-sign-in and browser build are retired. See the [migration notes](docs/README.md)
+latency measurements and compatibility changes. [ADR 0225](docs/adr/0225-interactive-cli.md)
+covers the TUI and ChatGPT login. See the [migration notes](docs/README.md)
 before upgrading existing workflows.

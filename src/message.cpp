@@ -16,6 +16,7 @@ string Message::json() const {
         s += R"(,"tool_calls":[)" + list + "]";
     }
     if (!reasoning.empty()) s += R"(,"responses_items":[)" + reasoning + "]";
+    if (!reasoning_details.empty()) s += R"(,"reasoning_details":[)" + reasoning_details + "]";
     if (!reasoning_text.empty()) s += R"(,"reasoning_content":)" + quote(reasoning_text);
     return s + "}";
 }
@@ -39,6 +40,8 @@ Message Message::from(Value v) {
         if (item["type"].str() == "reasoning" && item["encrypted_content"].is_string())
             append(m.reasoning, item.dump());
     }
+    auto details = v["reasoning_details"];
+    for (size_t i = 0; i < details.count(); ++i) append(m.reasoning_details, details.at(i).dump());
     m.reasoning_text = v["reasoning_content"].str();
     return m;
 }
