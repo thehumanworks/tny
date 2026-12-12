@@ -1,0 +1,248 @@
+// Exercise the installed interfaces over a real loopback socket with a fake key.
+import assert from 'node:assert/strict'
+import { createServer } from 'node:http'
+import { execFile, spawn } from 'node:child_process'
+import { mkdtempSync, mkdirSync, existsSync, readFileSync, rmSync } from 'node:fs'
+import { once } from 'node:events'
+import { promisify } from 'node:util'
+import { resolve } from 'node:path'
+import { tmpdir } from 'node:os'
+
+const build = resolve(process.argv[2])
+const home = mkdtempSync(tmpdir() + '/tny-test-')
+const cwd = home + '/project'
+mkdirSync(cwd)
+mkdirSync(cwd + '/.git')
+const run = promisify(execFile)
+const json = JSON.stringify
+let commands, requests, incomplete, embedded
+const server = createServer(async (req, res) => {
+    let data = ''
+    req.setEncoding('utf8')
+    for await (const chunk of req) data += chunk
+    const body = JSON.parse(data)
+    const step = requests.length
+    requests.push(body)
+    const chat = !!body.messages
+    assert.equal(req.url, chat ? '/v1/chat/completions' : '/v1/responses')
+    assert.equal(req.headers.authorization, 'Bearer fixture')
+    const names = (body.tools ?? []).map(t => (t.function ?? t).name)
+    assert.deepEqual(names, embedded ? [] : ['terminal'])
+    const cmd = commands[step]
+    const batch = cmd ? [cmd].flat() : []
+    const calls = batch.map((command, i) => ({
+        type: 'function_call', call_id: 'call_' + step + '_' + i,
+        name: command.name ?? 'terminal',
+        arguments: json(command.args ?? { command }),
+    }))
+    const events = []
+    if (chat) {
+        const delta = cmd ? { tool_calls: calls.map((c, index) => ({
+            index, id: c.call_id, type: 'function',
+            function: { name: c.name, arguments: c.arguments },
+        })) } : { content: 'done' }
+        events.push({ choices: [{ delta, finish_reason: cmd ? 'tool_calls' : 'stop' }] })
+        events.push({ choices: [], usage: { prompt_tokens: 17, completion_tokens: 3 } })
+    } else {
+        calls.forEach((item, output_index) =>
+            events.push({ type: 'response.output_item.done', item, output_index }))
+        const size = embedded && step > 0 ? 200 : 1
+        if (!cmd) for (let i = 0; i < size; ++i)
+            events.push({ type: 'response.output_text.delta', delta: 'done' })
+        if (!incomplete) events.push({
+            type: 'response.completed',
+            response: { status: 'completed', usage: { input_tokens: 17, output_tokens: 3 } },
+        })
+    }
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+    res.end(events.map(e => 'data: ' + json(e) + '\r\n\r\n').join('') + 'data: [DONE]\n\n')
+})
+server.listen(0, '127.0.0.1')
+await once(server, 'listening')
+const base = 'http://127.0.0.1:' + server.address().port + '/v1'
+const env = {
+    PATH: process.env.PATH, HOME: home, OPENAI_API_KEY: 'fixture', OPENAI_BASE_URL: base,
+    TNY_TOOLS: 'all', // Even old configuration must not enable any other tool.
+    ASAN_OPTIONS: process.env.ASAN_OPTIONS, UBSAN_OPTIONS: process.env.UBSAN_OPTIONS,
+}
+const opts = { cwd, env, timeout: 15000 }
+function output(index) {
+    const req = requests[index]
+    const item = (req.input ?? req.messages).at(-1)
+    return item.output ?? item.content
+}
+async function ask(script, flags = [], status = 0) {
+    commands = script
+    requests = []
+    const args = ['ask', '--json', ...flags, 'original goal']
+    const result = await run(build + '/tny', args, opts).catch(e => e)
+    assert.equal(result.code ?? 0, status, result.stderr)
+    const response = JSON.parse(result.stdout)
+    assert.equal(response.usage.requests, requests.length)
+    if (status === 0) {
+        assert.equal(requests.length, script.length + 1)
+        assert.equal(response.output, 'done')
+        assert.equal(response.usage.input_tokens, requests.length * 17)
+        assert.equal(response.usage.output_tokens, requests.length * 3)
+    }
+    return response
+}
+
+async function context(chat, saved) {
+    const flags = ['--wire-api', chat ? 'chat' : 'responses']
+    if (!saved) flags.push('--ephemeral')
+    const result = await ask([
+        "echo 'echo reusable' > repeat.sh",
+        ['sh repeat.sh', 'printf together'],
+        ...Array(10).fill("printf '%03700dMIDDLE%03700d' 0 0"),
+        'tny context list 0 reusable',
+        "tny context compact 'retained €' 4,0",
+        "tny context compact 'invalid' 99999",
+        'tny context clear',
+        'tny context read 0',
+        "tny context fork 'independent' 0,4",
+    ], flags)
+    assert.equal(!!requests[0].messages, chat)
+    assert.equal(!!result.session_id, saved)
+    assert.equal(json(requests[12]).match(/MIDDLE/g).length, 20)
+    const list = JSON.parse(output(13).slice(8))
+    assert.equal(list.last_input_tokens, 17)
+    assert.ok(list.messages.some(x => x.index === 4 && x.active))
+    const selected = requests[14].messages ?? requests[14].input
+    assert.ok(selected.some(x => x.role === 'assistant' && x.content === 'retained €'))
+    assert.match(json(selected), /original goal/)
+    assert.match(json(selected), /exit: 0\\nreusable/)
+    assert.match(json(selected), /exit: 0\\ntogether/)
+    assert.doesNotMatch(json(selected), /MIDDLE/)
+    assert.match(output(15), /error:/)
+    assert.match(json(requests[15]), /original goal/)
+    assert.doesNotMatch(json(requests[16]), /original goal|retained|MIDDLE/)
+    assert.match(output(17), /original goal/)
+    if (!saved) {
+        assert.match(output(18), /requires a saved session/)
+        return
+    }
+    const child = output(18).split(' ').at(-1)
+    assert.match(child, /^[0-9a-f]{16}$/)
+    await ask([], [...flags, '--resume', child])
+    assert.match(json(requests[0]), /independent/)
+    assert.match(json(requests[0]), /reusable/)
+    assert.doesNotMatch(json(requests[0]), /cleared|MIDDLE/)
+    await ask([], [...flags, '--resume', result.session_id])
+    assert.match(json(requests[0]), /context cleared/)
+    assert.doesNotMatch(json(requests[0]), /MIDDLE/)
+    const file = await run(build + '/tny', ['session', result.session_id], opts)
+    const savedSession = JSON.parse(file.stdout)
+    assert.equal(savedSession.messages[0].content, 'original goal')
+    assert.equal(savedSession.messages.filter(x => x.content?.includes('MIDDLE')).length, 10)
+}
+
+// An interrupted runner cannot leave a second writer or cause command replay.
+async function isolation() {
+    commands = ['echo ready > started; sleep 30; echo late > unexpected']
+    requests = []
+    const child = spawn(build + '/tny', ['ask', '--json', 'lock test'], opts)
+    const exited = once(child, 'exit')
+    for (let i = 0; i < 300 && !existsSync(cwd + '/started'); ++i)
+        await new Promise(resolve => setTimeout(resolve, 10))
+    assert.ok(existsSync(cwd + '/started'))
+    const ids = await run(build + '/tny', ['sessions', '--json'], opts)
+    const id = JSON.parse(ids.stdout)[0]
+    await assert.rejects(run(build + '/tny', ['ask', '--resume', id, 'overlap'], opts), /busy/)
+    child.kill('SIGINT')
+    assert.equal((await exited)[0], 130)
+    await ask([], ['--resume', id])
+    assert.match(outputOfTool(requests[0]), /interrupted/)
+    assert.ok(!existsSync(cwd + '/unexpected'))
+}
+
+function outputOfTool(request) {
+    return request.input.find(item => item.type === 'function_call_output').output
+}
+
+// Local medians, alternating binaries against the exact same provider.
+async function measure(other) {
+    const before = resolve(other)
+    const after = build + '/tny'
+    console.log('commands,bytes_per_result,saved,runs,before_ms,after_ms')
+    for (const [steps, bytes, save, runs] of [
+        [-1, 0, false, 35], [0, 0, false, 21], [1, 1, true, 17],
+        [10, 1, false, 13], [20, 1, true, 11], [40, 7000, true, 9],
+    ]) {
+        commands = Array(Math.max(0, steps)).fill(bytes === 1 ? 'printf x' : 'printf %07000d 0')
+        const times = new Map([[before, []], [after, []]])
+        const args = steps < 0 ? ['--version'] :
+            ['ask', '--json', ...(save ? [] : ['--no-save']), 'hello']
+        for (let i = 0; i < runs; i++) {
+            for (const file of (i % 2 ? [before, after] : [after, before])) {
+                requests = []
+                const dir = mkdtempSync(home + '/run-')
+                const runEnv = { ...env, HOME: dir, TNY_TOOLS: 'shell' }
+                const t = performance.now()
+                const result = await run(file, args, { cwd: dir, env: runEnv, timeout: 15000 })
+                times.get(file).push(performance.now() - t)
+                assert.equal(requests.length, steps + 1)
+                if (steps > 0) assert.equal(output(steps), 'exit: 0\n' + (bytes === 1 ? 'x' : '0'.repeat(bytes)))
+                if (steps >= 0) assert.equal(JSON.parse(result.stdout).output, 'done')
+            }
+        }
+        const median = file => times.get(file).sort((a, b) => a - b)[runs >> 1].toFixed(2)
+        console.log([steps, bytes, +save, runs, median(before), median(after)].join(','))
+    }
+}
+
+async function test() {
+    if (process.platform === 'linux') {
+        const { stdout } = await run('nm', ['-D', '--defined-only', build + '/libtny.so.1'])
+        const symbols = [...stdout.matchAll(/\b(tny_\w+)@@(LIBTNY_[0-9.]+)/g)]
+        const actual = Object.fromEntries(symbols.map(([, name, version]) => [name, version]))
+        assert.deepEqual(actual, JSON.parse(readFileSync('abi/baseline-v1.json')).exports)
+    }
+    await ask([
+        { name: 'run_code', args: { code: "open('hidden','w')" } },
+        { name: 'write_file', args: { path: 'hidden', content: 'wrong' } },
+        'printf "%09000dEND" 0', 'tny memory set key forbidden',
+        'test -z "$OPENAI_API_KEY" && echo future-instruction > AGENTS.md',
+        'echo error >&2; exit 7',
+    ], ['--no-save'])
+    for (const i of [1, 2]) assert.match(output(i), /only terminal is exposed/)
+    assert.match(output(3), /tny context read @/)
+    assert.match(output(4), /ephemeral/)
+    assert.equal(output(6), 'exit: 7\nerror\n')
+    assert.ok(!existsSync(cwd + '/hidden') && !existsSync(home + '/.tny'))
+    await context(false, false)
+    await context(true, false)
+    assert.ok(!existsSync(home + '/.tny'))
+    await ask(["tny memory set key 'use repeat.sh'", 'tny memory get key'])
+    assert.match(json(requests[0]), /future-instruction/)
+    assert.equal(output(2), 'exit: 0\nuse repeat.sh')
+    await context(false, true)
+    await context(true, true)
+
+    await ask([['tny context clear', 'printf other'], 'tny context compact "small"'])
+    assert.match(json(requests[1]), /single terminal call/)
+    assert.doesNotMatch(json(requests[2]), /original goal/)
+    await ask(['touch forbidden'], ['--permission-mode', 'ask'])
+    assert.match(output(1), /permission denied/)
+    incomplete = true
+    await ask(['touch forbidden'], [], 1)
+    incomplete = false
+    assert.ok(!existsSync(cwd + '/forbidden'))
+    const stopped = await ask(['printf x'], ['--max-steps', '1'], 1)
+    assert.match(stopped.error, /step limit/)
+    assert.equal(requests.length, 1)
+    await isolation()
+    embedded = true
+    requests = []
+    commands = []
+    await run(build + '/client', [cwd, base], opts)
+    assert.equal(requests.length, 2)
+    console.log('CLI, C embedding, shell, memory, context, fork, resume and protocol failures OK')
+}
+try {
+    if (process.argv[3]) await measure(process.argv[3])
+    else await test()
+} finally {
+    server.close()
+    rmSync(home, { recursive: true, force: true })
+}

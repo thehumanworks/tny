@@ -1,0 +1,104 @@
+#pragma once
+#include "json.hpp"
+#include <filesystem>
+#include <functional>
+#include <map>
+#include <optional>
+
+namespace tny {
+namespace fs = std::filesystem;
+struct Config {
+    fs::path cwd, state;
+    string model, base, key, effort, extra, provider = "openai";
+    size_t steps = 0, preview = 8192;
+    bool chat = false, save = true, confirm = false, embedded = false;
+};
+struct Call {
+    string id, name, args;
+};
+struct Message {
+    string role, content, id;
+    vector<Call> calls;
+    string reasoning, reasoning_text;
+    string json() const;
+    static Message from(Value v);
+    string wire(bool chat) const;
+    Message(string role, string text, string id = {})
+        : role(std::move(role)), content(std::move(text)), id(std::move(id)) {}
+};
+struct View {
+    size_t before = 0;
+    vector<size_t> keep;
+    string note;
+    bool active(size_t i) const;
+    string json() const;
+};
+struct Lock {
+    int fd = -1;
+    Lock() = default;
+    Lock(const Lock &) = delete;
+    void acquire(const fs::path &path);
+    ~Lock();
+};
+struct Session {
+    Config cfg;
+    string id, parent, created, title;
+    fs::path dir;
+    vector<Message> messages;
+    std::map<string, string> blobs;
+    size_t held = 0, last_input = 0;
+    // Serialized append-only transcript. View changes never rewrite its entries.
+    string history;
+    size_t saved = 0, turns = 0;
+    View view;
+    Lock lock;
+    explicit Session(Config config, string resume = {});
+    void save(string_view status = "done");
+    View select(size_t before, string note, string_view indices) const;
+    string control(const vector<string> &words, bool single);
+    string capture(string_view output);
+};
+struct Usage {
+    size_t input = 0, output = 0, cached = 0, requests = 0;
+    string json() const;
+};
+struct IO {
+    std::function<bool()> cancelled = [] { return false; };
+    std::function<void(string_view)> text = [](string_view) {};
+    std::function<bool(const Call &, const string &)> allow;
+};
+struct Result {
+    string output, error, calls;
+    Usage usage;
+    int status = 0;
+    string json(const Session &s) const;
+};
+string read_file(const fs::path &path);
+string optional_file(const fs::path &path);
+string memory(const Config &cfg, const vector<string> &words);
+string instructions(const Config &cfg);
+vector<string> sessions(const Config &cfg);
+string stamp();
+string random_id();
+string prefix(string_view text, size_t limit);
+Result turn(Session &session, const string &prompt, IO &io);
+
+// A request stream owns one connection cache for the whole turn. The active
+// prefix is serialized once and only rebuilt after an explicit view change.
+class Provider {
+    const Config &cfg;
+    void *curl = nullptr;
+    string system, input;
+    size_t sent = 0;
+
+  public:
+    explicit Provider(const Config &);
+    ~Provider();
+    Provider(const Provider &) = delete;
+    void reset() {
+        sent = 0;
+        input.clear();
+    }
+    Message next(const Session &, Usage &, IO &);
+};
+} // namespace tny

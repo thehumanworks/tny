@@ -1,1 +1,0 @@
-"""Versioned tenant configuration API."""

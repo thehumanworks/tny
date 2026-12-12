@@ -1,50 +1,23 @@
-# Build
 /build/
-/result
-/result-*
 /build-*/
 /dist/
-/out/
-/zig-out/
-*.o
-*.a
-*.so
-*.dylib
+/result
+/result-*
+/.cache/
+/.worktrees/
+.claude/worktrees
+.cursor/hooks/state/
+agents/out
 *.dSYM/
-compile_commands.json
-.cache/
-
-# Editor / OS
-.DS_Store
 *.swp
-*~
-
-# Secrets and local env
+.DS_Store
+compile_commands.json
 .env
 .env.*
 !.env.example
 *.pem
 *.key
 auth-token
-**/auth-token
 
-# Generated protocol artifacts (regenerate from pinned tags)
-/gen/
-/third_party/cursor-sdk-bridge/bin/
-
-# Test / coverage
-# ad-hoc bench_tools.py reports; recorded runs live in tests/bench/results/
-tests/bench/out/
-*.gcda
-*.gcno
-coverage/
 __pycache__/
 *.pyc
-
-agents/out
-.claude/worktrees
-site/assets/wasm/
-.worktrees
-
-# Per-machine editor hook progress, not project inputs
-/.cursor/hooks/state/

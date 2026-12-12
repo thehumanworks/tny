@@ -1,17 +1,10 @@
 # Third-party notices
 
-The `libtny` shared library includes the following vendored components. This
-file records their notices independently of tny's project-license status.
+The executable and shared library include one vendored component.
 
 - **yyjson** — Copyright (c) 2020 YaoYuan <ibireme@gmail.com>.
-- **picohttpparser** — Copyright (c) 2009–2014 Kazuho Oku, Tokuhiro
-  Matsuno, Daisuke Murase, and Shigeo Mitsunari. Distributed by tny under
-  picohttpparser's MIT option.
-- **Wslay** — Copyright (c) 2011, 2012 Tatsuhiro Tsujikawa. Its event parser
-  also carries Copyright (c) 2008–2010 Bjoern Hoehrmann.
 
-Each component listed above permits distribution under the following MIT
-license terms:
+The following MIT license applies.
 
 > Permission is hereby granted, free of charge, to any person obtaining a copy
 > of this software and associated documentation files (the "Software"), to deal

@@ -1,3 +1,0 @@
-[mcp_servers.broken]
-command = ["not", "a", "string"]
-
