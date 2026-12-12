@@ -16,6 +16,8 @@ const jwk = { ...publicKey.export({ format: 'jwk' }), kid: 'signing', alg: 'RS25
 const json = JSON.stringify
 const b64 = obj => Buffer.from(json(obj)).toString('base64url')
 const resource = 'https://api.openai.com/v1'
+const email = 'user+workspace@example.org'
+const workspaceDenied = '3p_login_workspace_scope_denied'
 const scope = 'openid profile email offline_access resource.invoke chatgpt.tokens.use.direct'
 let pending, fault, host, refreshes = 0, exchanges = 0, revoked, turns = 0, interactive = false
 let client = 'oaiapp_test', expected = 'fixture-access'
@@ -24,7 +26,7 @@ function jwt() {
     const payload = b64({
         iss: fault === 'issuer' ? 'https://wrong.invalid' : issuer,
         aud: [fault === 'audience' ? 'another' : client],
-        sub: fault === 'subject' ? 'other' : 'subject', email: 'user@example.org',
+        sub: fault === 'subject' ? 'other' : 'subject', email,
         exp: Math.floor(Date.now()/1000) + (fault === 'expired' ? -60 : 600),
         nonce: fault === 'nonce' ? 'wrong' : pending.nonce,
     })
@@ -111,6 +113,8 @@ async function callback(url, returning) {
     pending = Object.fromEntries(start.searchParams)
     assert.equal(pending.client_id, returning ? client : 'dynamic_agent_client')
     assert.equal(pending.agent_name_hint, returning ? undefined : 'tny')
+    assert.equal(pending.login_hint, returning ? email : undefined)
+    assert.equal(pending.id_token_hint, undefined)
     assert.equal(pending.resource, resource)
     assert.equal(pending.scope, scope)
     assert.equal(pending.code_challenge_method, 'S256')
@@ -124,10 +128,13 @@ async function callback(url, returning) {
         noSecrets(await reply.text())
         return reply.status
     }
+    assert.equal(await get(target + 'x&error=' + workspaceDenied), 400)
     assert.equal(await get(target + 'x&code=stray'), 400)
     assert.equal(await get(target + '&state=duplicate'), 400)
     const id = fault === 'client' ? '&client_id=other' : returning ? '' : '&client_id=' + client
-    const grant = fault === 'denied' ? '&error=access_denied' : '&code=fixture%2Bcode%3D' + id
+    let grant = fault === 'denied' ? '&error=access_denied' : '&code=fixture%2Bcode%3D' + id
+    if (fault === 'workspace') grant += '&error=access_denied&error_code=' + workspaceDenied
+    if (fault === 'direct') grant += '&error=' + workspaceDenied
     assert.equal(await get(target + grant), 200)
 }
 
@@ -151,6 +158,11 @@ async function login({ returning = false, error, name } = {}) {
     assert(sent, stderr)
     assert.equal(code, error ? 1 : 0, stderr)
     if (!error) assert.match(stdout, /Signed in with ChatGPT/)
+    if (error === 'workspace' || error === 'direct') {
+        assert.match(stderr, /3p_login_workspace_scope_denied/)
+        assert.match(stderr, /workspace/i)
+        if (returning) assert.match(stderr, /tny login/)
+    }
     fault = undefined
 }
 
@@ -168,6 +180,12 @@ try {
     const status = await run(['status'])
     assert.match(status.stdout, /ChatGPT \(default\)/)
     noSecrets(status.stdout + status.stderr)
+    const before = saved(), count = exchanges
+    await login({ returning: true, error: 'workspace' })
+    await login({ name: 'personal', error: 'direct' })
+    assert.equal(exchanges, count)
+    assert.deepEqual(saved(), before)
+    assert(!existsSync(dir + '/openai-accounts/personal.json'))
     await login({ returning: true, error: 'client' })
     await login({ returning: true, error: 'subject' })
     assert.equal(saved().subject, 'subject')
@@ -198,19 +216,30 @@ try {
         const closed = once(pty, 'close')
         let screen = ''
         pty.stderr.on('data', chunk => { screen += chunk })
-        pty.stdin.write('/help\n/login\n')
-        let sent = false
+        pty.stdin.write('/help\n/login\n\n')
+        let attempts = 0
         for await (const chunk of pty.stdout) {
             screen += chunk
-            const link = screen.match(/http:.*\r?\n/)
-            if (!sent && link) {
-                sent = true
-                await callback(link[0].trim(), true)
-                pty.stdin.end('/status\ncheck\n/sessions\n/new\n/resume last\n/quit\n')
+            const link = screen.match(/http:.*\r?\n/g)?.[attempts]
+            if (!link) continue
+            if (++attempts === 1) {
+                await callback(link.trim(), true)
+                pty.stdin.write('/status\ncheck\n/sessions\n/new\n/resume last\n/login\npersonal\n')
+            } else {
+                assert.equal(attempts, 2)
+                client = 'oaiapp_personal'
+                await callback(link.trim(), false)
+                pty.stdin.end('/status\n/quit\n')
             }
         }
         assert.equal((await closed)[0], 0, screen)
         assert.match(screen, /\x1b\[\?1049h/)
+        assert.equal(attempts, 2)
+        assert.match(screen, /new name/)
+        assert.match(screen, /ChatGPT \(personal\)/)
+        assert.equal(JSON.parse(readFileSync(dir + '/openai-accounts/personal.json')).client_id, client)
+        client = 'oaiapp_test'
+        assert.equal(saved().client_id, client)
         assert.match(screen, /Continue with ChatGPT/)
         assert.match(screen, /Signed in with ChatGPT/)
         assert.match(screen, /[a-f0-9]{16}  \|  /)
@@ -220,7 +249,8 @@ try {
         assert.match(screen, /\x1b\[\?1049l/)
         noSecrets(screen)
         interactive = false
-    } else await login({ returning: true })
+    }
+    await login({ name: 'default', returning: true })
     const original = saved()
     client = 'oaiapp_work'
     await login({ name: 'work', error: 'scope' })

@@ -13,7 +13,8 @@ Run `tny` in a terminal to use the full-screen UI. Type `/help` for commands.
 Use `tny login` or `/login` for ChatGPT. Complete the browser flow on the
 machine running tny. `tny login --no-browser` prints the link without opening
 it. For SSH, forward the loopback port in the link's `redirect_uri` (normally
-1455) to the same port on the remote machine. Keep the link private.
+1455) to the same port on the remote machine. Keep the link private. When
+reconnecting, it can include your saved email as an account hint.
 
 `tny login work` creates or reauthorizes a separate registration. Use
 `tny login default` to return to the original account. `tny status` shows
@@ -32,6 +33,22 @@ If using an API key, set it in the environment. Never put it in a prompt, instru
 URL or settings file. The CLI unsets the selected credential variable before
 starting shell commands. A process running with your permissions can still
 access other credentials and files. Shell output may be sent to the model.
+
+### Workspace access errors
+
+Each [OpenAI registration](https://developers.openai.com/siwc/token-sharing-open-source/profiles-and-sessions)
+belongs to one ChatGPT account and workspace. If the browser shows
+`3p_login_workspace_scope_denied`, press Ctrl-C in tny to stop waiting for
+the browser callback.
+
+- For the same workspace, run `tny login`, press Enter to reconnect, and
+  select the original ChatGPT account in the browser.
+- For a different workspace or a stale registration, run `tny login personal`
+  or `/login personal` with a **previously unused name**. This opens a new
+  registration and keeps the old one. An existing name reuses its registration.
+- If a new registration also fails, check that the selected workspace allows
+  third-party sign-in and ChatGPT plan usage. Share the request ID with
+  OpenAI support if the denial persists. Keep sign-in links and tokens private.
 
 ## Provider settings
 

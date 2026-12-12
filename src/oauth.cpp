@@ -153,12 +153,22 @@ Grant authorize(const string &issuer, const string &host, Value account, bool br
     string client = account["client_id"].str();
     string url = issuer + "/api/accounts/authorize?response_type=code&client_id=";
     url += client.empty() ? "dynamic_agent_client&agent_name_hint=tny" : encode(client);
-    if (!client.empty() && yyjson_is_false(account["plan_usage"].v)) url += "&prompt=consent";
+    if (!client.empty()) {
+        // An issued client is bound to one account and workspace. The browser
+        // may currently have a different account selected. Never print an ID token.
+        auto email = account["email"].str();
+        if (!email.empty()) url += "&login_hint=" + encode(email);
+        if (yyjson_is_false(account["plan_usage"].v)) url += "&prompt=consent";
+    }
     url += "&ext_agent_host_id=" + encode(host) + "&redirect_uri=" + encode(uri) + "&scope=" +
            encode("openid profile email offline_access resource.invoke chatgpt.tokens.use.direct") +
            "&resource=" + encode(openai_base) + "&state=" + state + "&nonce=" + nonce +
            "&code_challenge_method=S256&code_challenge=" + challenge(verifier);
-    std::cout << "Continue with ChatGPT\n" << url << "\n" << std::flush;
+    std::cout << "Continue with ChatGPT\n" << url << "\n";
+    if (!client.empty())
+        std::cout << "If the browser denies this workspace, press Ctrl-C and use a new name "
+                     "with /login NAME or tny login NAME.\n";
+    std::cout << std::flush;
     Browser opener;
     if (browser) opener.open(url);
     auto until = Clock::now() + std::chrono::minutes(10);
@@ -174,7 +184,16 @@ Grant authorize(const string &issuer, const string &host, Value account, bool br
                          : "Invalid callback. Return to the sign-in page.";
         (void)send(peer.fd, reply.data(), reply.size(), 0);
         if (!matches) continue;
-        if (p.contains("error")) throw Error("ChatGPT authorization denied");
+        if (p.contains("error") || p.contains("error_code")) {
+            constexpr auto denied = "3p_login_workspace_scope_denied";
+            if (p["error"] != denied && p["error_code"] != denied)
+                throw Error("ChatGPT authorization denied");
+            throw Error(
+                string("ChatGPT denied workspace access (") + denied + "). " +
+                (client.empty()
+                     ? "Choose an eligible workspace or check with its admin."
+                     : "Use the original account or run tny login NAME with an unused name."));
+        }
         if (client.empty()) client = p["client_id"];
         if (client.empty() || client == "dynamic_agent_client" ||
             (p.contains("client_id") && p["client_id"] != client) || p["code"].empty())

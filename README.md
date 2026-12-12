@@ -27,6 +27,10 @@ The header shows the active credential, model, permission mode and session.
 Use `/sessions`, `/resume ID`, `/new`, `/status`, `/logout` or `/quit`.
 Run `tny status` or `tny logout` from the shell.
 
+To reconnect, press Enter at the saved account prompt. For another ChatGPT
+workspace, pick a new name, for example `tny login personal` or `/login personal`.
+See [workspace access errors](docs/README.md#workspace-access-errors).
+
 For batch use, pass a prompt or pipe it into `tny ask`.
 
 ```sh

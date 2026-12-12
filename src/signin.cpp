@@ -1,5 +1,6 @@
 #include "signin.hpp"
 #include "oauth.hpp"
+#include <iostream>
 #include <sstream>
 #include <unistd.h>
 
@@ -140,7 +141,20 @@ static string exchange(const fs::path &file, const string &issuer, const string 
 
 void ChatGPT::login(string name, bool browser, const std::function<bool()> &cancelled) const {
     if (!eligible()) throw Error("ChatGPT requires OpenAI Responses at " + endpoint);
-    if (name.empty()) name = selected();
+    if (name.empty()) {
+        name = selected();
+        // Workspace denials can stop at OpenAI's page without a callback.
+        // Let the user choose a different registration before opening it.
+        if (browser && isatty(STDIN_FILENO) && isatty(STDOUT_FILENO) && fs::exists(record(name))) {
+            std::cout
+                << "Press Enter to reconnect [" << name
+                << "] or type a new name (e.g. work) for another ChatGPT account or workspace > "
+                << std::flush;
+            string choice;
+            if (!std::getline(std::cin, choice) || cancelled()) throw Error("sign-in cancelled");
+            if (!choice.empty()) name = choice;
+        }
+    }
     auto file = record(name);
     fs::create_directories(file.parent_path());
     auto prior = load(file, issuer);
