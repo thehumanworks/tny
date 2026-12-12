@@ -1,6 +1,3 @@
-#ifdef __APPLE__
-#define _DARWIN_C_SOURCE
-#endif
 #ifdef __linux__
 #define _GNU_SOURCE
 #include <sys/syscall.h>

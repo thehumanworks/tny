@@ -16,6 +16,7 @@ CXXFLAGS += -std=c++20 $(COMMON) -fvisibility-inlines-hidden
 LDLIBS += -pthread
 CPPFLAGS += -DTNY_CURL='"$(CURL_LIB)"'
 ifeq ($(shell uname),Darwin)
+CPPFLAGS += -D_DARWIN_C_SOURCE
 CURL_LIB ?= /usr/lib/libcurl.4.dylib
 GC = -Wl,-dead_strip
 else
