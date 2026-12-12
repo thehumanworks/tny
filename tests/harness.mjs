@@ -198,6 +198,13 @@ async function test() {
         const actual = Object.fromEntries(symbols.map(([, name, version]) => [name, version]))
         assert.deepEqual(actual, JSON.parse(readFileSync('abi/baseline-v1.json')).exports)
     }
+    const defaultModel = 'gpt-6.3-astra'
+    const { stdout: help } = await run(build + '/tny', ['--help'], opts)
+    assert.ok(help.includes(defaultModel))
+    await ask([], ['--ephemeral'])
+    assert.equal(requests[0].model, defaultModel)
+    await ask([], ['--ephemeral', '--model', 'gpt-6.2-sol'])
+    assert.equal(requests[0].model, 'gpt-6.2-sol')
     await ask([
         { name: 'run_code', args: { code: "open('hidden','w')" } },
         { name: 'write_file', args: { path: 'hidden', content: 'wrong' } },
@@ -237,6 +244,7 @@ async function test() {
     commands = []
     await run(build + '/client', [cwd, base], opts)
     assert.equal(requests.length, 2)
+    assert.equal(requests[0].model, defaultModel)
     console.log('CLI, C embedding, shell, memory, context, fork, resume and protocol failures OK')
 }
 try {

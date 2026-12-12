@@ -8,7 +8,8 @@
 using namespace tny;
 using std::cerr;
 using std::cout;
-static constexpr auto help = R"(tny — an agent with one terminal (full host access)
+static void print_help() {
+    cout << R"(tny — an agent with one terminal (full host access)
 
   tny [options]                      interactive (/new, /resume ID, /quit)
   tny ask [options] [PROMPT]         read stdin if omitted
@@ -17,7 +18,8 @@ static constexpr auto help = R"(tny — an agent with one terminal (full host ac
   tny memory list|get KEY|set KEY VALUE
 
   --cwd DIR                      workspace for commands and sessions
-  --model NAME                   default OPENAI_MODEL or gpt-4.1-mini
+  --model NAME                   default OPENAI_MODEL or )"
+         << default_openai_model << R"(
   --provider NAME                settings.json profile (default openai)
   --base-url URL                 API root including /v1
   --wire-api responses|chat      API protocol
@@ -32,6 +34,7 @@ static constexpr auto help = R"(tny — an agent with one terminal (full host ac
   tny --model gpt-6.2-sol ask --json 'Run the tests and summarize'
   echo 'Check the diff' | tny ask --resume last
 )";
+}
 
 static string env(const string &key, string fallback = {}) {
     auto s = getenv(key.c_str());
@@ -66,9 +69,10 @@ static void configure(Config &cfg, string wire) {
     if (!cfg.base.starts_with("https://") && !cfg.base.starts_with("http://"))
         throw Error("expected an HTTP API URL");
     if (cfg.model.empty())
-        cfg.model = env(stem + "_MODEL",
-                        env(stem + "_DEFAULT_MODEL",
-                            profile["default_model"].str(openai ? "gpt-4.1-mini" : "default")));
+        cfg.model =
+            env(stem + "_MODEL",
+                env(stem + "_DEFAULT_MODEL",
+                    profile["default_model"].str(openai ? default_openai_model : "default")));
     if (wire.empty()) wire = profile["wire_api"].str(openai ? "responses" : "chat");
     if (wire != "chat" && wire != "responses") throw Error("expected responses or chat");
     cfg.chat = wire == "chat";
@@ -142,7 +146,7 @@ static int cli(int argc, char **argv) {
             return argv[i];
         };
         if (a == "--help" || a == "-h" || (mode.empty() && a == "help")) {
-            cout << help;
+            print_help();
             return 0;
         }
         if (a == "--version" || (mode.empty() && a == "version")) {

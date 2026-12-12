@@ -7,6 +7,8 @@
 
 namespace tny {
 namespace fs = std::filesystem;
+inline constexpr char default_openai_model[] = "gpt-6.3-astra";
+
 struct Config {
     fs::path cwd, state;
     string model, base, key, effort, extra, provider = "openai";

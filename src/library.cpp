@@ -96,7 +96,7 @@ static void apply(Config &c, const tny_runtime_options_v0 &v) {
     c.key = copy(o.api_key);
     c.model = copy(o.model);
     c.base = copy(o.base_url);
-    if (c.model.empty()) c.model = "gpt-4.1-mini";
+    if (c.model.empty()) c.model = default_openai_model;
     if (c.base.empty()) c.base = "https://api.openai.com/v1";
     while (c.base.ends_with('/')) c.base.pop_back();
     if (!c.base.starts_with("http://") && !c.base.starts_with("https://"))

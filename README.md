@@ -14,22 +14,24 @@ Build on modern Linux or macOS with a C11 compiler, C++20 compiler, make and
 libcurl headers and runtime (7.85+). On Debian or Ubuntu install
 `build-essential libcurl4-openssl-dev`. The JSON parser is vendored.
 
+Set `OPENAI_API_KEY` in your environment. ChatGPT sign-in is no longer supported.
+
 ```sh
 make -j4
-# Set OPENAI_API_KEY in the environment.
-build/tny --model gpt-6.2-sol ask 'Find the smallest failing test and run it'
+build/tny ask 'Find the smallest failing test and run it'
 build/tny ask --resume last --json 'Fix it and rerun the test'
 build/tny sessions
 build/tny session last
 ```
 
-Run `build/tny` for an interactive prompt. Use `/new`, `/resume ID` or
+Run `build/tny` for an interactive line prompt. Use `/new`, `/resume ID` or
 `/quit`. Pipe a prompt into `tny ask` for batch use. `--cwd DIR` selects
 the workspace. `--max-steps N` caps provider requests. `--ephemeral` skips
 persistent session, output and memory writes. See `tny --help` for options.
 
-The default OpenAI model is `gpt-4.1-mini`. Set `OPENAI_MODEL` or pass
-`--model`. The Responses API is the default. For another OpenAI-compatible
+The CLI and C library default to `gpt-6.3-astra` for OpenAI. To override the
+CLI default, set `OPENAI_MODEL` or pass `--model gpt-6.2-sol` for one run.
+The Responses API is the default. For another OpenAI-compatible
 endpoint set `--base-url` and `--wire-api chat` or `responses`. Only point a
 credential at a server you trust. A named profile such as `--provider local`
 uses `LOCAL_API_KEY`, `LOCAL_BASE_URL` and `LOCAL_MODEL`. It defaults to Chat.
@@ -73,6 +75,6 @@ nix flake check                     # or nix build, nix develop
 The shipped harness has no interpreter dependency beyond the host shell.
 [ADR 0224](docs/adr/0224-one-terminal.md) records the live task comparison,
 latency measurements and compatibility changes. The former SDKs, Python
-execution service, extra tool profiles, external agent bridges, subscription
-sign-in and browser build are retired. See the [migration notes](docs/README.md)
+execution service, extra tool profiles, external agent bridges, full-screen
+TUI and browser build are retired. See the [migration notes](docs/README.md)
 before upgrading existing workflows.
