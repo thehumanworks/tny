@@ -1,5 +1,8 @@
 # Architecture decision records
 
+[0224 — One terminal](0224-one-terminal.md) defines the current architecture.
+Older paths and interfaces in these records refer to their historical revisions.
+
 Numbered, append-only. A new decision that changes an old one gets a new ADR
 that names what it supersedes; the old file stays. Code and docs reference
 these as `docs/adr/NNNN`. This is a selected-decision index; the numbered
@@ -157,7 +160,7 @@ files in this directory are the complete record.
 
 - [0155 — Optional local branch cleanup after worktree removal](0155-optional-worktree-branch-cleanup.md)
 
-## Current provider scope
+## Provider scope at ADR 0152
 
 [ADR 0152](0152-native-http-only-providers.md) supersedes external ACP/Cursor
 providers, built-in Claude subscription authentication, and stored BYOK keys.
@@ -232,3 +235,4 @@ Earlier records above are historical; the new ADR lists the affected decisions.
 - [0220: The build's shell in every shipped path](0220-build-shell-in-every-shipped-path.md) — `TNY_SHELL_PATH` also replaces `/bin/sh` in the TUI shell fallback and the frozen CPython stdlib, so a Nix build names no host shell.
 - [0221: Remove features without evidence of value](0221-remove-unproven-features.md) — Jev, default workflow learning and the other items listed in the ADR leave the product; each removal is its own revertable commit.
 - [0222: Code cells and tool extensions run on the user's python3](0222-host-python3-code-cells.md) — no embedded CPython: cells and the tool host run on `TNY_PYTHON` or the first python3 (3.8+, extensions 3.10+) on `PATH` with the user's environment and packages; without one the native tools are model-facing. The binary drops from 27.4 MB to 1.47 MB.
+- [0223: A shell and an agent-selected working context](0223-agent-context.md) — native HTTP turns expose terminal directly and let the agent choose the next view of its transcript.

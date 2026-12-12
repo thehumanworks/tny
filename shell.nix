@@ -1,6 +1,5 @@
-# `nix-shell` for people not using flakes; `nix develop` uses the same file.
-{
-  pkgs ? import <nixpkgs> { },
-}:
-
-pkgs.callPackage ./nix/devshell.nix { }
+{ pkgs ? import <nixpkgs> { } }:
+pkgs.mkShell {
+  packages = [ pkgs.nodejs pkgs.clang-tools pkgs.curl.dev ];
+  CURL_LIB = "${pkgs.lib.getLib pkgs.curl}/lib/libcurl${pkgs.stdenv.hostPlatform.extensions.sharedLibrary}";
+}

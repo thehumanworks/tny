@@ -1,188 +1,78 @@
 # tny
 
-A C11 coding-agent harness for agents, built by agents, focused on the
-agent: an interactive TUI shell and a noninteractive-first CLI that drive
-native OpenAI-compatible HTTP profiles and optional verified Claude ACP through
-one normalized event loop. User
-constraints and tasks are the goal. Keep it fast, portable and small
-through measurement; there is no binary-size ceiling
-([ADR 0150](docs/adr/0150-agent-first-harness-and-measured-footprint.md)).
+A C11 and C++20 agent harness with one tool, `terminal`. The agent can use
+anything its OS user can run, write scripts, leave instructions for later turns
+and decide what stays in context. There is no automatic compaction.
 
-```text
-tny                          # interactive shell (lazy backend, ~4 ms first paint)
-tny --ephemeral              # multi-turn shell with no local conversation store
-tny ask --json "fix the failing test"
-tny ask --ephemeral "review this without saving the session"
-tny --task review ask "inspect the current diff"
-tny acp                      # serve tny's native loop to any ACP client
-```
+**Commands run on your host with your permissions.** Use a trusted workspace.
+`--permission-mode ask` requires approval per call and denies calls without
+a terminal. It provides no sandbox. Ephemeral runs can still change files.
 
-Task presets (`--task NAME`) configure a native task independently of the HTTP provider.
+## Run
 
-For new ChatGPT-plan sessions, use `tny --provider openai login`: the supported
-Sign in with ChatGPT flow uses the public Responses API. Legacy Codex credentials
-no longer silently choose the old provider; explicit legacy selections remain
-compatible. See [migration and credential boundaries](docs/backends/openai-chatgpt.md).
-
-Tool extensions are plain Python modules with `@tny.tool` functions. Agents call
-them from code mode (`tools.call("jira.projects.list", ...)`), people run them as
-CLI commands (`tny jira projects list`), and `tny mcp serve` exposes them to other
-harnesses; see the [tool extension guide](docs/extensions.md).
-Code mode and tool extensions run on your own `python3` (or `TNY_PYTHON`), with
-your environment and installed packages; tny embeds no interpreter. Without a
-usable python3, agents call the native tools directly
-([ADR 0222](docs/adr/0222-host-python3-code-cells.md)).
-Agents changing the harness can start with the [development map](docs/development-map.md)
-and its targeted checks rather than traversing the entire codebase.
-
-## Ephemeral sessions
-
-Use `--ephemeral` before the command to keep a CLI or TUI conversation
-process-local. `tny ask` also accepts it after the subcommand, and `--no-save`
-remains an alias.
-
-The session stays multi-turn in memory while the process runs, but tny does not
-write session JSON, recovery checkpoints, large tool-result blobs, or TUI
-prompt history. Saved-session resume/import paths are disabled. Codex also
-receives its native `thread/start` `ephemeral:true` flag; the OpenAI Responses
-wire uses `store:false`. Other host agents can still apply their own remote
-retention policy. See [ADR 0020](docs/adr/0020-ephemeral-sessions.md).
-
-## Backends
-
-| Profile | Transport | Provider process |
-| --- | --- | --- |
-| `openai` (default) | OpenAI-compatible `/v1/chat/completions`, SSE streaming, native tool loop | none — tny owns tools/MCP/skills/permissions |
-| `codex` | ChatGPT Responses backend (`chatgpt.com/backend-api/codex`), native tool loop; `tny --provider codex login` (browser or `--device`), `CHATGPT_ACCESS_TOKEN`, or an existing `codex login` | none ([ADR 0065](docs/adr/0065-codex-chatgpt-responses-backend.md), [0066](docs/adr/0066-native-chatgpt-login-and-credential-sources.md)) |
-
-All four normalize onto one event set (text/thinking/tool/permission/plan/
-usage/turn-end) rendered by the same TUI and CLI. See
-[docs/architecture.md](docs/architecture.md).
-
-## Historical bake-off vs fx (not a product goal)
-
-Dated measurements against the real [vercel-labs/fx](https://github.com/vercel-labs/fx)
-v0.0.3 binary, macOS arm64, hyperfine, same machine (fx 2026-08-19,
-tny 2026-08-20). The binary-size row is refreshed for v0.3.0; startup and RSS
-rows retain that historical v0.1.0 bake-off until they are remeasured. These
-numbers are evidence, not a goal to beat fx ([ADR 0150](docs/adr/0150-agent-first-harness-and-measured-footprint.md)):
-
-| Metric | fx 0.0.3 | tny | Result |
-| --- | --- | --- | --- |
-| Stripped binary | 6,748,416 B (6.4 MiB) | **749,264 B (0.71 MiB)** | 9.0× smaller |
-| `tny --version` | 2.2 ms ± 0.3 | **1.7 ms ± 0.2** | 1.3× faster |
-| Max RSS (`--version`) | 3.0 MiB | **2.1 MiB** | 1.4× less memory |
-| TUI first prompt | — | 3.3–4.3 ms | budget < 10 ms |
-
-Feature parity notes and deliberate deferrals:
-[docs/features/parity-with-fx.md](docs/features/parity-with-fx.md).
-
-## Time to first token
-
-The native runner starts lazily and reuses HTTP connections during a session.
-Current [interaction measurements](docs/verification/interaction-latency/report.md)
-separate startup, provider inference and tool continuation. A buffered-response
-scheduling fix removes a measured 100–200 ms pause on large tool-call frames;
-small live turns remain dominated by provider/model latency.
-
-The following table records historical prewarm work (ADRs 0002 and 0004),
-using `tests/bench/bench_ttft.py` and a scripted host with 400 ms injected
-RPC delay. Its Codex spawn/attach path has since been retired; these figures
-are not current native HTTP measurements.
-
-| Path | before | after |
-| --- | --- | --- |
-| TUI: Enter → first output | 411 ms | **6 ms** |
-| `ask` with piped stdin | 875 ms | **449 ms** |
-| codex one-shot (attach vs spawn) | 235 ms | **11 ms** |
-
-Reproduce current results with the benchmark commands in the linked report;
-harness-only measurements do not predict live model response time.
-
-## Install with Nix
+Build on modern Linux or macOS with a C11 compiler, C++20 compiler, make and
+libcurl headers and runtime (7.85+). On Debian or Ubuntu install
+`build-essential libcurl4-openssl-dev`. The JSON parser is vendored.
 
 ```sh
-nix run github:thehumanworks/tny                    # no install
-nix profile install github:thehumanworks/tny        # put tny on PATH
+make -j4
+# Set OPENAI_API_KEY in the environment.
+build/tny --model gpt-6.2-sol ask 'Find the smallest failing test and run it'
+build/tny ask --resume last --json 'Fix it and rerun the test'
+build/tny sessions
+build/tny session last
 ```
 
-The flake builds from source — same tree CI builds — and exposes `tny`,
-`tny-unwrapped`, `libtny`, an overlay, a dev shell, and `nix flake check`
-running the full `make test` suite. Non-flake users get `nix-build -A tny` and
-`nix-shell`. Details, including the TLS and version specifics Nix needs:
-[docs/nix.md](docs/nix.md), [ADR 0035](docs/adr/0035-nix-flake-packaging.md).
+Run `build/tny` for an interactive prompt. Use `/new`, `/resume ID` or
+`/quit`. Pipe a prompt into `tny ask` for batch use. `--cwd DIR` selects
+the workspace. `--max-steps N` caps provider requests. `--ephemeral` skips
+persistent session, output and memory writes. See `tny --help` for options.
 
-## Scriptable workflows
+The default OpenAI model is `gpt-4.1-mini`. Set `OPENAI_MODEL` or pass
+`--model`. The Responses API is the default. For another OpenAI-compatible
+endpoint set `--base-url` and `--wire-api chat` or `responses`. Only point a
+credential at a server you trust. A named profile such as `--provider local`
+uses `LOCAL_API_KEY`, `LOCAL_BASE_URL` and `LOCAL_MODEL`. It defaults to Chat.
+See [configuration and storage](docs/README.md).
 
-Source the installed Bash/Zsh helpers to run dependency chains with bounded
-parallel agents. Root tasks fan out; a dependent task receives successful
-outputs in declared order and starts only after all of them finish:
+## What the agent can do
+
+Every shell command starts in the same workspace. Durable knowledge belongs in
+files the agent can inspect and change. A helper can be as small as a shell
+script. An edit to `AGENTS.md` takes effect on the next turn. Memory is
+explicitly queried, so old notes never fill the prompt on their own.
+
+Inside the agent's terminal, these commands run individually with literal
+arguments. The session owner handles them, even when tny is absent from PATH.
+
+| Command | Effect |
+| --- | --- |
+| `tny context list 0 'test'` | Search the full transcript, including hidden messages. The starting index and query are optional. |
+| `tny context read 4` | Read a message by original index. Append a byte offset for the next page. |
+| `tny context compact 'Tests pass. Check docs.' 0,4` | Keep a summary and selected messages in original order. Selecting a tool result keeps its call and sibling results. |
+| `tny context fork 'Explore an alternative' 0,4` | Save a separate session with that selection and return its ID. Continue the parent. |
+| `tny context clear` | Hide all prior messages. The clear call and receipt remain. |
+| `tny memory set build 'make test'` | Save a note across workspaces. Use `tny memory list` or `tny memory get build` to retrieve it. |
+
+Omit the index list to keep just a summary. Context changes must be the only
+call in a batch. A compact or clear changes the next model request. The
+original history stays available to read or select again. Fork requires a
+saved session. A fork shares files with its parent and has independent history.
+
+## Build and verify
 
 ```sh
-. "$HOME/.local/share/tny/tny-workflows.sh"
-tny_workflow_begin
-trap 'tny_workflow_cleanup' EXIT
-
-tny_task review-api --task review --provider codex -- "Review the public API"
-tny_task review-tests --task review --provider openai -- "Find missing tests"
-tny_task implement --after review-api --after review-tests -- \
-  "Implement the change from both reports and run the tests"
-tny_task optimize --task optimizer --after implement -- "Optimize performance and complexity"
-tny_task docs --task document --after optimize -- "Document the final behavior"
-tny_task retro --task retro --after docs -- "Capture durable lessons from the work"
-
-tny_workflow_run --jobs 2
-tny_result implement
+make test                           # offline, Node 20+ for the HTTP fixture
+make quality                        # also checks clang-format
+make leaks                          # Linux, AddressSanitizer and UBSan
+make install PREFIX="$HOME/.local"  # installs one executable
+make lib                            # optional C embedding library
+nix flake check                     # or nix build, nix develop
 ```
 
-The Python and TypeScript SDKs expose the same validated DAG, branch-isolated
-failure semantics, dependency context, and concurrency bound through
-`Workflow`. See [docs/workflows.md](docs/workflows.md) for the full shell API,
-SDK examples, cancellation, result handling, and security limits.
-
-## Build & test
-
-```sh
-make            # release build → build/tny (stripped, size printed)
-make test       # unit tests (greatest, ASan/UBSan) + fixture-driven
-                # integration tests for every backend — no live keys needed
-make bench      # hyperfine startup benchmark
-python3 tests/bench/bench_ttft.py --tny build/tny --repo . --bench tui
-                # time-to-first-token benches (tui, ask-stdin) against the
-                # scripted openai mock
-```
-
-Requirements: C11 and C++20 compilers and make; python3 for integration fixtures.
-Vendored deps (yyjson, picohttpparser, greatest) are pinned in
-`third_party/*/VERSION` — nothing is downloaded at build time.
-
-CI (`.github/workflows/ci.yml`) builds the stripped binary on Linux
-x86_64 and aarch64 (glibc + musl static), Darwin arm64 (Apple Silicon
-only — not Intel x86). Nix remains an optional local developer workflow, not
-a CI or release gate. See [docs/ci.md](docs/ci.md).
-
-## SDKs
-
-The experimental [Python/cffi and TypeScript/Node-API SDKs](docs/sdks.md)
-embed the same native `libtny` loop. They provide typed events, explicit
-lifecycle management, permissions, steering, cancellation, sync/async Python
-iteration, pull-driven TypeScript async iteration, and validated dependency
-workflows with bounded parallel runtimes without duplicating provider logic. Supported native SDK targets are macOS arm64 and Linux glibc
-x86_64/aarch64.
-
-## Docs
-
-Public site (Geist Mono, fx.sh-style): [thehumanworks.github.io/tny](https://thehumanworks.github.io/tny/).
-The landing terminal is a client-side BYOK preview — pass `OPENAI_API_KEY`
-(and optionally `OPENAI_BASE_URL`) in the URL hash; both are encrypted in
-the tab ([ADR 0005](docs/adr/0005-client-side-landing-terminal.md)).
-
-The implementation contract lives in [docs/](docs/README.md): product scope,
-architecture, CLI/TUI specs, per-backend protocol notes,
-sessions/permissions/skills/MCP behavior, and measured size/speed.
-Update the contract and `site/` when behavior changes (`make site`).
-
-## License
-
-MIT — see [LICENSE](LICENSE). Bundled third-party components keep their own
-licenses; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+The shipped harness has no interpreter dependency beyond the host shell.
+[ADR 0224](docs/adr/0224-one-terminal.md) records the live task comparison,
+latency measurements and compatibility changes. The former SDKs, Python
+execution service, extra tool profiles, external agent bridges, subscription
+sign-in and browser build are retired. See the [migration notes](docs/README.md)
+before upgrading existing workflows.

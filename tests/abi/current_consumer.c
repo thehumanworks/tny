@@ -95,9 +95,10 @@ int main(int argc, char **argv) {
         TNY_STATUS_OK)
         return 8;
     tny_capabilities_v0 *capabilities = (tny_capabilities_v0 *)cap_prefix.bytes;
-    if (tny_runtime_get_capabilities(runtime, capabilities, sizeof cap_prefix.bytes) !=
-            TNY_STATUS_OK ||
-        capabilities->abi_version != UINT32_C(65541))
+    if (tny_runtime_get_capabilities(runtime, capabilities, sizeof cap_prefix.bytes) != TNY_STATUS_OK) return 9;
+    uint32_t version;
+    memcpy(&version, cap_prefix.bytes + offsetof(tny_capabilities_v0, abi_version), sizeof version);
+    if (version != UINT32_C(65541))
         return 9;
     tny_capabilities_v0 full;
     if (tny_capabilities_init(&full, sizeof full) != TNY_STATUS_OK ||

@@ -95,19 +95,7 @@ typedef struct {
     uint64_t len;
 } tny_bytes;
 
-/* Standalone toolkit, added in ABI 1.2 (docs/sdk-toolkit.md, ADR 0086).
- * The version-1 JSON envelope is bounded to 256 KiB and copied/validated by
- * create, which performs no I/O. Unknown/duplicate fields are rejected.
- * run is blocking and single-use; it may execute on a different thread from
- * create. cancel is sticky and thread-safe, including before run. No runtime,
- * agent session, process-wide chdir, or CLI executable is needed.
- * The optimise operation currently returns TNY_STATUS_UNSUPPORTED before I/O:
- * public embedding has no trusted execution-server launcher (ADR 0174).
- * Cancellation requested before run still returns TNY_STATUS_CANCELLED.
- * result is borrowed UTF-8 JSON, available after a successful run until destroy.
- * Except cancel, calls on one job must not overlap. destroy refuses a running
- * job; callers must join run and stop cancellation callers before destroying.
- * Handles must never be used in a process forked from their creator. */
+/* ABI 1.2 preserves the toolkit symbols. No jobs are available (ADR 0224). */
 TNY_API int32_t TNY_CALL tny_toolkit_job_create(tny_bytes request_json, tny_toolkit_job **out_job,
                                                 tny_error **out_error);
 TNY_API int32_t TNY_CALL tny_toolkit_job_run(tny_toolkit_job *job, tny_error **out_error);
@@ -336,7 +324,7 @@ typedef struct {
     uint64_t max_tool_result_bytes;
     tny_bytes workspace; /* required existing directory */
     tny_bytes state_dir; /* required for persistence=1 */
-    tny_bytes provider;  /* empty/"openai" native HTTP, or "acp" with explicit command */
+    tny_bytes provider;  /* empty or "openai" for native HTTP */
     tny_bytes model;     /* optional provider default */
     tny_bytes base_url;  /* OpenAI-compatible provider only */
     tny_bytes api_key;   /* copied in memory and never persisted */
@@ -402,12 +390,9 @@ typedef struct {
     uint64_t reserved[8];
 } tny_runtime_options_v3;
 
-/* Public runtimes support native OpenAI-compatible HTTP and optional ACP clients.
- * Cursor and Codex provider constants remain reserved (Codex uses HTTP).
- * Public runtimes use a fixed 15-second native
- * connection deadline. Destruction closes the active provider transport
- * without waiting for provider completion. Process-spawning tools are
- * unavailable in public runtimes. */
+/* Public runtimes provide OpenAI-compatible HTTP text sessions. The native
+ * connection deadline is 15 seconds. Shell execution and extension callbacks
+ * are unavailable to embedders. Query capabilities before using optional APIs. */
 
 TNY_API uint32_t TNY_CALL tny_abi_version(void);
 TNY_API tny_bytes TNY_CALL tny_library_version(void);
@@ -446,17 +431,11 @@ TNY_API int32_t TNY_CALL tny_capabilities_v1_init(tny_capabilities_v1 *capabilit
 TNY_API int32_t TNY_CALL tny_runtime_create(const tny_runtime_options_v0 *options,
                                             uint64_t capacity, tny_runtime **out_runtime,
                                             tny_error **out_error);
-/* ABI 1.5: configure a trusted private native tool worker before sessions.
- * Absolute UTF-8 path, copied on the owner thread. Native HTTP only, without
- * custom/host callbacks. No PATH lookup or CLI fallback; launch verifies exact
- * protocol/build identity before sending context. Direct Python has host authority.
- * Nested ask-mode approvals remain fail-closed without a synchronous owner. */
+/* ABI 1.5 compatibility symbol. Execution helpers are unsupported. */
 TNY_API int32_t TNY_CALL tny_runtime_set_execution_helper(tny_runtime *runtime, tny_bytes path,
                                                           tny_error **out_error);
 
-/* ABI 1.4 optional ACP client: literal JSON argv, copied before session creation.
- * No shell expansion. Credentials belong in the agent environment, never argv.
- * libtny needs TNY_ACP_BRIDGE_EXECUTABLE pointing to an absolute tny executable. */
+/* ABI 1.4 compatibility symbol. External agent adapters are unsupported. */
 TNY_API int32_t TNY_CALL tny_runtime_set_acp_command(tny_runtime *runtime, tny_bytes command_json,
                                                      tny_error **error);
 
@@ -497,10 +476,8 @@ TNY_API int32_t TNY_CALL tny_tool_call_complete(tny_tool_call *call, uint64_t ge
  * completion attempt; after return the handle must not be touched. */
 TNY_API void TNY_CALL tny_tool_call_release(tny_tool_call *call);
 
-/* Direct service requests use the same callback guard as internal calls.
- * Native monotonic/random defaults are available without host callbacks.
- * Storage, URL opening and explicit scheduler notification return
- * TNY_STATUS_UNSUPPORTED when their callback is absent. */
+/* Native monotonic time and secure randomness remain available. Host storage,
+ * URL opening and scheduler callbacks are unsupported. */
 TNY_API int32_t TNY_CALL tny_runtime_host_monotonic_ms(tny_runtime *runtime, int64_t *out_ms,
                                                        tny_error **out_error);
 TNY_API int32_t TNY_CALL tny_runtime_host_secure_random(tny_runtime *runtime, void *buffer,

@@ -1,0 +1,245 @@
+#include "tny.hpp"
+#include <csignal>
+#include <iostream>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+using namespace tny;
+using std::cerr;
+using std::cout;
+static constexpr auto help = R"(tny — an agent with one terminal (full host access)
+
+  tny [options]                      interactive (/new, /resume ID, /quit)
+  tny ask [options] [PROMPT]         read stdin if omitted
+  tny sessions                       list saved IDs, newest first
+  tny session ID                     print the saved transcript
+  tny memory list|get KEY|set KEY VALUE
+
+  --cwd DIR                      workspace for commands and sessions
+  --model NAME                   default OPENAI_MODEL or gpt-4.1-mini
+  --provider NAME                settings.json profile (default openai)
+  --base-url URL                 API root including /v1
+  --wire-api responses|chat      API protocol
+  --effort LEVEL                 reasoning effort
+  --system-prompt TEXT           append to instructions
+  --max-steps N                  provider request limit (0 unlimited)
+  --permission-mode yolo|ask     execute directly or prompt for each call
+  --resume ID|last               continue a saved session
+  --ephemeral, --no-save         no session, results or memory writes
+  --json                         emit one result with output, usage and calls
+
+  tny --model gpt-6.2-sol ask --json 'Run the tests and summarize'
+  echo 'Check the diff' | tny ask --resume last
+)";
+
+static string env(const string &key, string fallback = {}) {
+    auto s = getenv(key.c_str());
+    return s && *s ? s : fallback;
+}
+static volatile sig_atomic_t stopped, runner;
+static void interrupt(int sig) {
+    stopped = 1;
+    if (runner > 0) kill(runner, sig);
+}
+
+static void configure(Config &cfg, string wire) {
+    auto name = cfg.provider;
+    if (name.empty() ||
+        name.find_first_not_of(
+            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != string::npos)
+        throw Error("invalid provider");
+    string stem = name;
+    for (char &c : stem) c = c == '-' ? '_' : char(toupper((unsigned char)c));
+    auto path = cfg.state / "settings.json";
+    Doc settings(fs::exists(path) ? read_file(path) : "{}");
+    auto profile = settings[name.c_str()];
+    bool openai = name == "openai";
+    auto key_var = profile["api_key_env"].str(stem + "_API_KEY");
+    cfg.key = env(key_var);
+    if (cfg.key.empty()) throw Error("set " + key_var);
+    if (cfg.base.empty())
+        cfg.base = env(stem + "_BASE_URL",
+                       profile["base_url"].str(openai ? "https://api.openai.com/v1" : ""));
+    if (cfg.base.empty()) throw Error("set " + stem + "_BASE_URL");
+    while (cfg.base.ends_with('/')) cfg.base.pop_back();
+    if (!cfg.base.starts_with("https://") && !cfg.base.starts_with("http://"))
+        throw Error("expected an HTTP API URL");
+    if (cfg.model.empty())
+        cfg.model = env(stem + "_MODEL",
+                        env(stem + "_DEFAULT_MODEL",
+                            profile["default_model"].str(openai ? "gpt-4.1-mini" : "default")));
+    if (wire.empty()) wire = profile["wire_api"].str(openai ? "responses" : "chat");
+    if (wire != "chat" && wire != "responses") throw Error("expected responses or chat");
+    cfg.chat = wire == "chat";
+    unsetenv(key_var.c_str());
+}
+
+static int run(Session &s, const string &prompt, bool json) {
+    IO io;
+    io.cancelled = []() { return stopped != 0; };
+    if (!json) io.text = [](string_view t) { cout << t << std::flush; };
+    io.allow = [](const Call &, const string &cmd) {
+        if (!isatty(STDIN_FILENO)) return false;
+        cerr << "\n$ " << cmd << "\nAllow? [y/N] " << std::flush;
+        string reply;
+        return std::getline(std::cin, reply) && (reply == "y" || reply == "yes");
+    };
+    auto result = turn(s, prompt, io);
+    if (json) cout << result.json(s) << "\n";
+    else {
+        cout << "\n";
+        if (result.status) cerr << "tny: " << result.error << "\n";
+    }
+    return result.status;
+}
+
+// Fork from a single-threaded CLI before opening any network connection. The
+// child owns the lock and writes its last checkpoint even if stdout disappears.
+static int submit(const Config &cfg, string &resume, const string &prompt, bool json) {
+    stopped = 0;
+    Session session(cfg, resume);
+    if (cfg.save) resume = session.id;
+    if (!cfg.save || env("TNY_ISOLATE") == "0") return run(session, prompt, json);
+    cout.flush();
+    cerr.flush();
+    pid_t child = fork();
+    if (child < 0) throw Error("fork failed");
+    if (!child) {
+        signal(SIGHUP, SIG_IGN);
+        if (setsid() < 0) _exit(125);
+        try {
+            int code = run(session, prompt, json);
+            cout.flush();
+            _exit(code);
+        } catch (const std::exception &e) {
+            cerr << "tny: " << e.what() << "\n";
+            _exit(1);
+        }
+    }
+    runner = child;
+    if (stopped) kill(child, SIGINT);
+    int status;
+    while (waitpid(child, &status, 0) < 0)
+        if (errno != EINTR) throw Error("wait failed");
+    runner = 0;
+    return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+}
+
+static int cli(int argc, char **argv) {
+    umask(0077);
+    signal(SIGPIPE, SIG_IGN);
+    signal(SIGINT, interrupt);
+    signal(SIGTERM, interrupt);
+    Config cfg;
+    string resume, wire, mode;
+    bool json = false;
+    vector<string> args;
+    for (int i = 1; i < argc; ++i) {
+        string a = argv[i];
+        auto val = [&]() -> string {
+            if (++i >= argc) throw Error("missing value for " + a);
+            return argv[i];
+        };
+        if (a == "--help" || a == "-h" || (mode.empty() && a == "help")) {
+            cout << help;
+            return 0;
+        }
+        if (a == "--version" || (mode.empty() && a == "version")) {
+            cout << "tny " TNY_VERSION "\n";
+            return 0;
+        }
+        if (a == "--") {
+            while (++i < argc) args.emplace_back(argv[i]);
+            break;
+        }
+        if (a == "--model" || a == "-m") cfg.model = val();
+        else if (a == "--provider") cfg.provider = val();
+        else if (a == "--base-url") cfg.base = val();
+        else if (a == "--wire-api") wire = val();
+        else if (a == "--system-prompt") cfg.extra = val();
+        else if (a == "--effort") cfg.effort = val();
+        else if (a == "--max-steps") cfg.steps = number(val());
+        else if (a == "--cwd") cfg.cwd = val();
+        else if (a == "--resume") resume = val();
+        else if (a == "--no-save" || a == "--ephemeral") cfg.save = false;
+        else if (a == "--json") json = true;
+        else if (a == "--yolo") cfg.confirm = false;
+        else if (a == "--permission-mode") {
+            auto m = val();
+            if (m != "ask" && m != "auto" && m != "yolo") throw Error("expected yolo or ask");
+            cfg.confirm = m != "yolo";
+        } else if (a.starts_with('-') && a != "-") throw Error("unknown option " + a);
+        else if (mode.empty()) mode = a;
+        else args.push_back(a);
+    }
+    cfg.cwd = fs::canonical(cfg.cwd.empty() ? fs::current_path() : cfg.cwd);
+    if (!fs::is_directory(cfg.cwd)) throw Error("invalid workspace");
+    string home = env("HOME");
+    if (home.empty()) throw Error("set HOME");
+    cfg.state = fs::absolute(home) / ".tny";
+    if (mode == "sessions") {
+        string ids;
+        for (auto &id : sessions(cfg)) {
+            if (json) append(ids, quote(id));
+            else cout << id << "\n";
+        }
+        if (json) cout << "[" << ids << "]\n";
+        return 0;
+    }
+    if (mode == "session") {
+        if (args.size() != 1 || args[0].empty()) throw Error("expected session ID");
+        Session session(cfg, args[0]);
+        cout << read_file(session.dir / "session.json") << "\n";
+        return 0;
+    }
+    if (mode == "memory") {
+        args.insert(args.begin(), {"tny", "memory"});
+        cout << memory(cfg, args) << "\n";
+        return 0;
+    }
+    if (mode != "ask" && !mode.empty()) throw Error("unknown command " + mode + " (try --help)");
+    configure(cfg, wire);
+    if (mode == "ask" || !isatty(STDIN_FILENO)) {
+        string prompt;
+        if (args.empty() || (args.size() == 1 && args[0] == "-"))
+            prompt.assign(std::istreambuf_iterator<char>(std::cin), {});
+        else
+            for (auto &part : args) {
+                if (!prompt.empty()) prompt += ' ';
+                prompt += part;
+            }
+        return submit(cfg, resume, prompt, json);
+    }
+    std::optional<Session> ephemeral;
+    if (!cfg.save) ephemeral.emplace(cfg, resume);
+    string line;
+    while (cout << "> " << std::flush && std::getline(std::cin, line)) {
+        if (line == "/quit" || line == "/exit") break;
+        if (line == "/new") {
+            resume.clear();
+            if (ephemeral) ephemeral.emplace(cfg);
+            continue;
+        }
+        if (line.starts_with("/resume ")) {
+            if (ephemeral) cerr << "ephemeral sessions cannot resume saved history\n";
+            else resume = line.substr(8);
+            continue;
+        }
+        if (line.empty()) continue;
+        try {
+            stopped = 0;
+            if (ephemeral) run(*ephemeral, line, json);
+            else submit(cfg, resume, line, json);
+        } catch (const std::exception &e) { cerr << "tny: " << e.what() << "\n"; }
+    }
+    return 0;
+}
+int main(int argc, char **argv) {
+    try {
+        return cli(argc, argv);
+    } catch (const std::exception &e) {
+        cerr << "tny: " << e.what() << "\n";
+        return 1;
+    }
+}
