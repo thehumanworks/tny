@@ -1,5 +1,8 @@
 # Architecture decision records
 
+[0224 — One terminal](0224-one-terminal.md) defines the current architecture.
+Older paths and interfaces in these records refer to their historical revisions.
+
 Numbered, append-only. A new decision that changes an old one gets a new ADR
 that names what it supersedes; the old file stays. Code and docs reference
 these as `docs/adr/NNNN`. This is a selected-decision index; the numbered
@@ -157,7 +160,7 @@ files in this directory are the complete record.
 
 - [0155 — Optional local branch cleanup after worktree removal](0155-optional-worktree-branch-cleanup.md)
 
-## Current provider scope
+## Provider scope at ADR 0152
 
 [ADR 0152](0152-native-http-only-providers.md) supersedes external ACP/Cursor
 providers, built-in Claude subscription authentication, and stored BYOK keys.

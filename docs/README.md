@@ -1,80 +1,91 @@
-# tny documentation
+# Operating tny
 
-Research and implementation contract for **tny**: a C11 TUI + CLI agent harness.
+See the [quick start](../README.md) and [decision record](adr/0224-one-terminal.md).
+Earlier ADRs describe earlier releases. The current product has one native
+agent loop.
 
-The public static site is generated from `scripts/site_build.py` into `site/`
-and published through GitHub Pages. Rebuild with `make site`. The landing
-terminal remains the real CLI compiled to wasm (ADR 0017); it is not the
-retired desktop terminal emulator.
+## Credentials and instructions
 
-Do not start product code until you have read this index and the files it names. tny is a harness for agents, built by agents, focused on the agent ([ADR 0150](adr/0150-agent-first-harness-and-measured-footprint.md)). Use one native OpenAI-compatible HTTP backend, including Codex subscriptions and Grok ([ADR 0152](adr/0152-native-http-only-providers.md)). Stay fast, portable and small through measurement; there is no binary-size ceiling and no competitor-size target.
+Set the API key in the environment. Never put it in a prompt, instructions,
+URL or settings file. The CLI unsets the selected credential variable before
+starting shell commands. A process running with your permissions can still
+access other credentials and files. Shell output may be sent to the model.
 
-Optional instruction experiments (ADR 0153) are in [instruction improvement](instruction-improvement.md).
+A named profile can supply defaults in `~/.tny/settings.json`. For example,
+`tny --provider local ask 'Run the checks'` can use the following profile.
 
-## Read first
+```json
+{
+  "local": {
+    "base_url": "http://127.0.0.1:8080/v1",
+    "wire_api": "chat",
+    "api_key_env": "LOCAL_API_KEY",
+    "default_model": "local-model"
+  }
+}
+```
 
-| Doc | Why |
+Explicit options take precedence over environment variables and profile
+defaults. The CLI loads `~/.tny/AGENTS.md` and the instruction files from
+the nearest repository root down to the workspace. Outside a repository the
+search extends to the filesystem root. `--system-prompt` appends instructions.
+Memory is a separate key-value file at `~/.tny/memories.json`. The same memory
+commands work in the CLI and in an agent turn.
+
+## Sessions and results
+
+Each saved turn has a detached child process and an exclusive session lock.
+Killing the caller alone allows the turn to finish. Interrupting the caller
+with Ctrl-C requests cancellation, including the current shell process group.
+The single-threaded caller forks before opening a provider connection.
+`TNY_ISOLATE=0` and ephemeral turns run in the caller.
+
+The session directory is `~/.tny/sessions/<workspace hash>/<id>/`. A snapshot
+is atomically replaced before commands and after results. The final snapshot
+is flushed before return. This protects against a runner crash. Power loss can
+lose an intermediate snapshot. Resume reports an unanswered call as interrupted
+with unknown outcome. Check the filesystem before trying that operation again.
+
+Each terminal call runs a fresh `sh -c` with closed input. It returns an exit
+code and combined stdout and stderr. The timeout defaults to 120 seconds.
+Set `timeout_s` to 1 through 86400. Use redirection for output over 16 MiB,
+which terminates capture and the command. The first 8192 bytes of text are
+shown inline. Larger or binary output is available under the session's
+`results/` directory or via `tny context read @HANDLE` in ephemeral sessions
+(up to 1 MiB total retained there). Message and handle reads page by byte
+offset. Binary pages use base64. Session files are limited to 256 MiB.
+
+`tny context list` reports up to 16 entries, the next index and the most
+recent provider input token count when available. The agent decides when to
+change the view. A context limit, failed request or step limit ends the turn
+with an error, leaving saved history available. The harness never calls a
+model to summarize or select history.
+
+## Upgrading from c06661b0
+
+The old tree is available with `git worktree add --detach ../tny-old c06661b0`.
+Back up state before resuming older sessions. Plain text sessions, indices,
+tool results, working selections and memory use the existing paths. Historical
+tool calls remain history. Resuming rewrites the snapshot in the reduced
+format. Old per-turn accounting and integration metadata may be lost.
+Multimodal messages are unsupported. Finish any old runners before switching.
+
+| Previous feature | Current behavior |
 | --- | --- |
-| [product.md](product.md) | Goal, non-goals, success metrics |
-| [architecture.md](architecture.md) | Process model, event bus, backend roles |
-| [development-map.md](development-map.md) | Find the owning code seam and smallest relevant verification without traversing the whole repository |
-| [language-and-runtime.md](language-and-runtime.md) | Why C11, library bill of materials |
-| [size-and-speed.md](size-and-speed.md) | Measured footprint, speed budgets, historical bake-off |
-| [implementation-plan.md](implementation-plan.md) | Ordered phases and acceptance gates |
-| [ci.md](ci.md) | GitHub Actions: Linux arches and Darwin arm64; automatic tagged releases after green CI and SDK gates; Nix is developer-only |
-| [nix.md](nix.md) | The flake: `nix run`, overlay, dev shell, TLS/version specifics, native CI on x86_64-linux / aarch64-linux / aarch64-darwin |
+| Tool profiles, Python cells, extension SDKs, MCP and ACP | One terminal. Use ordinary host commands or scripts. The old profile variable has no effect. |
+| Background jobs, worker pools, workflows and remote adapters | Use the host's scheduler or shell utilities. There is no built-in job supervision. |
+| OAuth, subscription backends and vendor launchers | Set credentials for a native OpenAI-compatible HTTP endpoint. |
+| Full-screen TUI and browser runtime | The native CLI has an interactive line prompt and batch mode. |
+| Automatic release jobs, website generator, language packages and Nix modules | Build with make or the pinned flake. The native executable and optional C library have separate install targets. |
 
-## Maintenance
+### C clients
 
-| Doc | Why |
-| --- | --- |
-| [October 2026 cleanup audit](maintenance/2026-10-cleanup.md) | Repository-wide candidate register, implemented cleanup, retained contracts, verification evidence and follow-up gates |
-
-## User surfaces
-
-| Doc | Why |
-| --- | --- |
-| [images.md](images.md) | Image generation/editing, provider adapters, CLI and agent tools |
-| [optimisation.md](optimisation.md) | Project-aware prompt rewriting, independent model, draft review |
-| [cli.md](cli.md) | Command tree, flags, agent-friendly output |
-| [workflows.md](workflows.md) | Dependency DAGs and parallel agents from shell, Python, and TypeScript |
-| [task-workspaces.md](task-workspaces.md) | Isolated editing, provenance, explicit integration and conflict-safe cleanup |
-| [admission.md](admission.md) | Shared launch permits, cleanup holds, scope limits and honest usage policies |
-| [settings.md](settings.md) | settings.json defaults, schema, env-key HTTP profiles |
-| [tui.md](tui.md) | Interactive shell, slash commands, keys |
-| [worktrees.md](worktrees.md) | Isolated Git checkouts, named reuse, merge/remove/keep on exit |
-| [libtny.md](libtny.md) | Experimental headless C embedding ABI |
-| [sdks.md](sdks.md) | Python/cffi and TypeScript/Node-API SDK contracts |
-| [verification/stream-interruption.md](verification/stream-interruption.md) | Verification contract for interrupted provider streams (ADR 0087): requirement ids and the tests that prove them |
-| [adr/0171-formal-verification-smt-lib.md](adr/0171-formal-verification-smt-lib.md) | SMT-LIB/Z3 formal verification boundary and runnable proof gate |
-| [adr/0172-release-site-metadata.md](adr/0172-release-site-metadata.md) | Site version from release tag, measured binary size and Pages republishing |
-| [sdk-toolkit.md](sdk-toolkit.md) | Standalone SDK image, audio, and prompt optimisation APIs |
-| [extensions.md](extensions.md) | Python tool extensions: `@tny.tool` modules for code mode, the CLI and MCP |
-
-## Backends
-
-| Doc | Why |
-| --- | --- |
-| [backends/README.md](backends/README.md) | Which loop owns tools and auth |
-| [backends/openai-chatgpt.md](backends/openai-chatgpt.md) | Sign in with ChatGPT: the openai provider on a ChatGPT plan (api.openai.com/v1) |
-| [backends/codex.md](backends/codex.md) | Legacy Codex subscriptions on the ChatGPT Responses backend (native loop) |
-| [backends/openai-compatible.md](backends/openai-compatible.md) | Chat Completions (+ optional Responses) |
-
-## Feature parity with fx
-
-| Doc | Why |
-| --- | --- |
-| [features/parity-with-fx.md](features/parity-with-fx.md) | Must-keep inventory vs deferrals |
-| [features/sessions.md](features/sessions.md) | Save, resume, compact, recover |
-| [features/permissions.md](features/permissions.md) | ask / auto / yolo, rules, sandbox |
-| [features/mcp-and-skills.md](features/mcp-and-skills.md) | MCP client, skills, subagents, tools |
-
-## Sources
-
-Primary URLs and version pins: [sources.md](sources.md).
-
-- [Optional ACP client agents](backends/acp.md) and [verification matrix](verification/acp-client/README.md)
-
-- [Execution server and code-only tools](adr/0174-execution-server-code-mode.md),
-  [acceptance contract](verification/execution-code-mode/contract.md) and
-  [evidence](verification/execution-code-mode/evidence.md).
+`make install-lib PREFIX=...` installs the header, shared library and pkg-config
+metadata. The public ABI 1.5 record layouts and symbols remain. Check
+`tny_runtime_get_capabilities` for available features. Embedding supports
+native HTTP text turns, usage events, cancellation, saved sessions, explicit
+instructions, the review preset and reasoning effort. A library client never
+implicitly gains process execution. Retired toolkit, execution helper, host
+callback, custom tool, steering and ACP operations report unsupported.
+Handle ownership stays on the creating thread except for cancellation.
+See [the C client test](../tests/client.c).
