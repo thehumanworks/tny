@@ -6,7 +6,9 @@ PREFIX ?= /usr/local
 HOST_SHELL ?= /bin/sh
 STRIP ?= strip
 VERSION := $(shell sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' release.json)
-CPPFLAGS += -D_POSIX_C_SOURCE=200809L -DTNY_VERSION='"$(VERSION)"' -DTNY_SHELL='"$(HOST_SHELL)"' -Ithird_party/yyjson -Iinclude -I$(SRC)
+CPPFLAGS += -D_POSIX_C_SOURCE=200809L -DTNY_VERSION='"$(VERSION)"' -DTNY_SHELL='"$(HOST_SHELL)"' -Iinclude -I$(SRC)
+# Keep yyjson's VERSION file out of <version> lookup on case-insensitive filesystems.
+CPPFLAGS += -iquote third_party/yyjson
 OPT ?= -Os
 COMMON = $(OPT) -fPIC -ffunction-sections -fdata-sections -MMD -MP -Wall -Wextra -Werror -fvisibility=hidden
 CFLAGS += -std=c11 $(COMMON)
