@@ -528,22 +528,24 @@ static void build_system_prompt(oa_impl *o, buf_t *sys, oa_request_owner *reques
     if (o->ctx->tool_profile == TNY_TOOLS_SHELL) {
         buf_appends(
             sys,
-            "Use terminal. Each command starts in the workspace. Check exit status. "
-            "Save reusable scripts and notes as files.\n"
-            "Manage context before the model limit. No automatic compaction. "
-            "Send one standalone terminal command per change:\n"
-            "tny context list [START [QUERY]] lists original message indices, including hidden "
-            "history.\n"
-            "tny context read INDEX [BYTE_OFFSET] reads message JSON (or @HANDLE for saved "
-            "output).\n"
-            "tny context compact 'SUMMARY' [0,3,7] replaces prior context with your note and "
-            "the listed messages in transcript order (whole tool batches). Keep user constraints.\n"
-            "tny context clear hides all prior messages. Originals remain searchable.\n");
+            "Commands start in the workspace. Check exit status. Save reusable scripts.\n"
+            "Manage context before the limit. No automatic compaction. Keep user constraints.\n"
+            "These tny commands are built into terminal. Run each alone in a separate call "
+            "with literal arguments. No chaining, pipes, substitutions or PATH lookup.\n"
+            "`tny context list` lists original indices including hidden history. "
+            "`tny context list 0 term` searches.\n"
+            "`tny context read 4` reads message JSON or use @HANDLE for output. "
+            "Append a byte offset to continue.\n"
+            "`tny context compact 'SUMMARY' 0,4` keeps your note and selected messages "
+            "in order with whole tool batches. Use bare indices without brackets or omit "
+            "for summary alone.\n"
+            "`tny context clear` hides prior messages. After clearing, acknowledge the reset "
+            "and wait for a new user request.\n");
         if (!o->ctx->no_save)
             buf_appends(
-                sys, "Use tny memory set KEY VALUE and tny memory get KEY for persistent notes.\n"
-                     "tny context fork 'SUMMARY' [0,3,7] saves an independent selection "
-                     "for --resume ID without changing this context.\n");
+                sys,
+                "`tny memory set KEY 'VALUE'` saves a note. Read it with `tny memory get KEY`.\n"
+                "`tny context fork 'SUMMARY' 0,4` saves a separate session for --resume ID.\n");
     }
     if (o->ctx->ssh_host) {
         /* --ssh (docs/adr/0022): the tools act on another machine; the

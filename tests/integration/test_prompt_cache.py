@@ -570,11 +570,14 @@ class CacheTests(unittest.TestCase):
                             or x.get("type") == "function_call_output"
                         ]
 
-                    self.assertIn("tny context compact", json.dumps(bodies[0]))
+                    # Shell glob syntax such as [2] bypasses the command interceptor.
+                    initial = json.dumps(bodies[0])
+                    self.assertIn("tny context compact 'SUMMARY' 0,4", initial)
+                    self.assertEqual("tny context fork 'SUMMARY' 0,4" in initial, saved)
                     self.assertEqual(sum("MIDDLE" in o for o in outputs(12)), 10)
                     self.assertIn('"index":4', outputs(13)[-1])
                     self.assertEqual(len(outputs(14)), 2)
-                    self.assertIn("reusable", outputs(14)[0])
+                    self.assertEqual(outputs(14)[0], "exit: 0\nreusable\n")
                     self.assertNotIn("MIDDLE", json.dumps(bodies[14]))
                     self.assertIn("original goal", json.dumps(bodies[14]))
                     self.assertIn(

@@ -82,8 +82,7 @@ static char *r_shell_profile_result(tools_env *env, int code, buf_t *out, bool t
     session_result_stream_append(capture, out->data, out->len);
     buf_t result;
     buf_init(&result);
-    buf_appendf(&result, "exit: %d\nbytes: %zu\ncwd: %s\n", code, out->len,
-                env->ctx->ssh_cwd ? env->ctx->ssh_cwd : "");
+    tool_shell_status(&result, env->ctx, code, out->len);
     if (timed_out)
         buf_appendf(&result, "timed out after %llds and was killed\n", (long long)timeout_s);
     if (truncated)

@@ -390,6 +390,10 @@ TEST terminal_runs_remotely(void) {
     yyjson_doc_free(done);
     yyjson_doc_free(launched);
     free(r);
+    ctx->tool_profile = TNY_TOOLS_SHELL;
+    r = tools_execute(&env, "terminal", "{\"command\":\"printf report; exit 7\"}");
+    ASSERT_STR_EQ("exit: 7\nreport", r);
+    free(r);
     ctx->tool_profile = TNY_TOOLS_TERMINAL;
     r = tools_execute(
         &env, "terminal",

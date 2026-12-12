@@ -191,6 +191,7 @@ char *tools_path_detail(tools_env *env, const char *path);
 /* Individual tool groups (internal wiring) */
 char *tool_fs_execute(tools_env *env, const char *name, yyjson_val *args, bool *handled);
 #define SHELL_PROFILE_OUTPUT_MAX (64u * 1024u * 1024u)
+void tool_shell_status(buf_t *out, const tny_ctx *ctx, int code, size_t bytes);
 size_t tool_shell_preview_size(const tny_ctx *ctx);
 void tool_shell_preview(buf_t *result, const char *data, size_t preview, size_t total,
                         session_result_stream *capture);

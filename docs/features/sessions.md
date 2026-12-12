@@ -360,11 +360,11 @@ change must be the only call in its batch.
 | --- | --- |
 | `tny context list [START [QUERY]]` | Browse up to 16 original messages from a zero-based index. Each hit includes its index, whether it is active, its size and an excerpt. Follow `next_index` for more. |
 | `tny context read INDEX [BYTE_OFFSET]` | Read original message JSON. Use `@HANDLE` in place of an index for captured output. Binary slices use base64. |
-| `tny context compact 'SUMMARY' [0,3,8]` | Replace the previous view with this assistant note, the selected originals and the current command and receipt. Future messages follow normally. |
-| `tny context clear` | Drop the previous note and all prior messages from the view. The current command and receipt remain. |
-| `tny context fork 'SUMMARY' [0,3,8]` | Save just the note and selected originals in a new session. Continue independently with `tny ask --resume ID "next task"`. No inference starts on fork. Unavailable in ephemeral mode. |
+| `tny context compact 'SUMMARY' 0,4` | Replace the previous view with this assistant note, the selected originals and the current command and receipt. Future messages follow normally. |
+| `tny context clear` | Drop the previous note and all prior messages from the view. The current command and receipt remain. The agent is prompted to acknowledge the reset and wait for a new request. |
+| `tny context fork 'SUMMARY' 0,4` | Save just the note and selected originals in a new session. Continue independently with `tny ask --resume ID "next task"`. No inference starts on fork. Unavailable in ephemeral mode. |
 
-Pass a comma-separated list without spaces. Indices can refer to hidden
+Use bare indices such as `2` or `0,4`, without brackets or spaces. They can refer to hidden
 history. Order and repetitions in the list have no effect. Selecting a call
 or result also selects its whole tool batch, including provider reasoning.
 Use `''` for an empty note. Omit indices to select no originals. Fork indices

@@ -31,6 +31,13 @@ static bool shell_cancelled(const tools_env *env) {
     return env->cancelled && env->cancelled(env->cancelled_ud);
 }
 
+void tool_shell_status(buf_t *out, const tny_ctx *ctx, int code, size_t bytes) {
+    buf_appendf(out, "exit: %d\n", code);
+    if (ctx->tool_profile == TNY_TOOLS_SHELL) return;
+    const char *cwd = ctx->ssh_host ? ctx->ssh_cwd : ctx->cwd;
+    buf_appendf(out, "bytes: %zu\ncwd: %s\n", bytes, cwd ? cwd : "");
+}
+
 size_t tool_shell_preview_size(const tny_ctx *ctx) {
     return ctx->max_tool_result_bytes < 8192 ? ctx->max_tool_result_bytes : 8192;
 }
@@ -345,7 +352,7 @@ char *tool_shell_execute(tools_env *env, const char *name, yyjson_val *args, boo
         buf_appends(&res, cleanup_confirmed ? "owned cleanup: complete\n"
                                             : "owned cleanup: unconfirmed or residual work\n");
     if (shell_profile) {
-        buf_appendf(&res, "exit: %d\nbytes: %zu\ncwd: %s\n", code, output_bytes, env->ctx->cwd);
+        tool_shell_status(&res, env->ctx, code, output_bytes);
         if (cancelled)
             buf_appends(&res, owned_check ? "cancelled: owned check interrupted\n"
                                           : "cancelled: interrupted and the command was killed\n");

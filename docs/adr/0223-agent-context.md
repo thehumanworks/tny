@@ -45,11 +45,32 @@ and SSH previews so ephemeral output stays in memory.
 - In an empty temporary workspace, use that test's `WorkingContextProvider`
   with no commands, no profile override and the prompt `hello`. For each
   wire, compact JSON encoding of the first request body measured 7,668 bytes
-  at `f170ea8f` and 2,014 here. This measures request content only.
+  at `f170ea8f`, 2,014 at `cc87a424` and 2,134 with the revised examples.
+  This measures request content only.
 - The last users of the job directory watcher and the private C++ registry
   visitor disappeared in `1afe45ba` and `63af7197`. The declarations and
   definitions had no callers at `f170ea8f`. Both libtny ABI baselines still
   match after removal.
-- On Linux x86-64 the clean stripped releases both measured 1,209,664 bytes
+- On Linux x86-64 the clean stripped releases at `f170ea8f` and `cc87a424`
+  both measured 1,209,664 bytes
   with `make size-check` and had the same three shared library dependencies.
   The text section reported by `size` grew by 1,288 bytes.
+
+## Live shell exercise
+
+A bounded `gpt-6-luna` Responses exercise used a disposable workspace and a
+local forwarding relay for the host's HTTPS proxy. The model copied optional
+argument brackets literally, chained a memory command inside a shell script
+and included the byte count and working directory in a requested result.
+Give runnable examples, explain that built-ins require standalone calls,
+and return just exit status and output in the default shell.
+
+With those changes the model created a script, selected its result by index,
+forked and compacted. The saved child retained the matching call, reran the
+script after an input change and stored the new value. A fresh session read
+that value from memory. In a separate reset check, the child cleared its view
+and recovered its original output by index on request.
+
+These are observations from individual turns. A retry also produced a reset
+acknowledgement without a tool call. Verify the tool receipt and saved selection
+when the operation matters. The model's final text alone cannot prove a change.

@@ -180,8 +180,9 @@ dispatch. The one exception is `subagent`, which answers with its stable
 ([Subagents](#subagents)). libtny and wasm keep `all`. wasm retains the existing
 clean error for `terminal`; profiles do not add a browser shell.
 
-Foreground terminal results in shell profiles begin with `exit:`,
-`bytes:`, and `cwd:`. The preview is capped at the smaller of the configured
+The default `shell` returns the exit status and command output. The
+`terminal` and `terminal+edit` profiles also include `bytes` and `cwd`.
+The preview is capped at the smaller of the configured
 tool-result limit and 8 KiB. A truncated result adds `full: PATH`; the `0600`
 file contains output from byte zero and lives under the session's `results/`
 directory. SSH sessions return a handle for this local file. Ephemeral sessions keep the bytes in memory. Use
