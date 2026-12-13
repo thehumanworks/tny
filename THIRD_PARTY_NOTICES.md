@@ -26,9 +26,3 @@ The following MIT license applies.
 
 The authoritative notices are also retained at the top of the corresponding
 vendored source and header files under `third_party/`.
-
-## The tny executable
-
-The `tny` executable embeds the same vendored components and no language
-runtime. Python code cells and tool extensions run on the user's own
-`python3` (docs/adr/0222), which is not distributed with tny.
