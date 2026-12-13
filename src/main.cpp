@@ -28,6 +28,7 @@ static void print_help() {
   --provider NAME                openai (default), openrouter or named profile
   --base-url URL                 API root including /v1
   --wire-api responses|chat      API protocol
+  --context-window N             agent context budget in tokens (default 258000)
   --effort LEVEL                 reasoning effort
   --system-prompt TEXT           append to instructions
   --max-steps N                  provider request limit (0 unlimited)
@@ -52,7 +53,7 @@ static void interrupt(int sig) {
     if (runner > 0) kill(runner, sig);
 }
 
-static void configure(Config &cfg, string wire) {
+static void configure(Config &cfg, string wire, std::optional<size_t> window) {
     auto name = cfg.provider;
     if (name.empty() ||
         name.find_first_not_of(
@@ -84,6 +85,11 @@ static void configure(Config &cfg, string wire) {
     if (wire.empty()) wire = profile["wire_api"].str(openai || router ? "responses" : "chat");
     if (wire != "chat" && wire != "responses") throw Error("expected responses or chat");
     cfg.chat = wire == "chat";
+    auto limit = env(stem + "_CONTEXT_WINDOW");
+    if (window) cfg.window = *window;
+    else if (!limit.empty()) cfg.window = number(limit);
+    else cfg.window = profile["context_window"].integer(cfg.window);
+    if (!cfg.window) throw Error("context window must be positive");
     unsetenv(key_var.c_str());
 }
 
@@ -163,6 +169,7 @@ static int cli(int argc, char **argv) {
     sigaction(SIGTERM, &action, nullptr);
     Config cfg;
     string resume, wire, mode;
+    std::optional<size_t> window;
     bool json = false, forget = false;
     auto login_mode = LoginMode::browser;
     vector<string> args;
@@ -188,6 +195,7 @@ static int cli(int argc, char **argv) {
         else if (a == "--provider") cfg.provider = val();
         else if (a == "--base-url") cfg.base = val();
         else if (a == "--wire-api") wire = val();
+        else if (a == "--context-window") window = number(val());
         else if (a == "--system-prompt") cfg.extra = val();
         else if (a == "--effort") cfg.effort = val();
         else if (a == "--max-steps") cfg.steps = number(val());
@@ -232,7 +240,7 @@ static int cli(int argc, char **argv) {
         cout << memory(cfg, args) << "\n";
         return 0;
     }
-    configure(cfg, wire);
+    configure(cfg, wire, window);
     ChatGPT account(cfg);
     auto login = [&](string name, LoginMode method) {
         account.login(name, method, [] { return stopped != 0; });

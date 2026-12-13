@@ -125,6 +125,10 @@ Session::Session(Config config, string resume) : cfg(std::move(config)), created
     created = saved["created"].str(created);
     title = saved["title"].str();
     parent = saved["fork_of"].str();
+    auto usage = saved["context_usage"];
+    if (usage && saved["model"].str() == cfg.model && saved["backend"].str() == cfg.provider &&
+        usage["wire"].str() == (cfg.chat ? "chat" : "responses"))
+        meter = {usage["tokens"].integer(), usage["bytes"].integer()};
     size_t i, count;
     yyjson_val *row;
     yyjson_arr_foreach(saved["messages"].v, i, count, row) {
@@ -167,6 +171,10 @@ void Session::save(string_view status) {
                   R"(,"title":)" + quote(title) + R"(,"backend":)" + quote(cfg.provider) +
                   R"(,"model":)" + quote(cfg.model) + R"(,"status":)" + quote(status);
     if (!parent.empty()) data += R"(,"fork_of":)" + quote(parent);
+    if (meter.bytes && !cfg.embedded)
+        data += R"(,"context_usage":{"tokens":)" + to_string(meter.tokens) + R"(,"bytes":)" +
+                to_string(meter.bytes) + R"(,"wire":)" + quote(cfg.chat ? "chat" : "responses") +
+                "}";
     if (view.before) data += R"(,"compact":)" + view.json();
     data += R"(,"messages":[)";
     for (; saved < messages.size(); ++saved) {
@@ -259,7 +267,9 @@ string Session::control(const vector<string> &w, bool single) {
                              quote(prefix(m.content.empty() ? raw : m.content, 160)) + "}");
             ++n;
         }
-        return R"({"last_input_tokens":)" + to_string(last_input) + R"(,"messages":[)" + hits +
+        return R"({"last_input_tokens":)" + to_string(last_input) + R"(,"context_window":)" +
+               to_string(cfg.window) + R"(,"context_percent":)" +
+               to_string(cfg.percent(meter.tokens)) + R"(,"messages":[)" + hits +
                R"(],"next_index":)" + to_string(i) + R"(,"complete":)" +
                (i >= messages.size() ? "true" : "false") + "}";
     }

@@ -12,8 +12,11 @@ inline constexpr char default_openai_model[] = "gpt-6.3-astra";
 struct Config {
     fs::path cwd, state;
     string model, base, key, effort, extra, provider = "openai";
-    size_t steps = 0, preview = 8192;
+    size_t steps = 0, preview = 8192, window = 258000;
     bool chat = false, save = true, confirm = false, embedded = false;
+    size_t percent(size_t tokens) const {
+        return tokens >= window ? 100 : size_t(100.0 * tokens / window);
+    }
 };
 struct Call {
     string id, name, args;
@@ -49,6 +52,10 @@ struct Session {
     vector<Message> messages;
     std::map<string, string> blobs;
     size_t held = 0, last_input = 0;
+    // Token count and serialized length of the same active request.
+    struct {
+        size_t tokens = 0, bytes = 0;
+    } meter;
     // Serialized append-only transcript. View changes never rewrite its entries.
     string history;
     size_t saved = 0, turns = 0;
@@ -104,6 +111,6 @@ class Provider {
         sent = 0;
         input.clear();
     }
-    Message next(const Session &, Usage &, IO &);
+    Message next(Session &, Usage &, IO &);
 };
 } // namespace tny

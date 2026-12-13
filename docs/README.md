@@ -95,6 +95,7 @@ configures a second service for `tny --provider local`.
   },
   "local": {
     "base_url": "http://127.0.0.1:8080/v1",
+    "context_window": 32000,
     "wire_api": "chat",
     "api_key_env": "LOCAL_API_KEY",
     "default_model": "local-model"
@@ -140,11 +141,28 @@ shown inline. Larger or binary output is available under the session's
 (up to 1 MiB total retained there). Message and handle reads page by byte
 offset. Binary pages use base64. Session files are limited to 256 MiB.
 
-`tny context list` reports up to 16 entries, the next index and the most
-recent provider input token count when available. The agent decides when to
-change the view. A context limit, failed request or step limit ends the turn
-with an error, leaving saved history available. The harness never calls a
-model to summarize or select history.
+## Context budget
+
+The CLI tells the agent how full the active context is on every request.
+The default budget is 258,000 tokens. Set it to fit your model and endpoint.
+`--context-window N` takes precedence over the provider's environment variable
+(such as `OPENAI_CONTEXT_WINDOW` or `OPENROUTER_CONTEXT_WINDOW`), then
+`context_window` in the provider's settings. Use a positive integer. This
+setting doesn't change the provider's limit.
+
+The percentage uses the last request's input tokens, including cached input,
+plus an estimate for new content at three serialized bytes per token. On a
+fresh view tny estimates the whole request. It recalibrates when the provider
+reports usage. `tny context list` reports the last input count when available,
+the budget and percentage alongside up to 16 entries and the next index.
+
+At 85% (219,300 tokens by default), tny suggests a handover. The agent can
+run `tny context compact 'Goal, constraints, progress, next steps'` alone
+to keep only that note, or append message indices to retain evidence.
+`tny context clear` also removes the note. Forking leaves the parent unchanged.
+Only the agent changes the view. Estimates can be off, and one large input
+can exceed a provider limit before the agent sees a warning. A failed request
+ends the turn with saved history available. There is no automatic compaction.
 
 ## Upgrading from c06661b0
 

@@ -1,5 +1,6 @@
 #include "stream.hpp"
 #include "signin.hpp"
+#include <algorithm>
 #include <dlfcn.h>
 
 namespace tny {
@@ -69,7 +70,7 @@ Provider::Provider(const Config &c) : cfg(c), system(instructions(c)) {
 }
 Provider::~Provider() { http().cleanup(curl); }
 
-Message Provider::next(const Session &s, Usage &usage, IO &io) {
+Message Provider::next(Session &s, Usage &usage, IO &io) {
     if (!sent) {
         if (cfg.chat) append(input, Message("system", system).json());
         if (!s.view.note.empty()) append(input, Message("assistant", s.view.note).json());
@@ -94,6 +95,25 @@ Message Provider::next(const Session &s, Usage &usage, IO &io) {
         body += R"(,"input":[)";
     }
     body += input;
+    // The previous input count includes cached tokens. Estimate only the
+    // bytes added since then, or the entire active request on a fresh view.
+    size_t bytes = body.size(), estimate = bytes / 3;
+    if (s.meter.bytes && bytes >= s.meter.bytes) {
+        size_t added = (bytes - s.meter.bytes) / 3;
+        estimate = std::min(s.meter.tokens, SIZE_MAX - added) + added;
+    }
+    if (!cfg.embedded) {
+        auto percent = cfg.percent(estimate);
+        string hint = "tny context ~" + to_string(percent) + "% used (~" + to_string(estimate) +
+                      "/" + to_string(cfg.window) + " tokens). ";
+        if (percent >= 85)
+            hint += "If more work remains, make room with tny context compact 'HANDOVER' alone. "
+                    "Summarize the goal, constraints, progress and next steps. Keep indices if "
+                    "useful. Clear discards the handover.";
+        else hint += "Plan a handover at 85%.";
+        // Keep changing telemetry out of the cached prefix and the transcript.
+        body += "," + Message(cfg.chat ? "system" : "developer", hint).json();
+    }
     body += "]}";
     string url = cfg.base + (cfg.chat ? "/chat/completions" : "/responses");
     Stream stream(io, usage, cfg.chat);
@@ -114,6 +134,7 @@ Message Provider::next(const Session &s, Usage &usage, IO &io) {
     char json[] = "Content-Type: application/json", no_continue[] = "Expect:";
     curl_slist headers{json, &bearer}, first{no_continue, &headers};
     option(curl, CURLOPT_HTTPHEADER, &first);
+    size_t prior = usage.input;
     ++usage.requests;
     auto code = http().perform(curl);
     long status = 0;
@@ -130,6 +151,8 @@ Message Provider::next(const Session &s, Usage &usage, IO &io) {
     if (stream.error) std::rethrow_exception(stream.error);
     if (code != CURLE_OK) throw Error(http().strerror(code));
     auto reply = stream.finish();
+    s.last_input = usage.input - prior;
+    s.meter = {s.last_input ? s.last_input : estimate, bytes};
     if (cfg.embedded && !reply.calls.empty()) throw Error("unexpected tool call");
     return reply;
 }
