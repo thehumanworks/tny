@@ -15,7 +15,7 @@ mkdirSync(cwd)
 mkdirSync(cwd + '/.git')
 const run = promisify(execFile)
 const json = JSON.stringify
-let commands, requests, incomplete, embedded
+let commands, requests, incomplete, embedded, counts = []
 const details = [
     { type: 'reasoning.summary', summary: 'fixture', index: 0 },
     { type: 'reasoning.encrypted', data: 'opaque', index: 1 },
@@ -26,6 +26,7 @@ const server = createServer(async (req, res) => {
     for await (const chunk of req) data += chunk
     const body = JSON.parse(data)
     const step = requests.length
+    const tokens = counts[step] ?? 17
     requests.push(body)
     const chat = !!body.messages
     const router = req.url.startsWith('/api/')
@@ -51,7 +52,7 @@ const server = createServer(async (req, res) => {
             function: { name: c.name, arguments: c.arguments },
         })) } : { content: 'done' }
         events.push({ choices: [{ delta, finish_reason: cmd ? 'tool_calls' : 'stop' }] })
-        events.push({ choices: [], usage: { prompt_tokens: 17, completion_tokens: 3 } })
+        if (tokens) events.push({ choices: [], usage: { prompt_tokens: tokens, completion_tokens: 3 } })
     } else {
         assert.equal(body.store, false)
         assert.equal(body.previous_response_id, undefined)
@@ -62,7 +63,7 @@ const server = createServer(async (req, res) => {
             events.push({ type: 'response.output_text.delta', delta: 'done' })
         if (!incomplete) events.push({
             type: 'response.completed',
-            response: { status: 'completed', usage: { input_tokens: 17, output_tokens: 3 } },
+            response: { status: 'completed', usage: tokens ? { input_tokens: tokens, output_tokens: 3 } : undefined },
         })
     }
     res.writeHead(200, { 'Content-Type': 'text/event-stream' })
@@ -79,11 +80,12 @@ const env = {
 const opts = { cwd, env, timeout: 15000 }
 function output(index) {
     const req = requests[index]
-    const item = (req.input ?? req.messages).at(-1)
+    const item = (req.input ?? req.messages).findLast(m => m.role === 'tool' || m.type === 'function_call_output')
     return item.output ?? item.content
 }
-async function ask(script, flags = [], status = 0) {
+async function ask(script, flags = [], status = 0, inputs = []) {
     commands = script
+    counts = inputs
     requests = []
     const args = ['ask', '--json', ...flags, 'original goal']
     const result = await run(build + '/tny', args, opts).catch(e => e)
@@ -93,8 +95,9 @@ async function ask(script, flags = [], status = 0) {
     if (status === 0) {
         assert.equal(requests.length, script.length + 1)
         assert.equal(response.output, 'done')
-        assert.equal(response.usage.input_tokens, requests.length * 17)
-        assert.equal(response.usage.output_tokens, requests.length * 3)
+        const reported = requests.map((_, i) => inputs[i] ?? 17)
+        assert.equal(response.usage.input_tokens, reported.reduce((a, b) => a + b))
+        assert.equal(response.usage.output_tokens, reported.filter(Boolean).length * 3)
     }
     return response
 }
@@ -115,9 +118,9 @@ async function providers() {
     assert.equal(result.provider, 'openrouter')
     assert.equal(requests[0].model, env.OPENROUTER_MODEL)
     assert.equal(output(1), 'exit: 0\nrouted')
-    const assistant = requests[1].messages.at(-2)
+    const [assistant, tool] = requests[1].messages.slice(-3)
     assert.deepEqual(assistant.reasoning_details, details)
-    assert.equal(assistant.tool_calls[0].id, requests[1].messages.at(-1).tool_call_id)
+    assert.equal(assistant.tool_calls[0].id, tool.tool_call_id)
     await ask([], [...chat, '--resume', result.session_id])
     assert.deepEqual(requests[0].messages.find(m => m.tool_calls).reasoning_details, details)
     const responses = [...flags, '--resume', result.session_id, '--wire-api', 'responses']
@@ -125,7 +128,7 @@ async function providers() {
     assert.doesNotMatch(json(requests[0].input), /reasoning_details|opaque/)
     assert.equal(requests[0].model, env.OPENROUTER_MODEL)
     assert.equal(output(1), 'exit: 0\nresponses')
-    const [call, receipt] = requests[1].input.slice(-2)
+    const [call, receipt] = requests[1].input.slice(-3)
     assert.equal(call.type, 'function_call')
     assert.equal(receipt.type, 'function_call_output')
     assert.equal(receipt.call_id, call.call_id)
@@ -133,11 +136,17 @@ async function providers() {
     assert.ok(requests[0].input.some(item => item.output === receipt.output))
 
     const settings = home + '/.tny/settings.json'
-    writeFileSync(settings, json({ openrouter: { wire_api: 'chat' } }))
+    writeFileSync(settings, json({ openrouter: { wire_api: 'chat', context_window: 32000 } }))
     await ask([], [...flags, '--ephemeral'])
     assert.ok(requests[0].messages)
+    assert.match(meter(0), /\/32000 tokens/)
+    env.OPENROUTER_CONTEXT_WINDOW = '64000'
     await ask([], [...flags, '--ephemeral', '--wire-api', 'responses'])
     assert.ok(requests[0].input)
+    assert.match(meter(0), /\/64000 tokens/)
+    await ask([], [...flags, '--ephemeral', '--context-window', '128000'])
+    assert.match(meter(0), /\/128000 tokens/)
+    delete env.OPENROUTER_CONTEXT_WINDOW
     rmSync(settings)
 
     env.MY_GATEWAY_API_KEY = 'fixture'
@@ -148,6 +157,50 @@ async function providers() {
     assert.equal(requests[0].model, 'gpt-6.2-sol')
     await ask([], [...custom, '--wire-api', 'responses'])
     assert.ok(requests[0].input)
+}
+
+function meter(index) {
+    const req = requests[index]
+    const items = req.input ?? req.messages
+    const hints = items.filter(m => m.content?.startsWith('tny context ~'))
+    assert.deepEqual(hints, [items.at(-1)])
+    assert.equal(hints[0].role, req.messages ? 'system' : 'developer')
+    return hints[0].content
+}
+
+async function pressure(wire) {
+    const flags = ['--wire-api', wire]
+    const high = /compact 'HANDOVER'/
+    const result = await ask([
+        'printf first', 'tny context list', "tny context compact 'resume task'", 'tny context clear',
+    ], flags, 0, [218000, 219300, 225000, 225000, 219300])
+    assert.match(meter(0), /\/258000 tokens/)
+    assert.match(meter(1), /~84% used/)
+    assert.doesNotMatch(meter(1), high)
+    assert.match(meter(2), /~85% used/)
+    assert.match(meter(2), high)
+    const list = JSON.parse(output(2).slice(8))
+    assert.equal(list.context_window, 258000)
+    assert.equal(list.context_percent, 85)
+    assert.match(json(requests[2]), /original goal/)
+    assert.match(json(requests[3]), /resume task/)
+    assert.doesNotMatch(json(requests[3]), /original goal/)
+    assert.doesNotMatch(meter(3), high)
+    assert.doesNotMatch(meter(4), high)
+    const saved = await run(build + '/tny', ['session', result.session_id], opts)
+    assert.doesNotMatch(saved.stdout, /tny context ~|HANDOVER/)
+    assert.equal(JSON.parse(saved.stdout).messages.length, 10)
+    await ask(["tny context fork 'short child'"], [...flags, '--resume', result.session_id], 0, [219300, 219300])
+    assert.match(meter(0), high)
+    assert.match(meter(1), high)
+    const child = output(1).split(' ').at(-1)
+    await ask([], [...flags, '--resume', child])
+    assert.doesNotMatch(meter(0), high)
+    await ask([], [...flags, '--resume', result.session_id, '--model', 'other-model'])
+    assert.doesNotMatch(meter(0), high)
+    await ask(["printf '%06000d' 1"], [...flags, '--ephemeral', '--context-window', '2500'], 0, [0, 0])
+    assert.doesNotMatch(meter(0), high)
+    assert.match(meter(1), high)
 }
 
 async function context(chat, saved) {
@@ -288,6 +341,8 @@ async function test() {
     assert.equal(output(2), 'exit: 0\nuse repeat.sh')
     await context(false, true)
     await context(true, true)
+    for (const wire of ['chat', 'responses']) await pressure(wire)
+    await assert.rejects(run(build + '/tny', ['--context-window', '0', 'status'], opts), /positive/)
 
     await ask([['tny context clear', 'printf other'], 'tny context compact "small"'])
     assert.match(json(requests[1]), /single terminal call/)
@@ -308,10 +363,12 @@ async function test() {
     commands = []
     await run(build + '/client', [cwd, base], opts)
     assert.equal(requests.length, 2)
+    assert.doesNotMatch(json(requests), /tny context ~/)
     assert.equal(requests[0].model, defaultModel)
     requests = []
     await run(build + '/client', [cwd, base, 'chat'], opts)
     assert.ok(requests[0].messages)
+    assert.doesNotMatch(json(requests), /tny context ~/)
     assert.equal(requests[0].model, 'openai/gpt-6.2-sol')
     console.log('CLI, C embedding, terminal, context, resume, OpenRouter and compatible providers OK')
 }

@@ -2,8 +2,9 @@
 
 [0224 — One terminal](0224-one-terminal.md),
 [0225 — Interactive CLI](0225-interactive-cli.md),
-[0226 — OpenRouter defaults](0226-openrouter.md) and
-[0227 — Remote sign-in](0227-remote-sign-in.md) define the current architecture.
+[0226 — OpenRouter defaults](0226-openrouter.md),
+[0227 — Remote sign-in](0227-remote-sign-in.md) and
+[0228 — Context budget](0228-context-budget.md) define the current architecture.
 Older paths and interfaces in these records refer to their historical revisions.
 
 Numbered, append-only. A new decision that changes an old one gets a new ADR

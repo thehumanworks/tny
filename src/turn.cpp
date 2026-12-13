@@ -124,9 +124,7 @@ Result turn(Session &s, const string &prompt, IO &io) {
             if (s.cfg.steps && result.usage.requests >= s.cfg.steps)
                 throw Error("step limit reached");
             s.save("running");
-            auto prior = result.usage.input;
             Message reply = provider.next(s, result.usage, io);
-            s.last_input = result.usage.input - prior;
             if (io.cancelled()) throw Error("interrupted");
             auto calls = reply.calls;
             result.output = reply.content;
@@ -147,7 +145,10 @@ Result turn(Session &s, const string &prompt, IO &io) {
                                          R"(,"status":)" + quote(success ? "success" : "error") +
                                          "}");
             }
-            if (before != s.view.before) provider.reset();
+            if (before != s.view.before) {
+                provider.reset();
+                s.meter = {};
+            }
         }
     } catch (const std::exception &e) {
         result.error = e.what();

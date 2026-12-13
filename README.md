@@ -80,6 +80,12 @@ files the agent can inspect and change. A helper can be as small as a shell
 script. An edit to `AGENTS.md` takes effect on the next turn. Memory is
 explicitly queried, so old notes never fill the prompt on their own.
 
+Each request shows the agent an estimated percentage of its **258,000-token**
+context budget. At **85%** tny suggests writing a handover. The agent can
+run `tny context compact 'HANDOVER'` to continue with its own summary and
+no old messages. A separate `clear` would discard the summary. Use
+`--context-window 128000` for a smaller model or [set a provider default](docs/README.md#context-budget).
+
 Inside the agent's terminal, these commands run individually with literal
 arguments. The session owner handles them, even when tny is absent from PATH.
 
