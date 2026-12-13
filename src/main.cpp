@@ -14,6 +14,7 @@ static void print_help() {
 
   tny [options]                      interactive terminal UI (/help)
   tny login [NAME] [--no-browser]    Continue with ChatGPT
+  tny login --device [NAME]          Open on another device and paste the callback URL
   tny status                         show active credentials
   tny logout [--forget]              sign out of ChatGPT
   tny ask [options] [PROMPT]         read stdin if omitted
@@ -162,7 +163,8 @@ static int cli(int argc, char **argv) {
     sigaction(SIGTERM, &action, nullptr);
     Config cfg;
     string resume, wire, mode;
-    bool json = false, browser = true, forget = false;
+    bool json = false, forget = false;
+    auto login_mode = LoginMode::browser;
     vector<string> args;
     for (int i = 1; i < argc; ++i) {
         string a = argv[i];
@@ -192,7 +194,8 @@ static int cli(int argc, char **argv) {
         else if (a == "--cwd") cfg.cwd = val();
         else if (a == "--resume") resume = val();
         else if (a == "--no-save" || a == "--ephemeral") cfg.save = false;
-        else if (a == "--no-browser" && mode == "login") browser = false;
+        else if (a == "--no-browser" && mode == "login") login_mode = LoginMode::no_browser;
+        else if (a == "--device" && mode == "login") login_mode = LoginMode::device;
         else if (a == "--forget" && mode == "logout") forget = true;
         else if (a == "--json") json = true;
         else if (a == "--yolo") cfg.confirm = false;
@@ -231,8 +234,8 @@ static int cli(int argc, char **argv) {
     }
     configure(cfg, wire);
     ChatGPT account(cfg);
-    auto login = [&](string name) {
-        account.login(name, browser, [] { return stopped != 0; });
+    auto login = [&](string name, LoginMode method) {
+        account.login(name, method, [] { return stopped != 0; });
         cout << "Signed in with ChatGPT. "
              << (cfg.key.empty() ? account.status() : "The configured API key takes precedence.")
              << "\n";
@@ -243,7 +246,7 @@ static int cli(int argc, char **argv) {
     };
     if (mode == "login") {
         if (args.size() > 1) throw Error("expected at most one account name");
-        login(args.empty() ? "" : args[0]);
+        login(args.empty() ? "" : args[0], login_mode);
         return 0;
     }
     if (mode == "status" || mode == "logout") {
@@ -275,12 +278,15 @@ static int cli(int argc, char **argv) {
         try {
             stopped = 0;
             if (line == "/help")
-                cout
-                    << "/login [NAME]  /status  /logout  /sessions  /resume ID|last  /new  /quit\n";
+                cout << "/login [--device] [NAME]  /status  /logout  /sessions  /resume ID|last  "
+                        "/new  /quit\n";
             else if (line == "/status") cout << account.status() << "\n";
-            else if (line == "/login" || line.starts_with("/login "))
-                login(line.size() > 7 ? line.substr(7) : "");
-            else if (line == "/logout") logout();
+            else if (line == "/login" || line.starts_with("/login ")) {
+                string name = line.size() > 7 ? line.substr(7) : "";
+                if (name == "--device" || name.starts_with("--device "))
+                    login(name.size() > 9 ? name.substr(9) : "", LoginMode::device);
+                else login(name, LoginMode::browser);
+            } else if (line == "/logout") logout();
             else if (line == "/sessions") {
                 auto ids = sessions(cfg);
                 if (ids.empty()) cout << "No saved sessions in this workspace.\n";

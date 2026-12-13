@@ -16,6 +16,8 @@ const jwk = { ...publicKey.export({ format: 'jwk' }), kid: 'signing', alg: 'RS25
 const json = JSON.stringify
 const b64 = obj => Buffer.from(json(obj)).toString('base64url')
 const resource = 'https://api.openai.com/v1'
+const email = 'user+workspace@example.org'
+const workspaceDenied = '3p_login_workspace_scope_denied'
 const scope = 'openid profile email offline_access resource.invoke chatgpt.tokens.use.direct'
 let pending, fault, host, refreshes = 0, exchanges = 0, revoked, turns = 0, interactive = false
 let client = 'oaiapp_test', expected = 'fixture-access'
@@ -24,7 +26,7 @@ function jwt() {
     const payload = b64({
         iss: fault === 'issuer' ? 'https://wrong.invalid' : issuer,
         aud: [fault === 'audience' ? 'another' : client],
-        sub: fault === 'subject' ? 'other' : 'subject', email: 'user@example.org',
+        sub: fault === 'subject' ? 'other' : 'subject', email,
         exp: Math.floor(Date.now()/1000) + (fault === 'expired' ? -60 : 600),
         nonce: fault === 'nonce' ? 'wrong' : pending.nonce,
     })
@@ -105,12 +107,14 @@ const run = (args, extra) => promisify(execFile)(binary, args, { ...opts, env: {
 const ask = ['ask', '--ephemeral', 'check']
 const noSecrets = text => assert.doesNotMatch(text, /fixture-|rotated-|fixture\+code|eyJhbGci/)
 
-async function callback(url, returning) {
+async function callback(url, returning, paste) {
     const start = new URL(url)
     assert.equal(start.origin + start.pathname, issuer + '/api/accounts/authorize')
     pending = Object.fromEntries(start.searchParams)
     assert.equal(pending.client_id, returning ? client : 'dynamic_agent_client')
     assert.equal(pending.agent_name_hint, returning ? undefined : 'tny')
+    assert.equal(pending.login_hint, returning ? email : undefined)
+    assert.equal(pending.id_token_hint, undefined)
     assert.equal(pending.resource, resource)
     assert.equal(pending.scope, scope)
     assert.equal(pending.code_challenge_method, 'S256')
@@ -119,21 +123,41 @@ async function callback(url, returning) {
     host ??= pending.ext_agent_host_id
     assert.equal(pending.ext_agent_host_id, host)
     const target = pending.redirect_uri + '?state=' + pending.state
+    const id = fault === 'client' ? '&client_id=other' : returning ? '' : '&client_id=' + client
+    let grant = fault === 'denied' ? '&error=access_denied' : '&code=fixture%2Bcode%3D' + id
+    if (fault === 'workspace') grant += '&error=access_denied&error_code=' + workspaceDenied
+    if (fault === 'direct') grant += '&error=' + workspaceDenied
+    if (paste) {
+        const redirect = target + grant
+        const wrong = target + '&code=bad&client_id=' + client
+        // The phone never connects to the SSH host. Only this attempt's exact URL works.
+        for (const invalid of [
+            wrong.replace('127.0.0.1', 'example.org'),
+            wrong.replace(/:\d+\//, ':1/'),
+            wrong.replace('/auth/callback', '/callback'),
+            target + 'stale&error=access_denied',
+            wrong + '&state=duplicate',
+            wrong + '&code=another',
+            wrong + '&extra=%GG',
+        ]) paste.write(invalid + '\n')
+        paste.write('  ' + redirect + '  \r\n')
+        return
+    }
     const get = async path => {
         const reply = await fetch(path, { signal: AbortSignal.timeout(3000) })
         noSecrets(await reply.text())
         return reply.status
     }
+    assert.equal(await get(target), 400)
+    assert.equal(await get(target + 'x&error=' + workspaceDenied), 400)
     assert.equal(await get(target + 'x&code=stray'), 400)
     assert.equal(await get(target + '&state=duplicate'), 400)
-    const id = fault === 'client' ? '&client_id=other' : returning ? '' : '&client_id=' + client
-    const grant = fault === 'denied' ? '&error=access_denied' : '&code=fixture%2Bcode%3D' + id
     assert.equal(await get(target + grant), 200)
 }
 
-async function login({ returning = false, error, name } = {}) {
+async function login({ returning = false, error, name, device = false } = {}) {
     fault = error
-    const child = spawn(binary, ['login', '--no-browser', ...(name ? [name] : [])], opts)
+    const child = spawn(binary, ['login', device ? '--device' : '--no-browser', ...(name ? [name] : [])], opts)
     const done = once(child, 'close')
     let stdout = '', stderr = ''
     child.stderr.on('data', chunk => { stderr += chunk })
@@ -143,14 +167,20 @@ async function login({ returning = false, error, name } = {}) {
         const link = stdout.match(/http:.*\n/)
         if (!sent && link) {
             sent = true
-            await callback(link[0].trim(), returning)
+            await callback(link[0].trim(), returning, device && child.stdin)
         }
     }
     const [code] = await done
     noSecrets(stdout + stderr)
     assert(sent, stderr)
+    if (device) assert.equal(stdout.match(/Invalid callback/g)?.length, 7)
     assert.equal(code, error ? 1 : 0, stderr)
     if (!error) assert.match(stdout, /Signed in with ChatGPT/)
+    if (error === 'workspace' || error === 'direct') {
+        assert.match(stderr, /3p_login_workspace_scope_denied/)
+        assert.match(stderr, /workspace/i)
+        if (returning) assert.match(stderr, /tny login/)
+    }
     fault = undefined
 }
 
@@ -162,13 +192,27 @@ try {
         assert(!existsSync(file))
     }
     assert.equal(exchanges, 5)
-    await login()
+    await login({ device: true, error: 'signature' })
+    assert(!existsSync(file))
+    await login({ device: true })
     assert.equal(statSync(file).mode & 0o777, 0o600)
     assert.equal(saved().client_id, client)
     const status = await run(['status'])
     assert.match(status.stdout, /ChatGPT \(default\)/)
     noSecrets(status.stdout + status.stderr)
+    const before = saved(), count = exchanges
+    const closedInput = spawn(binary, ['login', '--device'], opts)
+    const cancelled = once(closedInput, 'close')
+    closedInput.stdin.end()
+    assert.equal((await cancelled)[0], 1)
+    await login({ returning: true, error: 'workspace' })
+    await login({ returning: true, device: true, error: 'denied' })
+    await login({ name: 'personal', error: 'direct' })
+    assert.equal(exchanges, count)
+    assert.deepEqual(saved(), before)
+    assert(!existsSync(dir + '/openai-accounts/personal.json'))
     await login({ returning: true, error: 'client' })
+    await login({ returning: true, device: true, error: 'client' })
     await login({ returning: true, error: 'subject' })
     assert.equal(saved().subject, 'subject')
     await assert.rejects(run([...ask, '--base-url', issuer + '/custom']), /API key/)
@@ -198,20 +242,36 @@ try {
         const closed = once(pty, 'close')
         let screen = ''
         pty.stderr.on('data', chunk => { screen += chunk })
-        pty.stdin.write('/help\n/login\n')
-        let sent = false
+        pty.stdin.write('/help\n/login\n\n')
+        let attempts = 0, signed = 0
         for await (const chunk of pty.stdout) {
             screen += chunk
-            const link = screen.match(/http:.*\r?\n/)
-            if (!sent && link) {
-                sent = true
-                await callback(link[0].trim(), true)
-                pty.stdin.end('/status\ncheck\n/sessions\n/new\n/resume last\n/quit\n')
+            // Do not send commands until sign-in has restored terminal echo.
+            if ((screen.match(/Signed in with ChatGPT/g)?.length ?? 0) > signed) {
+                if (++signed === 1) pty.stdin.write('/status\ncheck\n/sessions\n/new\n/resume last\n/login\npersonal\n')
+                else if (signed === 2) pty.stdin.write('/login --device personal\n')
+                else pty.stdin.end('/status\n/quit\n')
             }
+            const link = screen.match(/http:.*\r?\n/g)?.[attempts]
+            if (!link) continue
+            if (++attempts === 2) {
+                client = 'oaiapp_personal'
+                await callback(link.trim(), false)
+            } else await callback(link.trim(), true, pty.stdin)
         }
         assert.equal((await closed)[0], 0, screen)
         assert.match(screen, /\x1b\[\?1049h/)
+        assert.equal(attempts, 3)
+        assert.equal(signed, 3)
+        assert.match(screen, /new name/)
+        assert.match(screen, /ChatGPT \(personal\)/)
+        assert.equal(JSON.parse(readFileSync(dir + '/openai-accounts/personal.json')).client_id, client)
+        client = 'oaiapp_test'
+        assert.equal(saved().client_id, client)
         assert.match(screen, /Continue with ChatGPT/)
+        assert.match(screen, /Paste the full callback URL/)
+        assert.doesNotMatch(screen, /code=fixture|state=duplicate|code=another/)
+        assert.match(screen, /\/sessions\r?\n/) // echo restored after the paste
         assert.match(screen, /Signed in with ChatGPT/)
         assert.match(screen, /[a-f0-9]{16}  \|  /)
         assert.match(screen, /tny  \|  gpt-6\.2-sol  \|  ChatGPT \(default\)/)
@@ -220,7 +280,8 @@ try {
         assert.match(screen, /\x1b\[\?1049l/)
         noSecrets(screen)
         interactive = false
-    } else await login({ returning: true })
+    }
+    await login({ name: 'default', returning: true })
     const original = saved()
     client = 'oaiapp_work'
     await login({ name: 'work', error: 'scope' })

@@ -10,10 +10,10 @@ agent loop.
 Run `tny` in a terminal to use the full-screen UI. Type `/help` for commands.
 `TERM=dumb` uses a line prompt. Piped input and `tny ask` run a single turn.
 
-Use `tny login` or `/login` for ChatGPT. Complete the browser flow on the
-machine running tny. `tny login --no-browser` prints the link without opening
-it. For SSH, forward the loopback port in the link's `redirect_uri` (normally
-1455) to the same port on the remote machine. Keep the link private.
+Use `tny login` or `/login` for ChatGPT. A browser on the same machine
+returns to tny automatically. `tny login --no-browser` prints the link without
+opening it. Keep the link private. When reconnecting, it can include your
+saved email as an account hint.
 
 `tny login work` creates or reauthorizes a separate registration. Use
 `tny login default` to return to the original account. `tny status` shows
@@ -32,6 +32,40 @@ If using an API key, set it in the environment. Never put it in a prompt, instru
 URL or settings file. The CLI unsets the selected credential variable before
 starting shell commands. A process running with your permissions can still
 access other credentials and files. Shell output may be sent to the model.
+
+### Sign in from a phone or another computer
+
+1. In your SSH terminal, run `tny login --device` or use `/login --device` in
+   the TUI. Append a name, such as `work`, to select a separate registration.
+2. Open the printed link on your other device and complete ChatGPT sign-in.
+3. Copy the full final URL from the browser address bar. It starts with
+   `http://127.0.0.1:` and includes `/auth/callback?` and a query string.
+   The page may fail to load because that address points to the other device.
+4. Paste it into the same waiting terminal and press Enter. Terminal echo is
+   disabled during sign-in. Use an interactive SSH session (`ssh -t` when
+   running a remote command) to keep the paste hidden.
+
+The callback URL contains a one-time authorization code. Only paste it
+into the login you started. Never put it in a shell command, prompt or chat.
+A paste also works during ordinary interactive login. The listener stays on
+loopback. Ctrl-C cancels the attempt and the link expires in tny after ten
+minutes. If you restart, use the new link and its matching callback.
+
+### Workspace access errors
+
+Each [OpenAI registration](https://developers.openai.com/siwc/token-sharing-open-source/profiles-and-sessions)
+belongs to one ChatGPT account and workspace. If the browser shows
+`3p_login_workspace_scope_denied`, press Ctrl-C in tny to stop waiting for
+the browser callback.
+
+- For the same workspace, run `tny login`, press Enter to reconnect, and
+  select the original ChatGPT account in the browser.
+- For a different workspace or a stale registration, run `tny login personal`
+  or `/login personal` with a **previously unused name**. This opens a new
+  registration and keeps the old one. An existing name reuses its registration.
+- If a new registration also fails, check that the selected workspace allows
+  third-party sign-in and ChatGPT plan usage. Share the request ID with
+  OpenAI support if the denial persists. Keep sign-in links and tokens private.
 
 ## Provider settings
 
