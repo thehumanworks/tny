@@ -1,0 +1,21 @@
+id: workspace-launch
+language: Cpp
+severity: error
+message: Start workspace processes through Job so they honor the selected SSH target.
+files:
+  - src/**/*
+ignores:
+  - src/oauth.cpp
+rule:
+  all:
+    - kind: call_expression
+      has:
+        field: function
+        regex: '^(::|std::)?(launch|popen|system|posix_spawnp?|exec[lv]p?e?)$'
+    - not:
+        inside:
+          kind: function_definition
+          stopBy: end
+          has:
+            field: declarator
+            regex: '^Job::Job\('

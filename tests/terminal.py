@@ -1,0 +1,83 @@
+"""Read actual terminal cells and check exit status and restored line discipline."""
+
+import contextlib
+import os
+import pathlib
+import shlex
+import subprocess
+import tempfile
+import time
+
+
+class Terminal:
+    def __init__(self, root, cwd, env):
+        self.options = {"env": env, "cwd": cwd, "timeout": 10, "text": True}
+        self.root = root
+
+    def tmux(self, *args):
+        return subprocess.check_output(
+            ["tmux", "-u", "-f", "/dev/null", "-S", self.root / "sock", *args],
+            **self.options,
+        )
+
+    def send(self, text):
+        self.tmux("send-keys", "-l", "--", text)
+
+    def size(self, cols, rows):
+        self.tmux("resize-window", "-x", str(cols), "-y", str(rows))
+
+    def screen(self):
+        return self.tmux("capture-pane", "-p")
+
+    def expect(self, text, timeout=6):
+        limit = time.monotonic() + timeout
+        while time.monotonic() < limit:
+            screen = self.screen()
+            if text in screen:
+                return screen
+            time.sleep(0.02)
+        raise AssertionError(f"missing {text!r}\n{screen}")
+
+    def finished(self, number):
+        self.expect(f"FINISHED-{number}", 20)
+        self.expect("@ files")
+
+
+@contextlib.contextmanager
+def terminal(binary, cwd, env, *args, cols=100, rows=22):
+    with tempfile.TemporaryDirectory(prefix="tny-pty-", dir="/tmp") as tmp:
+        root = pathlib.Path(tmp)
+        t = Terminal(root, cwd, env)
+        script = 'trap : INT; before=$(stty -g); "$@"; code=$?; test "$(stty -g)" = "$before" || code=97; echo "$code" > "$0"/status'
+        t.tmux(
+            "new-session",
+            "-d",
+            "-x",
+            str(cols),
+            "-y",
+            str(rows),
+            "/bin/sh",
+            "-c",
+            script,
+            root,
+            *shlex.split(os.environ.get("TNY_MEMCHECK", "")),
+            str(binary),
+            *map(str, args),
+        )
+        try:
+            t.expect("@ files", 12)
+            yield t
+            t.send("\x03/quit\r")
+            limit = time.monotonic() + 10
+            status = root / "status"
+            while time.monotonic() < limit and not status.exists():
+                time.sleep(0.02)
+            assert status.exists(), t.screen()
+            assert status.read_text().strip() == "0", status.read_text()
+        finally:
+            subprocess.run(
+                ["tmux", "-S", root / "sock", "kill-server"],
+                stderr=subprocess.DEVNULL,
+                check=False,
+                **t.options,
+            )

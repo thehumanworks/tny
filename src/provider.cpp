@@ -64,7 +64,7 @@ AuthResponse auth_request(const string &url, const string &form) {
     http().getinfo(curl, CURLINFO_RESPONSE_CODE, &result.status);
     return result;
 }
-Provider::Provider(const Config &c) : cfg(c), system(instructions(c)) {
+Provider::Provider(const Config &c, const IO &io) : cfg(c), system(instructions(c, io)) {
     curl = http().init();
     if (!curl) throw Error("curl initialization failed");
 }

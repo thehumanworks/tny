@@ -1,7 +1,7 @@
-{ tny, nodejs, lib, stdenv, util-linux }:
+{ tny, nodejs, lib, stdenv, util-linux, ast-grep, tlaplus18 }:
 tny.overrideAttrs (old: {
   pname = "tny-tested";
   doCheck = true;
-  nativeCheckInputs = [ nodejs ] ++ lib.optional stdenv.hostPlatform.isLinux util-linux;
-  checkTarget = "test";
+  nativeCheckInputs = [ nodejs ast-grep tlaplus18 ] ++ lib.optional stdenv.hostPlatform.isLinux util-linux;
+  checkTarget = "test lint-ast verify-completion";
 })

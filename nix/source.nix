@@ -10,5 +10,7 @@ lib.fileset.toSource {
     ../release.json
     ../libtny.pc.in
     ../tests
+    ../sgconfig.yml
+    ../ast-grep
   ];
 }

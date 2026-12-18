@@ -1,5 +1,5 @@
 #include "stream.hpp"
-#include "host.h"
+#include "workspace.hpp"
 #include <cassert>
 #include <iostream>
 using namespace tny;
@@ -103,12 +103,13 @@ data: {"choices":[],"usage":{"prompt_tokens":17,"prompt_tokens_details":{"cached
 data: [DONE]
 
 )");
-    auto cancel = [](void *) { return 0; };
-    auto result = execute(".", "yes x", 1, 4096, cancel, nullptr);
-    assert(result.problem && result.size == 4096 && result.status == 125);
-    free(result.data);
-    result = execute(".", "exec 1>&- 2>&-; sleep 9", 1, 4096, cancel, nullptr);
-    assert(result.problem && result.status == 124);
-    free(result.data);
+    Config cfg;
+    cfg.cwd = ".";
+    Job large(cfg, "yes x", 1, 4096);
+    large.wait(io);
+    assert(large.child.problem && large.child.size == 4096 && large.child.status == 125);
+    Job slow(cfg, "exec 1>&- 2>&-; sleep 9", 1, 4096);
+    slow.wait(io);
+    assert(slow.child.problem && slow.child.status == 124);
     std::cout << "context subsets, stream splits, capture, timeout OK\n";
 }

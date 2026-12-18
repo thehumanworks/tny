@@ -46,9 +46,9 @@ static int64_t now_ms(void) {
     return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
-struct capture execute(const char *cwd, const char *command, int timeout_s, size_t limit,
-                       int (*cancelled)(void *), void *opaque) {
-    struct capture out = {.status = 125, .problem = "cannot launch command"};
+struct process launch(const char *cwd, const char *const argv[], int timeout_s, size_t limit,
+                      int quiet) {
+    struct process out = {.pid = -1, .fd = -1, .status = 125, .problem = "cannot launch command"};
     int p[2];
     if (pipe(p)) return out;
     pid_t pid = -1;
@@ -60,17 +60,17 @@ struct capture execute(const char *cwd, const char *command, int timeout_s, size
             sigset_t defaults;
             sigemptyset(&defaults);
             sigaddset(&defaults, SIGPIPE);
-            char *argv[] = {"sh", "-c", (char *)command, NULL};
             if (!posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGDEF) &&
                 !posix_spawnattr_setpgroup(&attr, 0) &&
                 !posix_spawnattr_setsigdefault(&attr, &defaults) &&
                 !posix_spawn_file_actions_addclose(&actions, p[0]) &&
                 !posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0) &&
                 !posix_spawn_file_actions_adddup2(&actions, p[1], 1) &&
-                !posix_spawn_file_actions_adddup2(&actions, p[1], 2) &&
+                !(quiet ? posix_spawn_file_actions_addopen(&actions, 2, "/dev/null", O_WRONLY, 0)
+                        : posix_spawn_file_actions_adddup2(&actions, p[1], 2)) &&
                 (p[1] <= 2 || !posix_spawn_file_actions_addclose(&actions, p[1])) &&
                 !posix_spawn_file_actions_addchdir_np(&actions, cwd) &&
-                posix_spawn(&pid, TNY_SHELL, &actions, &attr, argv, environ))
+                posix_spawnp(&pid, argv[0], &actions, &attr, (char *const *)argv, environ))
                 pid = -1;
             posix_spawnattr_destroy(&attr);
         }
@@ -81,83 +81,90 @@ struct capture execute(const char *cwd, const char *command, int timeout_s, size
         close(p[0]);
         return out;
     }
-    int64_t end = now_ms() + timeout_s * 1000LL;
-    size_t cap = 0;
-    int status = 0;
-    int exited = -1;
+    out.pid = pid;
+    out.fd = p[0];
+    out.deadline = now_ms() + timeout_s * 1000LL;
+    out.limit = limit;
     out.problem = NULL;
-    struct pollfd fd = {.fd = p[0], .events = POLLIN};
-    for (;;) {
-        if (cancelled(opaque)) {
-            out.status = 130;
-            out.problem = "interrupted";
-            break;
-        }
-        int64_t left = end - now_ms();
-        if (left <= 0) {
-            out.status = 124;
-            out.problem = "command timed out";
-            break;
-        }
-        if (fd.fd == -1) {
-            /* A process can close stdout well before it exits. */
-            pid_t r = waitpid(pid, &status, WNOHANG);
-            if (r == pid) {
-                out.status = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
-                break;
-            }
-            if (r < 0 && errno != EINTR) {
-                out.problem = "wait failed";
-                pid = -1;
-                break;
-            }
-        }
-        if (fd.fd < 0) {
-#ifdef SYS_pidfd_open
-            if (exited == -1) exited = (int)syscall(SYS_pidfd_open, pid, 0);
-#endif
-            struct pollfd child = {.fd = exited, .events = POLLIN};
-            poll(&child, 1, exited >= 0 ? (left < 100 ? (int)left : 100) : 1);
-            continue;
-        }
-        int r = poll(&fd, 1, left < 100 ? (int)left : 100);
-        if (r == 0 || (r < 0 && errno == EINTR)) continue;
-        if (r < 0) {
-            out.problem = "poll failed";
-            break;
-        }
-        if (cap == out.size) {
-            size_t n = cap ? cap * 2 : 8192;
-            if (n > limit + 1) n = limit + 1;
-            char *data = realloc(out.data, n);
-            if (!data) {
-                out.problem = "capture allocation failed";
-                break;
-            }
-            out.data = data;
-            cap = n;
-        }
-        ssize_t n = read(p[0], out.data + out.size, cap - out.size);
-        if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
-        if (n < 0) {
-            out.problem = "read failed";
-            break;
-        }
-        if (!n) fd.fd = -1;
-        out.size += (size_t)n;
-        if (out.size > limit) {
-            out.size = limit;
-            out.problem = "output limit exceeded";
-            break;
-        }
-    }
-    if (exited >= 0) close(exited);
-    if (out.problem && pid > 0) {
-        /* The unreaped leader pins this process group. */
-        kill(-pid, SIGKILL);
-        kill(pid, SIGKILL);
-        while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
-    }
-    close(p[0]);
     return out;
+}
+
+static void fail(struct process *p, int code, const char *problem) {
+    p->problem = problem;
+    p->status = code;
+    if (p->fd >= 0) close(p->fd);
+    p->fd = -1;
+    kill(-p->pid, SIGKILL);
+    kill(p->pid, SIGKILL);
+    while (waitpid(p->pid, NULL, 0) < 0 && errno == EINTR) {}
+    p->pid = -1;
+}
+
+void interrupt_process(struct process *p) {
+    if (p->pid > 0) fail(p, 130, "interrupted");
+}
+
+/* One bounded read per step. A TUI can poll the same fd alongside stdin. */
+void advance(struct process *p, int wait_ms) {
+    if (p->pid <= 0) return;
+    int64_t left = p->deadline - now_ms();
+    if (left <= 0) {
+        fail(p, 124, "command timed out");
+        return;
+    }
+    if (left < wait_ms) wait_ms = (int)left;
+    if (p->fd < 0) {
+        // A command can close stdout well before it exits.
+        int status;
+        pid_t r = waitpid(p->pid, &status, WNOHANG);
+        if (r > 0) {
+            p->status = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+            p->pid = -1;
+        } else if (r < 0 && errno != EINTR) {
+            p->problem = "wait failed";
+            p->pid = -1;
+        } else if (wait_ms) {
+            struct pollfd child = {.fd = -1, .events = POLLIN};
+#ifdef SYS_pidfd_open
+            child.fd = (int)syscall(SYS_pidfd_open, p->pid, 0);
+#endif
+            poll(&child, 1, child.fd >= 0 ? wait_ms : 1);
+            if (child.fd >= 0) close(child.fd);
+        }
+        return;
+    }
+    struct pollfd fd = {.fd = p->fd, .events = POLLIN};
+    int r = poll(&fd, 1, wait_ms);
+    if (r <= 0) {
+        if (r < 0 && errno != EINTR) fail(p, 125, "poll failed");
+        return;
+    }
+    if (p->size == p->capacity) {
+        size_t n = p->capacity ? 2 * p->capacity : 8192;
+        if (n > p->limit + 1) n = p->limit + 1;
+        char *buf = realloc(p->data, n);
+        if (!buf) {
+            fail(p, 125, "capture allocation failed");
+            return;
+        }
+        p->data = buf;
+        p->capacity = n;
+    }
+    size_t room = p->capacity - p->size;
+    ssize_t n = read(p->fd, p->data + p->size, room < 65536 ? room : 65536);
+    if (n < 0) {
+        if (errno != EINTR && errno != EAGAIN) fail(p, 125, "read failed");
+        return;
+    }
+    if (!n) {
+        close(p->fd);
+        p->fd = -1;
+        advance(p, 0);
+        return;
+    }
+    p->size += (size_t)n;
+    if (p->size > p->limit) {
+        p->size = p->limit;
+        fail(p, 125, "output limit exceeded");
+    }
 }

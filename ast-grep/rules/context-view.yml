@@ -1,0 +1,17 @@
+id: context-view
+language: Cpp
+severity: error
+message: Restore selections on resume or apply an explicit context command.
+rule:
+  all:
+    - kind: assignment_expression
+      has:
+        field: left
+        regex: '(^|\.|->)view(\.(before|keep|note))?$'
+    - not:
+        inside:
+          kind: function_definition
+          stopBy: end
+          has:
+            field: declarator
+            regex: '^Session::(Session|control)\('

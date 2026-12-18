@@ -9,8 +9,15 @@ namespace tny {
 namespace fs = std::filesystem;
 inline constexpr char default_openai_model[] = "gpt-6.3-astra";
 
+struct Remote {
+    string host, port, path;
+    explicit operator bool() const { return !host.empty(); }
+    string target() const;
+};
 struct Config {
     fs::path cwd, state;
+    Remote remote;
+    string workspace() const;
     string model, base, key, effort, extra, provider = "openai";
     size_t steps = 0, preview = 8192, window = 258000;
     bool chat = false, save = true, confirm = false, embedded = false;
@@ -23,6 +30,7 @@ struct Call {
 };
 struct Message {
     string role, content, id;
+    size_t visible_bytes = 0;
     vector<Call> calls;
     string reasoning, reasoning_text, reasoning_details;
     string json() const;
@@ -88,12 +96,13 @@ void publish(const fs::path &path, string_view data, bool sync = true);
 string read_file(const fs::path &path);
 string optional_file(const fs::path &path);
 string memory(const Config &cfg, const vector<string> &words);
-string instructions(const Config &cfg);
+string instructions(const Config &cfg, const IO &io);
 vector<string> sessions(const Config &cfg);
+fs::path session_root(const Config &cfg);
 string stamp(size_t seconds = 0);
 string random_id();
 string prefix(string_view text, size_t limit);
-Result turn(Session &session, const string &prompt, IO &io);
+Result turn(Session &session, const string &prompt, IO &io, string_view attachments = {});
 
 // A request stream owns one connection cache for the whole turn. The active
 // prefix is serialized once and only rebuilt after an explicit view change.
@@ -104,7 +113,7 @@ class Provider {
     size_t sent = 0;
 
   public:
-    explicit Provider(const Config &);
+    Provider(const Config &, const IO &);
     ~Provider();
     Provider(const Provider &) = delete;
     void reset() {

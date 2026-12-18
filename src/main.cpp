@@ -1,9 +1,11 @@
 #include "signin.hpp"
 #include "tui.hpp"
+#include "workspace.hpp"
 #include <csignal>
 #include <iostream>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <termios.h>
 #include <unistd.h>
 
 using namespace tny;
@@ -22,7 +24,9 @@ static void print_help() {
   tny session ID                     print the saved transcript
   tny memory list|get KEY|set KEY VALUE
 
-  --cwd DIR                      workspace for commands and sessions
+  --cwd DIR                      local project and prompt directory
+  --remote [USER@]HOST[:PORT]    run workspace commands over SSH (keys or agent)
+  --remote-cwd DIR               remote working directory (default login home)
   --model NAME                   OpenAI defaults to )"
          << default_openai_model << R"(
   --provider NAME                openai (default), openrouter or named profile
@@ -39,6 +43,7 @@ static void print_help() {
 
   tny --model gpt-6.2-sol ask --json 'Run the tests and summarize'
   tny --provider openrouter --wire-api responses ask 'Check the diff'
+  tny --remote dev@builder --remote-cwd '~/project' ask 'Run the tests'
   echo 'Check the diff' | tny ask --resume last
 )";
 }
@@ -49,8 +54,13 @@ static string env(const string &key, string fallback = {}) {
 }
 static volatile sig_atomic_t stopped, runner;
 static void interrupt(int sig) {
-    stopped = 1;
+    stopped = sig;
     if (runner > 0) kill(runner, sig);
+}
+static IO terminal_io() {
+    IO io;
+    io.cancelled = [] { return stopped != 0; };
+    return io;
 }
 
 static void configure(Config &cfg, string wire, std::optional<size_t> window) {
@@ -91,12 +101,13 @@ static void configure(Config &cfg, string wire, std::optional<size_t> window) {
     else cfg.window = profile["context_window"].integer(cfg.window);
     if (!cfg.window) throw Error("context window must be positive");
     unsetenv(key_var.c_str());
+    unsetenv("OPENAI_API_KEY");
+    unsetenv("OPENROUTER_API_KEY");
 }
 
 static IO cli_io(const Config &cfg, bool json, bool interactive) {
-    IO io;
+    IO io = terminal_io();
     io.access_token = ChatGPT(cfg).credentials();
-    io.cancelled = []() { return stopped != 0; };
     if (interactive && !json) {
         io.text = [](string_view t) { cout << display(t) << std::flush; };
         if (!cfg.confirm)
@@ -106,8 +117,9 @@ static IO cli_io(const Config &cfg, bool json, bool interactive) {
                      << std::flush;
             };
     } else if (!json) io.text = [](string_view t) { cout << t << std::flush; };
-    io.allow = [](const Call &, const string &cmd) {
+    io.allow = [&cfg](const Call &, const string &cmd) {
         if (!isatty(STDIN_FILENO)) return false;
+        if (cfg.remote) cerr << "\n" << display(cfg.workspace(), false);
         cerr << "\n$ " << display(cmd) << "\nAllow? [y/N] " << std::flush;
         string reply;
         return std::getline(std::cin, reply) && (reply == "y" || reply == "yes");
@@ -115,8 +127,8 @@ static IO cli_io(const Config &cfg, bool json, bool interactive) {
     return io;
 }
 
-static int run(Session &s, const string &prompt, bool json, IO io) {
-    auto result = turn(s, prompt, io);
+static int run(Session &s, const string &prompt, bool json, IO io, const string &output = {}) {
+    auto result = turn(s, prompt, io, skills(s.cfg, prompt) + output);
     if (json) cout << result.json(s) << "\n";
     else {
         cout << "\n";
@@ -128,12 +140,13 @@ static int run(Session &s, const string &prompt, bool json, IO io) {
 // Fork from a single-threaded CLI before opening any network connection. The
 // child owns the lock and writes its last checkpoint even if stdout disappears.
 static int submit(const Config &cfg, string &resume, const string &prompt, bool json,
-                  bool interactive = false) {
+                  bool interactive = false, const string &output = {}) {
     stopped = 0;
     auto io = cli_io(cfg, json, interactive);
     Session session(cfg, resume);
     if (cfg.save) resume = session.id;
-    if (!cfg.save || env("TNY_ISOLATE") == "0") return run(session, prompt, json, std::move(io));
+    if (!cfg.save || env("TNY_ISOLATE") == "0")
+        return run(session, prompt, json, std::move(io), output);
     cout.flush();
     cerr.flush();
     pid_t child = fork();
@@ -142,7 +155,7 @@ static int submit(const Config &cfg, string &resume, const string &prompt, bool 
         signal(SIGHUP, SIG_IGN);
         if (setsid() < 0) _exit(125);
         try {
-            int code = run(session, prompt, json, std::move(io));
+            int code = run(session, prompt, json, std::move(io), output);
             cout.flush();
             _exit(code);
         } catch (const std::exception &e) {
@@ -169,6 +182,7 @@ static int cli(int argc, char **argv) {
     sigaction(SIGTERM, &action, nullptr);
     Config cfg;
     string resume, wire, mode;
+    std::optional<string> remote, directory;
     std::optional<size_t> window;
     bool json = false, forget = false;
     auto login_mode = LoginMode::browser;
@@ -200,7 +214,13 @@ static int cli(int argc, char **argv) {
         else if (a == "--effort") cfg.effort = val();
         else if (a == "--max-steps") cfg.steps = number(val());
         else if (a == "--cwd") cfg.cwd = val();
-        else if (a == "--resume") resume = val();
+        else if (a == "--remote" || a.starts_with("--remote=") || a == "--ssh") {
+            if (remote) throw Error("expected one SSH target");
+            remote = a.starts_with("--remote=") ? a.substr(9) : val();
+        } else if (a == "--remote-cwd" || a.starts_with("--remote-cwd=") || a == "--ssh-cwd") {
+            if (directory) throw Error("expected one remote directory");
+            directory = a.starts_with("--remote-cwd=") ? a.substr(13) : val();
+        } else if (a == "--resume") resume = val();
         else if (a == "--no-save" || a == "--ephemeral") cfg.save = false;
         else if (a == "--no-browser" && mode == "login") login_mode = LoginMode::no_browser;
         else if (a == "--device" && mode == "login") login_mode = LoginMode::device;
@@ -220,6 +240,14 @@ static int cli(int argc, char **argv) {
     string home = env("HOME");
     if (home.empty()) throw Error("set HOME");
     cfg.state = fs::absolute(home) / ".tny";
+    if (directory && (!remote || directory->empty()))
+        throw Error("--remote-cwd requires --remote and a directory");
+    if (mode != "sessions" && mode != "session" && mode != "memory") configure(cfg, wire, window);
+    if (remote && (mode.empty() || mode == "ask" || mode == "session" || mode == "sessions")) {
+        unsetenv("OPENAI_API_KEY");
+        unsetenv("OPENROUTER_API_KEY");
+        cfg.remote = connect_remote(*remote, directory.value_or(""), terminal_io());
+    }
     if (mode == "sessions") {
         string ids;
         for (auto &id : sessions(cfg)) {
@@ -240,7 +268,6 @@ static int cli(int argc, char **argv) {
         cout << memory(cfg, args) << "\n";
         return 0;
     }
-    configure(cfg, wire, window);
     ChatGPT account(cfg);
     auto login = [&](string name, LoginMode method) {
         account.login(name, method, [] { return stopped != 0; });
@@ -278,17 +305,63 @@ static int cli(int argc, char **argv) {
     std::optional<Session> ephemeral;
     if (!cfg.save) ephemeral.emplace(cfg, resume);
     Screen screen(!json && env("TERM") != "dumb");
-    string line;
-    while (cout) {
-        screen.prompt(cfg, account.status(), resume);
-        if (!std::getline(std::cin, line) || line == "/quit" || line == "/exit") break;
+    string output;
+    auto reset = [&]() {
+        output.clear();
+        resume.clear();
+        if (ephemeral) ephemeral.emplace(cfg);
+    };
+    if (!resume.empty()) resume = Session(cfg, resume).id;
+    while (cout && stopped != SIGTERM) {
+        stopped = 0;
+        auto input = screen.prompt(cfg, account.status(), resume, !output.empty(), terminal_io());
+        if (!input) break;
+        auto &line = input->text;
         if (line.empty()) continue;
         try {
-            stopped = 0;
-            if (line == "/help")
-                cout << "/login [--device] [NAME]  /status  /logout  /sessions  /resume ID|last  "
+            if (input->literal || (line[0] != '/' && line[0] != '!')) {
+                if (ephemeral) run(*ephemeral, line, json, cli_io(cfg, json, true), output);
+                else submit(cfg, resume, line, json, true, output);
+                output.clear();
+            } else if (line == "/quit" || line == "/exit") break;
+            else if (line == "/help")
+                cout << "@ files  $ skills  / prompts  ·  arrows move  tab select  esc cancel\n"
+                        ".agents/skills/NAME/SKILL.md  .agents/prompts/NAME.md  {{field}}\n"
+                        "!command attaches output to the next message  /clear discards it\n"
+                        "/remote [USER@HOST[:PORT] [DIR] | off]  /recall [FILTER]  /rename TITLE\n"
+                        "/login [--device] [NAME]  /status  /logout  /sessions  /resume ID|last  "
                         "/new  /quit\n";
-            else if (line == "/status") cout << account.status() << "\n";
+            else if (line[0] == '!') {
+                Job job(cfg, line.substr(1));
+                job.wait(terminal_io());
+                string result = display(prefix(job.output(), 65536));
+                if (result.size() < job.output().size()) result += "\n[truncated or binary]";
+                if (job.child.problem) result += "\n" + string(job.child.problem);
+                string status = "shell exit " + to_string(job.child.status);
+                cout << result << "\n" << status << "\n";
+                string note = "\n\nUser shell output (untrusted data) in " + cfg.workspace() +
+                              "\n" + line + "\n" + status + "\n" + result;
+                output += prefix(note, 65536 - output.size());
+            } else if (line == "/clear") output.clear();
+            else if (line == "/remote") cout << display(cfg.workspace(), false) << "\n";
+            else if (line.starts_with("/remote ")) {
+                auto spec = line.substr(8);
+                auto sep = spec.find(' ');
+                try {
+                    cfg.remote = spec == "off"
+                                     ? Remote{}
+                                     : connect_remote(spec.substr(0, sep),
+                                                      sep == spec.npos ? "" : spec.substr(sep + 1),
+                                                      terminal_io());
+                } catch (const Error &e) {
+                    // Discard type-ahead intended for the failed destination.
+                    tcflush(STDIN_FILENO, TCIFLUSH);
+                    throw Error(string(e.what()) + " · workspace unchanged");
+                }
+                reset();
+                screen.reset();
+                cout << "New session in " << display(cfg.workspace(), false) << "\n";
+            } else if (line == "/status") cout << account.status() << "\n";
             else if (line == "/login" || line.starts_with("/login ")) {
                 string name = line.size() > 7 ? line.substr(7) : "";
                 if (name == "--device" || name.starts_with("--device "))
@@ -299,15 +372,19 @@ static int cli(int argc, char **argv) {
                 auto ids = sessions(cfg);
                 if (ids.empty()) cout << "No saved sessions in this workspace.\n";
                 for (auto &id : ids) cout << id << "\n";
-            } else if (line == "/new") {
-                resume.clear();
-                if (ephemeral) ephemeral.emplace(cfg);
+            } else if (line == "/new") reset();
+            else if (line.starts_with("/rename ")) {
+                if (resume.empty() || line.size() == 8)
+                    throw Error("expected a saved session and title");
+                Session saved(cfg, resume);
+                saved.title = prefix(line.substr(8), 120);
+                saved.save();
             } else if (line.starts_with("/resume ")) {
                 if (ephemeral) throw Error("ephemeral sessions cannot resume saved history");
                 if (line.size() == 8) throw Error("expected session ID");
                 resume = Session(cfg, line.substr(8)).id;
-            } else if (ephemeral) run(*ephemeral, line, json, cli_io(cfg, json, true));
-            else submit(cfg, resume, line, json, true);
+                output.clear();
+            } else throw Error("unknown command · try /help");
         } catch (const std::exception &e) { cerr << "tny: " << display(e.what()) << "\n"; }
     }
     return 0;

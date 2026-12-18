@@ -214,6 +214,7 @@ struct Browser {
 Grant authorize(const string &issuer, const string &host, Value account, LoginMode mode,
                 const std::function<bool()> &cancelled) {
     Socket listener{socket(AF_INET, SOCK_STREAM, 0)};
+    if (listener.fd < 0) throw Error("cannot create sign-in socket");
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);

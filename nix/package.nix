@@ -10,7 +10,7 @@ stdenv.mkDerivation {
     "PREFIX=$(out)"
     "HOST_SHELL=${runtimeShell}"
     "CURL_LIB=${lib.getLib curl}/lib/libcurl${stdenv.hostPlatform.extensions.sharedLibrary}"
-    "STRIP=:"
+    "LTO=-flto"
   ];
   buildFlags = [ (if library then "lib" else "all") ];
   installTargets = [ (if library then "install-lib" else "install") ];

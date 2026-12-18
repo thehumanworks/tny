@@ -67,17 +67,17 @@ Lock::~Lock() {
     if (fd >= 0) close(fd);
 }
 
-static fs::path root(const Config &cfg) {
+fs::path session_root(const Config &cfg) {
     // Keep existing workspace identities and session files.
     uint64_t h = 0xcbf29ce484222325ULL;
-    for (unsigned char c : cfg.cwd.string()) h = (h ^ c) * 0x100000001b3ULL;
+    for (unsigned char c : cfg.workspace()) h = (h ^ c) * 0x100000001b3ULL;
     return cfg.state / "sessions" / hex(h);
 }
 
 vector<string> sessions(const Config &cfg) {
     vector<std::pair<fs::file_time_type, string>> rows;
-    if (fs::exists(root(cfg)))
-        for (auto &entry : fs::directory_iterator(root(cfg))) {
+    if (fs::exists(session_root(cfg)))
+        for (auto &entry : fs::directory_iterator(session_root(cfg))) {
             auto id = entry.path().filename().string();
             if (id.size() != 16 || id.find_first_not_of("0123456789abcdef") != string::npos)
                 continue;
@@ -112,14 +112,14 @@ Session::Session(Config config, string resume) : cfg(std::move(config)), created
     id = resume.empty() ? random_id() : resume;
     check_id(id);
     if (!cfg.save) return;
-    dir = root(cfg) / id;
+    dir = session_root(cfg) / id;
     if (resume.empty()) {
         if (!fs::create_directories(dir)) throw Error("session id collision");
     } else if (!fs::is_regular_file(dir / "session.json")) throw Error("session not found");
     lock.acquire(dir / "lock");
     if (resume.empty()) return;
     Doc saved(read_file(dir / "session.json"));
-    if (saved["id"].str() != id || saved["workspace"].str() != cfg.cwd ||
+    if (saved["id"].str() != id || saved["workspace"].str() != cfg.workspace() ||
         !saved["messages"].array())
         throw Error("invalid session or workspace mismatch");
     created = saved["created"].str(created);
@@ -166,7 +166,7 @@ Session::Session(Config config, string resume) : cfg(std::move(config)), created
 
 void Session::save(string_view status) {
     if (!cfg.save) return;
-    string data = R"({"id":)" + quote(id) + R"(,"workspace":)" + quote(cfg.cwd.string()) +
+    string data = R"({"id":)" + quote(id) + R"(,"workspace":)" + quote(cfg.workspace()) +
                   R"(,"created":)" + quote(created) + R"(,"updated":)" + quote(stamp()) +
                   R"(,"title":)" + quote(title) + R"(,"backend":)" + quote(cfg.provider) +
                   R"(,"model":)" + quote(cfg.model) + R"(,"status":)" + quote(status);
@@ -241,6 +241,7 @@ string Session::capture(string_view data) {
         fs::create_directories(dir / "results");
         auto path = dir / "results" / (handle + ".txt");
         publish(path, data);
+        if (cfg.remote) return preview + "\nfull: tny context read @" + handle;
         return preview + "\nfull: " + path.string();
     }
     if (data.size() > 1024 * 1024 - held) return preview + "\n[ephemeral output limit exceeded]";

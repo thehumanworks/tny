@@ -307,6 +307,8 @@ async function measure(other) {
 }
 
 async function test() {
+    const { version } = JSON.parse(readFileSync('release.json'))
+    assert.equal((await run(build + '/tny', ['--version'], opts)).stdout, `tny ${version}\n`)
     if (process.platform === 'linux') {
         const { stdout } = await run('nm', ['-D', '--defined-only', build + '/libtny.so.1'])
         const symbols = [...stdout.matchAll(/\b(tny_\w+)@@(LIBTNY_[0-9.]+)/g)]

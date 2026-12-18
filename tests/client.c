@@ -5,6 +5,8 @@
 static tny_bytes bytes(const char *s) { return (tny_bytes){s, strlen(s)}; }
 int main(int argc, char **argv) {
     assert(argc == 3 || argc == 4);
+    tny_bytes version = tny_library_version();
+    assert(version.len == strlen(TNY_VERSION) && !memcmp(version.ptr, TNY_VERSION, version.len));
     tny_runtime_options_v0 o;
     assert(tny_runtime_options_init(&o, sizeof o) == 0);
     o.workspace = bytes(argv[1]);

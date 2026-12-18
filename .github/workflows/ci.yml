@@ -1,5 +1,13 @@
 name: ci
-on: [push, pull_request]
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      live_intent:
+        description: Run the paid OpenAI workspace checks
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -17,7 +25,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libcurl4-openssl-dev libssl-dev
       - if: runner.os == 'macOS'
         run: brew list openssl@3 || brew install openssl@3
-      - run: make -j3 test size
+      - run: make -j3 LTO=-flto test size
       - if: runner.os == 'Linux'
         run: make -j3 leaks
       - name: Package tested CLI and C library
@@ -41,3 +49,23 @@ jobs:
           name: native-${{ matrix.os }}
           path: dist/*.tar.gz
           if-no-files-found: error
+
+  workspace:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: DeterminateSystems/determinate-nix-action@cd3e3d6d91e9e7ba9b416a3ad5e5ea1fbc2c072f # v3.25.0
+      - name: Verify packaging and invariants
+        run: nix flake check --no-update-lock-file --print-build-logs
+      - name: Exercise the composer and OpenSSH under sanitizers
+        run: nix develop --no-update-lock-file -c make -j2 lint analyze leaks-workspace
+      - name: Check memory ownership under Valgrind
+        run: nix develop --no-update-lock-file -c make -j2 valgrind
+      - name: Verify a paid OpenAI turn, resume and TUI task
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.live_intent
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: nix develop --no-update-lock-file -c make test-intent

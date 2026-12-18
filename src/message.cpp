@@ -7,6 +7,7 @@ static string basic(const Message &m) {
 
 string Message::json() const {
     string s = basic(*this);
+    if (visible_bytes) s += R"(,"visible_bytes":)" + to_string(visible_bytes);
     if (role == "tool") s += R"(,"tool_call_id":)" + quote(id);
     if (!calls.empty()) {
         string list;
@@ -23,6 +24,8 @@ string Message::json() const {
 
 Message Message::from(Value v) {
     Message m{v["role"].str(), v["content"].str(), v["tool_call_id"].str()};
+    m.visible_bytes = v["visible_bytes"].integer();
+    if (m.visible_bytes > m.content.size()) throw Error("invalid prompt length");
     if (m.role != "user" && m.role != "assistant" && m.role != "tool")
         throw Error("invalid stored role");
     if ((v["content"] && !v["content"].is_string() && !yyjson_is_null(v["content"].v)) ||
@@ -49,6 +52,7 @@ Message Message::from(Value v) {
 string Message::wire(bool chat) const {
     if (chat) {
         Message copy = *this;
+        copy.visible_bytes = 0;
         copy.reasoning.clear();
         return copy.json();
     }

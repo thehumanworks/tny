@@ -1,0 +1,9 @@
+id: completion-state
+language: Cpp
+severity: error
+message: Advance completion through index_step so the compiled transition is model-checked.
+rule:
+  kind: assignment_expression
+  has:
+    field: left
+    regex: '(^|\.|->)file_state$'
