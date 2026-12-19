@@ -1,4 +1,6 @@
 mod card;
+mod stream;
+pub use stream::{Stream, markdown};
 pub mod kitty;
 pub mod palette;
 pub mod rex;
@@ -61,7 +63,7 @@ pub fn clip(text: &str, limit: usize) -> String {
     out
 }
 
-fn cells(styled: &str) -> usize {
+pub fn cells(styled: &str) -> usize {
     styled
         .split('\x1b')
         .enumerate()
@@ -135,58 +137,6 @@ fn inline(text: &str) -> String {
         }
     }
     s
-}
-
-pub fn markdown(text: &str, width: usize) -> Vec<String> {
-    let mut code = None;
-    let mut lines = vec![];
-    for line in text.lines() {
-        if let Some(lang) = line.trim_start().strip_prefix("```") {
-            if code.take().is_none() {
-                let label = clip(lang.trim(), width.saturating_sub(4));
-                code = Some(label.clone());
-                lines.push(format!("{FAINT}╭─ {SOFT}{label}{CLEAR}"));
-            } else {
-                lines.push(format!("{FAINT}╰──{CLEAR}"));
-            }
-            continue;
-        }
-        let (prefix, color, content) = if let Some(lang) = &code {
-            let color = match (lang.as_str(), line.chars().next()) {
-                ("diff", Some('+')) => MINT,
-                ("diff", Some('-')) => ROSE,
-                _ => INK,
-            };
-            ("│ ", color, line)
-        } else if let Some(t) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
-            ("• ", MINT, t)
-        } else if let Some(t) = line.strip_prefix("> ") {
-            ("▎ ", SOFT, t)
-        } else if line.starts_with('#') && line.trim_start_matches('#').starts_with(' ') {
-            (" ", LILAC, line.trim_start_matches('#').trim_start())
-        } else {
-            ("", "", line)
-        };
-        for (i, row) in wrap(content, width.saturating_sub(prefix.width()))
-            .into_iter()
-            .enumerate()
-        {
-            let marker = if i == 0 || code.is_some() {
-                prefix.to_string()
-            } else {
-                " ".repeat(prefix.width())
-            };
-            let body = if code.is_some() { row } else { inline(&row) };
-            if marker.is_empty() {
-                lines.push(body);
-            } else if color == MINT && code.is_none() {
-                lines.push(format!("{MINT}{marker}{CLEAR}{body}"));
-            } else {
-                lines.push(format!("{FAINT}{marker}{color}{body}{CLEAR}"));
-            }
-        }
-    }
-    lines
 }
 
 #[cfg(test)]

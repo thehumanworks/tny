@@ -50,8 +50,7 @@ struct Worker {
     unread: bool,
     failed: bool,
     backlog: VecDeque<String>,
-    streaming: String,
-    live: Canvas,
+    streaming: Stream,
     card: Canvas,
     voice: Option<oneshot::Sender<()>>,
     return_audio: Option<oneshot::Sender<String>>,
@@ -81,8 +80,7 @@ impl Worker {
             unread: false,
             failed: false,
             backlog: VecDeque::new(),
-            streaming: String::new(),
-            live: Canvas::default(),
+            streaming: Stream::default(),
             card: Canvas::default(),
             voice: None,
             return_audio: None,
@@ -241,9 +239,8 @@ pub async fn start(cfg: Config, args: &Args) -> Result<()> {
             }
             _=tick.tick()=>{
                 app.frame=app.frame.wrapping_add(1);
-                if app.work[app.active].busy() && app.frame.is_multiple_of(2){
-                    let a=&mut app.work[app.active];
-                    if !a.streaming.is_empty(){a.live.update(&a.streaming,false);}
+                let a=&app.work[app.active];
+                if a.busy() && (app.frame.is_multiple_of(2) || !a.streaming.is_empty()){
                     app.dirty=true;
                 }
             }
@@ -400,7 +397,7 @@ impl App {
         a.failed = false;
         a.status = "Starting".into();
         a.card = Canvas::default();
-        a.streaming.clear();
+        a.streaming = Stream::default();
         let key = a.key;
         let answer = a.return_audio.take();
         let cfg = a.cfg.clone();
@@ -431,15 +428,20 @@ impl App {
         let a = &mut self.work[i];
         match notice {
             Notice::Text(s) => {
-                a.streaming.push_str(&s);
+                a.streaming.push(&s);
             }
             Notice::Message(s) => {
-                a.streaming.clear();
-                a.live = Canvas::default();
+                let w = self.screen.dims.0 - 1;
                 a.card = Canvas::default();
                 a.card.update(&s, true);
-                let rendered = a.card.render(self.screen.dims.0 - 1).join("\n");
-                self.line(i, rendered);
+                let rows = if a.streaming.is_empty() {
+                    a.card.render(w)
+                } else {
+                    a.streaming.finish(Some(&s), w)
+                };
+                if !rows.is_empty() {
+                    self.line(i, rows.join("\n"));
+                }
             }
             Notice::Image(image) => self.show_image(i, image),
             Notice::Info(s) => self.line(i, format!(" {AMBER}{}", clean(&s))),
@@ -473,6 +475,13 @@ impl App {
                 self.line(i, format!(" {FAINT}╰─ {color}{line}"));
             }
             Notice::Stats(u) => {
+                // Retain visible partial text if the request was interrupted.
+                if !a.streaming.is_empty() {
+                    let rows = a.streaming.finish(None, self.screen.dims.0 - 1);
+                    if !rows.is_empty() {
+                        self.line(i, rows.join("\n"));
+                    }
+                }
                 let mut label = u.line();
                 if label.len() >= self.screen.dims.0
                     && let Some(i) = label.find(" in ").or_else(|| label.find("tokens n/a"))
@@ -495,7 +504,7 @@ impl App {
                 a.confirm = None;
                 a.status.clear();
                 a.stop = None;
-                a.streaming.clear();
+                a.streaming = Stream::default();
                 a.failed = error.is_some();
                 if let Some(e) = error {
                     self.line(i, format!(" {ROSE}tny: {}", clean(&e)));

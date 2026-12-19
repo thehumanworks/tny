@@ -27,7 +27,8 @@ pub fn size() -> (usize, usize) {
 #[derive(Default)]
 pub struct Screen {
     height: usize,
-    cursor: usize,
+    above: Vec<usize>,
+    column: usize,
     pub output: String,
     pub light: bool,
     pub dims: (usize, usize),
@@ -38,9 +39,16 @@ impl Screen {
         if self.height == 0 {
             return Ok(());
         }
-        let n = self.height.min(self.dims.1);
-        if self.cursor > 0 {
-            write!(w, "\x1b[{}A", self.cursor.min(n.saturating_sub(1)))?;
+        // Terminals reflow the old transient lines before sending SIGWINCH.
+        let (width, height) = self.dims;
+        let up = self
+            .above
+            .iter()
+            .map(|n| n.div_ceil(width).max(1))
+            .sum::<usize>()
+            + self.column / width;
+        if up > 0 {
+            write!(w, "\x1b[{}A", up.min(height.saturating_sub(1)))?;
         }
         // Clear only the transient rows. Avoid ED at 1,1, which can enter tmux history.
         write!(w, "\r\x1b[2K\x1b[C\x1b[J\r")
@@ -58,7 +66,8 @@ impl Screen {
         write!(w, "\r\x1b[?7h{}{}", CLEAR, self.output)?;
         self.output.clear();
         self.height = 0;
-        self.cursor = 0;
+        self.above.clear();
+        self.column = 0;
         w.flush()
     }
 
@@ -80,7 +89,10 @@ impl Screen {
             write!(w, "\r\x1b[2K{row}{CLEAR}")?;
         }
         self.height = rows.len();
-        self.cursor = cursor;
+        self.above.clear();
+        self.above
+            .extend(rows.iter().take(cursor).map(|s| cells(s).min(width)));
+        self.column = col.min(width - 1);
         let back = self.height.saturating_sub(cursor + 1);
         if back > 0 {
             write!(w, "\x1b[{back}A")?;
@@ -201,6 +213,15 @@ impl App {
             let m = &mut self.work[index].editor.menu;
             m.index = selected.min(m.items.len().saturating_sub(1));
         }
+        let agent = &mut self.work[index];
+        let mut tail = Vec::new();
+        if !agent.streaming.is_empty() {
+            let (rows, editable) = agent.streaming.frame(w - 1);
+            for row in rows {
+                self.screen.print(row);
+            }
+            tail = editable;
+        }
         let cfg = &self.work[index].cfg;
         let agent = &self.work[index];
         let e = &agent.editor;
@@ -259,11 +280,8 @@ impl App {
             footer = "↑↓ choose · ←→ adjust · enter draft · esc close".into();
         } else if agent.busy() && e.menu.kind != Kind::Agent {
             let spinner = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"][self.frame % 10];
-            if !agent.streaming.is_empty() {
-                let stream = agent.live.render(w - 1);
-                let start = stream.len().saturating_sub(budget.saturating_sub(1).min(9));
-                rows.extend(stream.into_iter().skip(start));
-            }
+            let start = tail.len().saturating_sub(budget.saturating_sub(1));
+            rows.extend(tail.into_iter().skip(start));
             if budget > 0 {
                 rows.push(format!(
                     " {MINT}{spinner} {SOFT}{}{CLEAR}",

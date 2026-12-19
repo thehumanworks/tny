@@ -40,6 +40,7 @@ test: debug
 	python3 tests/programmable.py $(BIN)
 	python3 tests/kitty.py $(BIN)
 	python3 tests/workspace.py $(BIN)
+	python3 tests/streaming.py $(BIN)
 test-ssh: debug
 	python3 tests/workspace.py $(BIN) --ssh
 	python3 tests/kitty.py $(BIN) --ssh
