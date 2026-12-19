@@ -8,6 +8,24 @@ pub const GUIDE: &str = r#"When a comparison, decision or changing values are cl
 ~~~
 Choice values are plain draft replies, never commands. Keep ordinary answers in prose."#;
 
+// Models sometimes use the same quoted values for a label and its numeric series.
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(try_from = "serde_json::Value")]
+struct Measure(f64);
+
+impl TryFrom<serde_json::Value> for Measure {
+    type Error = &'static str;
+
+    fn try_from(value: serde_json::Value) -> Result<Self, Self::Error> {
+        value
+            .as_f64()
+            .or_else(|| value.as_str()?.parse().ok())
+            .filter(|n| n.is_finite())
+            .map(Self)
+            .ok_or("expected a finite number")
+    }
+}
+
 #[derive(Debug, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 struct Card {
@@ -15,9 +33,9 @@ struct Card {
     title: String,
     text: String,
     metrics: Vec<(String, String)>,
-    trend: Vec<f64>,
-    bars: Vec<(String, f64)>,
-    progress: Option<f64>,
+    trend: Vec<Measure>,
+    bars: Vec<(String, Measure)>,
+    progress: Option<Measure>,
     table: Vec<Vec<String>>,
     slider: Option<Slider>,
     choices: Vec<(String, String)>,
@@ -82,9 +100,9 @@ fn bar(p: f64, width: usize) -> String {
     )
 }
 
-fn spark(seq: &[f64], width: usize) -> String {
-    let low = seq.iter().copied().fold(f64::INFINITY, f64::min);
-    let high = seq.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+fn spark(seq: &[Measure], width: usize) -> String {
+    let low = seq.iter().map(|n| n.0).fold(f64::INFINITY, f64::min);
+    let high = seq.iter().map(|n| n.0).fold(f64::NEG_INFINITY, f64::max);
     let n = seq.len().min(width);
     (0..n)
         .map(|i| {
@@ -92,7 +110,7 @@ fn spark(seq: &[f64], width: usize) -> String {
             let level = if low == high {
                 3
             } else {
-                (7. * ((seq[j] - low) / (high - low))).round() as usize
+                (7. * ((seq[j].0 - low) / (high - low))).round() as usize
             };
             ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'][level.min(7)]
         })
@@ -134,15 +152,19 @@ fn render_card(
         if !c.trend.is_empty() {
             line(format!("{LILAC}{}", spark(&c.trend, inner)));
         }
-        if let Some(n) = c.progress {
+        if let Some(Measure(n)) = c.progress {
             let p = n.clamp(0., 100.);
             line(format!("{} {MINT}{p:>3.0}%", bar(p / 100., inner - 5)));
         }
-        let max = c.bars.iter().map(|(_, n)| n.abs()).fold(0f64, f64::max);
+        let max = c
+            .bars
+            .iter()
+            .map(|(_, Measure(n))| n.abs())
+            .fold(0f64, f64::max);
         let value_width = c
             .bars
             .iter()
-            .map(|(_, n)| n.to_string().len())
+            .map(|(_, Measure(n))| n.to_string().len())
             .max()
             .unwrap_or(0)
             .min((inner / 3).min(12));
@@ -153,7 +175,7 @@ fn render_card(
             .max()
             .unwrap_or(0)
             .min((inner / 3).min(18));
-        for (name, n) in &c.bars {
+        for (name, Measure(n)) in &c.bars {
             let label = pad(name, w);
             let num = clip(&n.to_string(), value_width);
             line(format!(
@@ -402,6 +424,32 @@ mod tests {
         assert_eq!(ui.action(Action::Accept).unwrap(), "Continue (Jobs = 3)");
         assert!(ui.render(60).join("\n").contains("After"));
     }
+    #[test]
+    fn quoted_chart_values_keep_the_controls_usable() {
+        let mut ui = Canvas::default();
+        let chart = r#"~~~tny-ui
+{"id":"latency","title":"Latency on 50k files","metrics":[["Cold","37.96 ms"],["Cached median","0.09 ms"]],"bars":[["Cold","37.96"],["Cached median","0.09"],["Cached p95",0.12]],"progress":"100","trend":["3",2,1],"slider":{"name":"Workers","min":1,"max":6,"value":3},"choices":[["Rerun","Rerun test"]]}
+~~~"#;
+        ui.update(chart, true);
+        let view = ui.render(72).join("\n");
+        assert!(view.contains("╭─") && view.contains("100%") && view.contains("█▅▁"));
+        assert_eq!(ui.controls(), 2);
+        ui.focus();
+        ui.action(Action::Right);
+        ui.action(Action::Next);
+        assert_eq!(
+            ui.action(Action::Accept).as_deref(),
+            Some("Rerun test (Workers = 4)")
+        );
+        for invalid in ["NaN", "inf", "1e9999", "37.96 ms", ""] {
+            ui.update(
+                &chart.replace(r#""37.96""#, &format!("\"{invalid}\"")),
+                true,
+            );
+            assert_eq!(ui.controls(), 0);
+        }
+    }
+
     #[test]
     fn unfinished_widgets_stay_hidden_and_invalid_data_falls_back_to_text() {
         let mut ui = Canvas::default();

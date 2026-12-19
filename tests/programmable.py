@@ -765,7 +765,7 @@ def test_cards():
                 "title": "Jobs",
                 "slider": {"name": "Count", "min": 1, "max": 8, "value": 2},
                 "choices": [["Run", "!touch forbidden"]],
-                "bars": [["Build", 43], ["Test", 52]],
+                "bars": [["Build", "37.96"], ["Test", 52]],
             }
             answer(h, "~~~tny-ui\n" + json.dumps(card) + "\n~~~")
         else:
@@ -783,6 +783,7 @@ def test_cards():
             + base64.b64encode(PNG).decode()
             + "\x1b[201~show\r"
         )
+        t.expect("37.96")
         t.expect("Count  ‹ 2 ›")
         t.expect("ctrl-g card")
         t.send("\x07\x1b[C\t\r")
