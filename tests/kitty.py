@@ -145,7 +145,15 @@ with service(fixture) as (root, env), contextlib.ExitStack() as stack:
                 if "--fullscreen" in args:
                     assert b"\033[?1000l\033[?1006l" in restored
                 assert proc.wait(timeout=5) == 0
-                assert mode == termios.tcgetattr(slave)
+                # Darwin sets PENDIN when canonical input resumes. Exercise the
+                # next shell line to settle it, then compare every tty setting.
+                os.write(master, b"back")
+                assert not select.select([slave], [], [], 0.02)[0]
+                os.write(master, b"\r")
+                assert select.select([slave], [], [], 2)[0]
+                assert os.read(slave, 64) == b"back\n"
+                after = termios.tcgetattr(slave)
+                assert mode == after, (mode, after)
             finally:
                 if proc.poll() is None:
                     proc.kill()
