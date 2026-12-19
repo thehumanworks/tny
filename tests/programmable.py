@@ -501,6 +501,61 @@ def test_voice_disconnect():
     print("ok  voice disconnect releases a still-open PCM reader")
 
 
+def test_voice_devices():
+    # Only synthetic devices are visible to SoX, even on a workstation with a mic.
+    samples = struct.pack("<h", 735) * 3000
+
+    def fixture(h):
+        ws = Realtime(h)
+        ws.receive("session.update")
+        ws.send("session.updated")
+        frame = ws.receive("input_audio_buffer.append")
+        assert 0 < len(base64.b64decode(frame["audio"])) <= 960
+        ws.send("response.created")
+        ws.send(
+            "response.output_audio.delta",
+            item_id="tts",
+            content_index=0,
+            delta=base64.b64encode(samples).decode(),
+        )
+        ws.send("response.output_audio_transcript.done", transcript="virtual playback")
+        ws.send(
+            "response.done",
+            response={
+                "status": "completed",
+                "usage": {"input_tokens": 19, "output_tokens": 7},
+            },
+        )
+        h.wfile.write(b"\x88\x02\x03\xe8")
+        # Drain virtual microphone frames already in flight before disconnect.
+        h.connection.settimeout(2)
+        try:
+            while h.rfile.read(4096):
+                pass
+        except (ConnectionError, TimeoutError):
+            pass
+
+    with service(fixture) as (root, env):
+        config = root / "virtual.conf"
+        config.write_text("""
+pcm.tny {
+  type asym
+  capture.pcm { type null }
+  playback.pcm {
+    type file
+    slave.pcm { type null }
+    file "playback.raw"
+    format "raw"
+  }
+}
+""")
+        env.update(AUDIODRIVER="alsa", AUDIODEV="tny", ALSA_CONFIG_PATH=str(config))
+        r = cli(root, env, "voice", "--ephemeral")
+        assert b"virtual playback" in r.stderr and b"19 in 7 out" in r.stderr
+        assert samples in (root / "playback.raw").read_bytes()
+    print("ok  SoX capture and playback through virtual ALSA devices")
+
+
 def test_voice(manual=False):
     audio = b"\x32\x00" * 24000
     spoken = b"\x07\x00" * 1200
@@ -750,5 +805,7 @@ if __name__ == "__main__":
     test_media()
     test_voice()
     test_voice(manual=True)
+    if sys.platform == "linux":
+        test_voice_devices()
     test_peers()
     test_cards()
