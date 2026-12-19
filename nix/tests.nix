@@ -3,5 +3,5 @@ tny.overrideAttrs (old: {
   pname = "tny-tested";
   doCheck = true;
   nativeCheckInputs = [ nodejs ast-grep tlaplus18 ] ++ lib.optional stdenv.hostPlatform.isLinux util-linux;
-  checkTarget = "test lint-ast verify-completion";
+  checkTarget = "test-classic lint-ast verify-completion";
 })

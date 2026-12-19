@@ -21,3 +21,5 @@ auth-token
 
 __pycache__/
 *.pyc
+
+/target/

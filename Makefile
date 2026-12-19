@@ -31,10 +31,17 @@ LDLIBS += -ldl
 GC = -Wl,--gc-sections
 endif
 CORE := $(addprefix $(BUILD)/obj/,host.o yyjson.o workspace.o session.o message.o provider.o turn.o)
-BIN := $(BUILD)/tny
-.PHONY: all clean
-all: $(BIN)
+BIN := $(BUILD)/classic/tny
+RUST_BIN := target/debug/tny
+.PHONY: all clean classic rust rust-check rust-test rust-lint verify-dispatch test-classic install-classic
+all: rust
+rust:
+	cargo build --release --locked -p tny
+	install -d $(BUILD)
+	install -m755 target/release/tny $(BUILD)/tny
+classic: $(BIN)
 $(BIN): $(CORE) $(addprefix $(BUILD)/obj/,main.o composer.o models.o tui.o signin.o oauth.o)
+	@mkdir -p $(@D)
 	$(CXX) $(LDFLAGS) $(EXEFLAGS) $(GC) -o $@ $(filter %.o %.cpp,$^) $(LDLIBS) $(CRYPTO_FLAGS) -lcrypto
 	$(STRIP) $@
 $(BUILD)/obj:
@@ -73,11 +80,12 @@ $(BUILD)/client: tests/client.c $(LIB)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) $(EXEFLAGS) $(RPATH) -o $@ $< $(LIB)
 
 .PHONY: test quality format size
-test: $(BIN) $(BUILD)/core $(CONSUMERS) $(BUILD)/cpp-client $(BUILD)/client
+test: test-classic rust-test
+test-classic: $(BIN) $(BUILD)/core $(CONSUMERS) $(BUILD)/cpp-client $(BUILD)/client
 	$(BUILD)/core
 	@for exe in $(CONSUMERS) $(BUILD)/cpp-client; do $$exe "$(CURDIR)" http://127.0.0.1:1/v1 || exit $$?; done
-	node tests/harness.mjs $(BUILD)
-	SHELL=$(HOST_SHELL) node tests/signin.mjs $(BUILD)
+	TNY_BINARY=$(BIN) node tests/harness.mjs $(BUILD)
+	SHELL=$(HOST_SHELL) node tests/signin.mjs $(dir $(BIN))
 quality: test lint analyze
 TIDY = clang-tidy --quiet --warnings-as-errors='*' --header-filter='src/.*' \
 	--checks='-*,clang-analyzer-core.*,clang-analyzer-unix.*,clang-analyzer-cplusplus.*,bugprone-use-after-move,bugprone-dangling-handle'
@@ -87,17 +95,20 @@ analyze:
 	$(TIDY) $(SRC)/*.cpp -- -std=c++20 $(CPPFLAGS) $(if $(OPENSSL_PREFIX),-I$(OPENSSL_PREFIX)/include)
 lint: lint-ast
 	clang-format --dry-run --Werror $(SRC)/* tests/core.cpp tests/client.c tests/formal/*.c
-	ruff check tests
-	ruff format --check tests
-	shellcheck .githooks/pre-commit
+	ruff check tests nix/notices.py
+	ruff format --check tests nix/notices.py
+	shellcheck .githooks/pre-commit tests/formal/dispatch.sh
 	actionlint
 format:
 	clang-format -i $(SRC)/* tests/core.cpp tests/client.c tests/formal/*.c
-size: $(BIN)
-	wc -c $(BIN)
+size: rust
+	wc -c $(BUILD)/tny
 
 .PHONY: install install-lib leaks
-install: $(BIN)
+install: rust
+	install -d $(DESTDIR)$(PREFIX)/bin
+	install -m755 $(BUILD)/tny $(DESTDIR)$(PREFIX)/bin/tny
+install-classic: $(BIN)
 	install -d $(DESTDIR)$(PREFIX)/bin
 	install -m755 $< $(DESTDIR)$(PREFIX)/bin/tny
 install-lib: $(LIB)
@@ -111,16 +122,16 @@ endif
 
 SANITIZE = ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 $(MAKE) BUILD=build-san STRIP=: OPT="-O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined" LDFLAGS="-fsanitize=address,undefined" EXEFLAGS="-no-pie"
 .PHONY: lint lint-ast verify-completion test-composer test-ssh-loopback test-workspace
-.PHONY: test-intent bench-composer leaks-workspace valgrind pre-commit hooks
+.PHONY: test-intent test-media test-rex bench-composer bench-classic leaks-workspace valgrind rust-valgrind pre-commit hooks
 leaks:
-	$(SANITIZE) test
+	$(SANITIZE) test-classic
 # Both targets use build-san. Serialize their recursive makes when requested together.
 leaks-workspace: $(filter leaks,$(MAKECMDGOALS))
 	$(SANITIZE) test-composer test-ssh-loopback
 
 lint-ast:
 	ast-grep test --skip-snapshot-tests
-	ast-grep scan src
+	ast-grep scan src $(wildcard crates)
 
 verify-completion:
 	@set -eu; dir=$$(mktemp -d); trap 'rm -rf "$$dir"' EXIT; \
@@ -135,12 +146,40 @@ test-ssh-loopback: $(BIN)
 	python3 tests/workspace.py $(BIN) --ssh
 test-workspace: lint verify-completion test-composer test-ssh-loopback
 
-bench-composer: $(BIN)
+bench-composer: rust
+	python3 tests/bench/composer.py $(BUILD)/tny
+bench-classic: $(BIN)
 	python3 tests/bench/composer.py $(BIN)
 
 # Opt in explicitly. Uses a real API key and incurs charges.
-test-intent: $(BIN)
-	python3 tests/live_intent.py $(BIN)
+test-intent:
+	cargo build --locked -p tny
+	python3 tests/live_intent.py $(RUST_BIN)
+test-media:
+	cargo build --locked -p tny
+	python3 tests/live_media.py $(RUST_BIN)
+
+test-rex:
+	cargo build --locked -p tny
+	python3 tests/rex.py $(RUST_BIN)
+
+rust-lint:
+	cargo fmt --all --check
+	cargo clippy --workspace --locked --all-targets -- -D warnings
+rust-test:
+	cargo test --locked --workspace
+	cargo build --locked -p tny
+	node tests/harness.mjs target/debug --rust
+	SHELL=$(HOST_SHELL) node tests/signin.mjs target/debug
+	python3 tests/programmable.py $(RUST_BIN)
+	python3 tests/kitty.py $(RUST_BIN)
+verify-dispatch:
+	sh tests/formal/dispatch.sh
+rust-check: rust-lint verify-dispatch rust-test $(BIN)
+	python3 tests/upgrade.py $(RUST_BIN) $(BIN)
+	python3 tests/workspace.py $(RUST_BIN)
+	python3 tests/workspace.py $(RUST_BIN) --ssh
+	python3 tests/kitty.py $(RUST_BIN) --ssh
 
 MEMCHECK := valgrind --quiet --leak-check=full --errors-for-leak-kinds=definite,indirect,possible --error-exitcode=98
 valgrind: $(BIN) $(BUILD)/core
@@ -148,7 +187,11 @@ valgrind: $(BIN) $(BUILD)/core
 	@set -eu; dir=$$(mktemp -d); trap 'cat "$$dir"/*.log 2>/dev/null || :; rm -rf "$$dir"' EXIT; \
 		TNY_MEMCHECK="$(MEMCHECK) --log-file=$$dir/%p.log" python3 tests/workspace.py $(BIN)
 
-pre-commit: lint verify-completion test-composer
+rust-valgrind:
+	cargo build --locked -p tny
+	TNY_MEMCHECK="$(MEMCHECK)" python3 tests/programmable.py $(RUST_BIN) --controller
+
+pre-commit: lint verify-completion test-composer rust-lint verify-dispatch rust-test
 hooks:
 	@path=$$(git config --get core.hooksPath || true); \
 		case "$$path" in ''|.githooks) git config --local core.hooksPath .githooks ;; \

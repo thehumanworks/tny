@@ -1,0 +1,599 @@
+"""Run the installed binary against independent protocol peers."""
+
+import base64
+import contextlib
+import hashlib
+import json
+import os
+import pathlib
+import shlex
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from terminal import terminal
+
+BIN = pathlib.Path(sys.argv[1]).resolve()
+PNG = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+)
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args):
+        pass
+
+    def reply(self, value, mime="application/json"):
+        data = value if isinstance(value, bytes) else json.dumps(value).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def events(self, *events):
+        data = b"".join(
+            (
+                ("event: " + event["type"] + "\r\n" if "type" in event else "")
+                + "data: "
+                + json.dumps(event, ensure_ascii=False)
+                + "\r\n\r\n"
+            ).encode()
+            for event in events
+        )
+        self.reply(data, "text/event-stream")
+
+    def do_GET(self):
+        try:
+            self.server.handle_fixture(self)
+        except (
+            AssertionError,
+            ValueError,
+            OSError,
+            KeyError,
+            IndexError,
+            TypeError,
+        ) as exc:
+            self.server.errors.append(exc)
+            self.close_connection = True
+
+    do_POST = do_GET
+    do_DELETE = do_GET
+
+    def body(self):
+        return json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+
+
+@contextlib.contextmanager
+def service(handler):
+    with (
+        tempfile.TemporaryDirectory() as path,
+        ThreadingHTTPServer(("127.0.0.1", 0), Handler) as srv,
+    ):
+        root = pathlib.Path(path)
+        srv.handle_fixture = handler
+        srv.errors = []
+        base = f"http://127.0.0.1:{srv.server_port}"
+        env = {
+            "PATH": os.environ["PATH"],
+            "HOME": path,
+            "LANG": "C.UTF-8",
+            "TERM": "xterm-256color",
+            "OPENAI_BASE_URL": base + "/v1",
+            "OPENAI_API_KEY": "test-openai",
+            "ANTHROPIC_BASE_URL": base,
+            "ANTHROPIC_API_KEY": "test-claude",
+        }
+        thread = threading.Thread(
+            target=srv.serve_forever, kwargs={"poll_interval": 0.02}
+        )
+        thread.start()
+        try:
+            yield root, env
+        finally:
+            srv.shutdown()
+            thread.join()
+            if srv.errors:
+                raise srv.errors[0]
+
+
+def cli(root, env, *args, data=b"", status=0):
+    check = shlex.split(os.environ.get("TNY_MEMCHECK", ""))
+    r = subprocess.run(
+        [*check, BIN, *args],
+        env=env,
+        cwd=root,
+        input=data,
+        capture_output=True,
+        timeout=120 if check else 15,
+        check=False,
+    )
+    assert r.returncode == status, (r.returncode, r.stdout[:150], r.stderr[:500])
+    return r
+
+
+def ask(root, env, *args):
+    return json.loads(cli(root, env, "ask", "--json", *args).stdout)
+
+
+def answer(h, text):
+    h.reply(
+        {
+            "status": "completed",
+            "output": [
+                {"type": "message", "content": [{"type": "output_text", "text": text}]}
+            ],
+        }
+    )
+
+
+def call(h, command, tag="terminal_1"):
+    h.reply(
+        {
+            "status": "completed",
+            "output": [
+                {
+                    "type": "function_call",
+                    "call_id": tag,
+                    "name": "terminal",
+                    "arguments": json.dumps({"command": command}),
+                }
+            ],
+        }
+    )
+
+
+def test_controller():
+    code = """
+return function(e)
+  if e.kind == "start" and e.text == "health" then
+    return {run={"printf left; touch ready; while ! test -f other; do sleep 0.01; done",
+                 "printf right; touch other; while ! test -f ready; do sleep 0.01; done"},parallel=true}
+  elseif e.kind == "start" and e.text == "fault" then
+    error("runtime failure")
+  elseif #e.commands > 0 then
+    return {run=e.commands}
+  elseif e.kind == "results" then
+    return {answer="changed: " .. table.concat(e.outputs," | ")}
+  elseif e.kind == "reply" then
+    return {answer=e.text}
+  end
+  return {infer=true}
+end"""
+    seen = []
+
+    def fixture(h):
+        assert h.path == "/v1/responses"
+        req = h.body()
+        assert [x["name"] for x in req["tools"]] == ["terminal"]
+        seen.append(req)
+        if len(seen) == 1:
+            call(h, "tny harness show")
+        elif len(seen) == 2:
+            assert "return function(e)" in req["input"][-2]["output"]
+            call(h, "tny harness apply <<'LUA'\n" + code + "\nLUA", "terminal_2")
+        else:
+            answer(h, "default again")
+
+    with service(fixture) as (root, env):
+        installed = ask(root, env, "teach yourself")
+        sid = installed["session_id"]
+        assert "changed: exit: 0\ninstalled" in installed["output"]
+        command = ["--resume", sid]
+        r = ask(root, env, *command, "health")
+        assert len(seen) == 2 and r["usage"]["requests"] == 0
+        assert r["output"] == "changed: exit: 0\nleft | exit: 0\nright"
+        assert len(r["tool_calls"]) == 2
+        bad = root / "bad.lua"
+        bad.write_text("return function() while true do end end")
+        cli(root, env, "ask", *command, "--harness", bad, "health", status=1)
+        assert "changed" in ask(root, env, *command, "health")["output"]
+        assert ask(root, env, *command, "fault")["output"] == "default again"
+        assert ask(root, env, *command, "health")["output"] == "default again"
+        assert len(seen) == 4
+        assert "changed" not in str(ask(root, env, "unrelated session"))
+    print(
+        "ok  live controller install, parallel dependencies, resume, validation, fallback, isolation"
+    )
+
+
+def test_messages():
+    rounds = []
+
+    def fixture(h):
+        assert h.path == "/v1/messages"
+        assert h.headers["Authorization"] == "Bearer test-claude" and h.headers.get(
+            "anthropic-version"
+        )
+        req = h.body()
+        rounds.append(req)
+        assert req["stream"] and req["model"] == "claude-sonnet-4-6"
+        assert req["tools"][0]["input_schema"]["required"] == ["command"]
+        assert (
+            req["messages"][0]["content"][0]["source"]["data"]
+            == base64.b64encode(PNG).decode()
+        )
+        tool = len(rounds) == 1
+        if not tool:
+            block = req["messages"][-1]["content"][0]
+            assert (
+                block["type"] == "tool_result" and block["content"] == "exit: 0\nclaude"
+            )
+            assert block["tool_use_id"] == "toolu_test" and not block["is_error"]
+        start = {
+            "id": "msg_test",
+            "type": "message",
+            "role": "assistant",
+            "model": req["model"],
+            "content": [],
+            "stop_reason": None,
+            "stop_sequence": None,
+            "usage": {
+                "input_tokens": 12,
+                "cache_read_input_tokens": 20,
+                "cache_creation_input_tokens": 8,
+                "output_tokens": 1,
+            },
+        }
+        block = (
+            {"type": "tool_use", "id": "toolu_test", "name": "terminal", "input": {}}
+            if tool
+            else {"type": "text", "text": ""}
+        )
+        delta = (
+            {
+                "type": "input_json_delta",
+                "partial_json": json.dumps({"command": "printf claude"}),
+            }
+            if tool
+            else {"type": "text_delta", "text": "ready 🍂"}
+        )
+        h.events(
+            {"type": "message_start", "message": start},
+            {"type": "content_block_start", "index": 0, "content_block": block},
+            {"type": "content_block_delta", "index": 0, "delta": delta},
+            {"type": "content_block_stop", "index": 0},
+            {
+                "type": "message_delta",
+                "delta": {
+                    "stop_reason": "tool_use" if tool else "end_turn",
+                    "stop_sequence": None,
+                },
+                "usage": {"output_tokens": 9},
+            },
+            {"type": "message_stop"},
+        )
+
+    with service(fixture) as (root, env):
+        (root / "pic.png").write_bytes(PNG)
+        r = ask(root, env, "--provider", "anthropic", "--attach", "pic.png", "inspect")
+        assert r["output"] == "ready 🍂" and len(rounds) == 2
+        u = r["usage"]
+        assert (
+            u["input_tokens"] == 80
+            and u["output_tokens"] == 18
+            and u["cache_hit_percent"] == 50
+        ), u
+    print("ok  Anthropic Rust SDK stream, image, tool exchange and cache accounting")
+
+
+def test_media():
+    paths = []
+
+    def fixture(h):
+        paths.append((h.command, h.path))
+        assert h.headers["Authorization"] == "Bearer test-openai"
+        if h.path == "/v1/files":
+            data = h.rfile.read(int(h.headers["Content-Length"]))
+            assert (
+                b"video/mp4" in data
+                and b"user_data" in data
+                and b"expires_after" in data
+            )
+            h.reply({"id": "file-42"})
+        elif h.command == "DELETE":
+            assert h.path == "/v1/files/file-42"
+            h.reply({"deleted": True})
+        elif len(paths) == 2:
+            req = h.body()
+            assert req["tools"] == [{"type": "video_read", "execution": "server"}]
+            video, audio, question = req["input"][0]["content"]
+            assert video == {
+                "type": "input_video_reference",
+                "execution": "server",
+                "file_id": "file-42",
+            }
+            assert audio["audio_url"].startswith("data:audio/wav;base64,")
+            assert question["text"] == "extract the number"
+            answer(h, json.dumps({"handoff": True, "text": "the number is 42"}))
+        elif len(paths) == 4:
+            req = h.body()
+            assert [t["name"] for t in req["tools"]] == ["terminal"]
+            assert "the number is 42" in str(req["input"]) and "file-42" not in str(req)
+            call(h, "echo 42 > report")
+        else:
+            assert h.body()["input"][-2]["output"] == "exit: 0\n"
+            answer(h, "saved")
+
+    with service(fixture) as (root, env):
+        (root / "clip.mp4").write_bytes(b"mock video")
+        (root / "clip.wav").write_bytes(b"mock audio")
+        r = ask(
+            root,
+            env,
+            "--attach",
+            "clip.mp4",
+            "--attach",
+            "clip.wav",
+            "extract the number",
+        )
+        assert r["output"] == "saved" and (root / "report").read_text() == "42\n"
+        assert paths[2] == ("DELETE", "/v1/files/file-42")
+        assert r["usage"]["requests"] == 3
+    print("ok  native video/audio, automatic upload cleanup and workspace handoff")
+
+
+class Realtime:
+    def __init__(self, h):
+        self.h = h
+        assert h.headers["Authorization"] == "Bearer test-openai"
+        assert h.path == "/v1/realtime?model=gpt-realtime-2.1"
+        key = h.headers["sec-websocket-key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+        h.send_response(101)
+        h.send_header("Connection", "Upgrade")
+        h.send_header("Upgrade", "websocket")
+        h.send_header(
+            "Sec-WebSocket-Accept",
+            base64.b64encode(hashlib.sha1(key.encode()).digest()).decode(),
+        )
+        h.end_headers()
+        h.close_connection = True
+
+    def send(self, kind, **payload):
+        body = json.dumps({"type": kind, **payload}).encode()
+        n = len(body)
+        header = (
+            bytes([129, n]) if n < 126 else bytes([129, 126]) + struct.pack(">H", n)
+        )
+        self.h.wfile.write(header + body)
+
+    def receive(self, kind):
+        read = self.h.rfile.read
+        while True:
+            op, length = read(2)
+            assert op == 129 and length & 128
+            n = length & 127
+            if n == 126:
+                n = struct.unpack(">H", read(2))[0]
+            if n == 127:
+                n = struct.unpack(">Q", read(8))[0]
+            key = read(4)
+            body = json.loads(bytes(v ^ key[i % 4] for i, v in enumerate(read(n))))
+            if body["type"] == kind:
+                return body
+            assert body["type"] == "input_audio_buffer.append", body["type"]
+
+
+def test_voice():
+    audio = b"\x32\x00" * 24000
+    spoken = b"\x07\x00" * 1200
+    truncate = []
+    complete = threading.Event()
+
+    def fixture(h):
+        if h.path == "/v1/responses":
+            req = h.body()
+            clip, question = req["input"][0]["content"]
+            assert question["text"] == "summarize the sound"
+            assert clip["format"] == {"type": "audio/pcm", "sample_rate": 24000}
+            assert base64.b64decode(clip["audio_url"].split(",")[1]) == audio[:960]
+            answer(h, "agent result")
+            return
+        ws = Realtime(h)
+        session = ws.receive("session.update")["session"]
+        assert session["audio"]["input"]["format"]["rate"] == 24000
+        assert session["tools"][0]["name"] == "ask_agent"
+        ws.send("session.updated")
+        chunk = ws.receive("input_audio_buffer.append")
+        assert base64.b64decode(chunk["audio"]) == audio[:960]
+        ws.send("response.created")
+        ws.send(
+            "response.output_audio.delta",
+            item_id="first",
+            content_index=0,
+            delta=base64.b64encode(b"\0" * 34000).decode(),
+        )
+        ws.send("input_audio_buffer.speech_started", audio_start_ms=0)
+        rec = ws.receive("conversation.item.truncate")
+        assert rec["item_id"] == "first" and rec["audio_end_ms"] < 700
+        truncate.append(rec)
+        ws.send("response.done", response={"status": "cancelled"})
+        ws.send("input_audio_buffer.speech_stopped", audio_end_ms=20)
+        ws.send(
+            "conversation.item.input_audio_transcription.completed",
+            transcript="Please inspect that",
+        )
+        ws.send("response.created")
+        ws.send(
+            "response.done",
+            response={
+                "status": "completed",
+                "output": [
+                    {
+                        "type": "function_call",
+                        "name": "ask_agent",
+                        "arguments": json.dumps(
+                            {"question": "summarize the sound", "include_audio": True}
+                        ),
+                        "call_id": "voice_1",
+                    }
+                ],
+            },
+        )
+        reply = ws.receive("conversation.item.create")["item"]
+        assert reply == {
+            "type": "function_call_output",
+            "call_id": "voice_1",
+            "output": "agent result",
+        }
+        ws.receive("response.create")
+        ws.send("response.created")
+        ws.send(
+            "response.output_audio.delta",
+            item_id="first",
+            content_index=0,
+            delta=base64.b64encode(b"STALE").decode(),
+        )
+        ws.send(
+            "response.output_audio.delta",
+            item_id="second",
+            content_index=0,
+            delta=base64.b64encode(spoken).decode(),
+        )
+        ws.send("response.output_audio_transcript.done", transcript="I heard it")
+        ws.send(
+            "response.done",
+            response={
+                "status": "completed",
+                "usage": {
+                    "input_tokens": 200,
+                    "output_tokens": 23,
+                    "input_token_details": {"cached_tokens": 40},
+                },
+            },
+        )
+        complete.set()
+        h.wfile.write(b"\x88\x02\x03\xe8")
+
+    with service(fixture) as (root, env):
+        r = cli(root, env, "voice", "--pcm", data=audio)
+        assert truncate and complete.is_set()
+        assert (
+            r.stdout.endswith(spoken)
+            and len(r.stdout) < 34000
+            and b"STALE" not in r.stdout
+        )
+        assert b"Please inspect that" in r.stderr and b"I heard it" in r.stderr
+        assert b"200 in 23 out" in r.stderr
+    print(
+        "ok  realtime bidirectional PCM, interruption, stale playback suppression and Astra handoff"
+    )
+
+
+def test_peers():
+    started = threading.Event()
+    release = threading.Event()
+
+    def fixture(h):
+        req = h.body()
+        q = [m["content"] for m in req["input"] if m.get("role") == "user"][-1]
+        if q == "watch":
+            started.set()
+            assert release.wait(6)
+            answer(h, "background concluded")
+        elif q == "front":
+            assert not release.is_set()
+            answer(h, "foreground concluded")
+        elif q == "inbox":
+            outputs = [
+                m["output"]
+                for m in req["input"]
+                if m.get("type") == "function_call_output"
+            ]
+            if not outputs:
+                call(h, "tny peer inbox")
+            else:
+                assert "new note" in outputs[-1]
+                answer(h, "note received")
+        else:
+            assert q.startswith("send ")
+            if not any(m.get("type") == "function_call_output" for m in req["input"]):
+                call(h, f"tny peer send {q[5:]} 'new note'")
+            else:
+                answer(h, "note sent")
+
+    with service(fixture) as (root, env):
+        with terminal(BIN, root, env, cols=106, rows=24) as t:
+            t.send("/spawn watch\r")
+            assert started.wait(4)
+            t.send("front\r")
+            t.expect("foreground concluded")
+            assert "background concluded" not in t.screen()
+            t.send("draft retained\x0e")
+            release.set()
+            t.expect("background concluded")
+            t.send("\x10")
+            t.expect("draft retained")
+        sessions = json.loads(cli(root, env, "sessions", "--json").stdout)
+        assert len(sessions) == 2
+        assert (
+            ask(root, env, "--resume", sessions[0], "send " + sessions[1])["output"]
+            == "note sent"
+        )
+        assert (
+            ask(root, env, "--resume", sessions[1], "inbox")["output"]
+            == "note received"
+        )
+    print("ok  concurrent sessions, drafts, background delivery and opt-in peer mail")
+
+
+def test_cards():
+    requests = []
+
+    def fixture(h):
+        req = h.body()
+        requests.append(req)
+        if len(requests) == 1:
+            img, user = req["input"][0]["content"]
+            assert (
+                img["image_url"].endswith(base64.b64encode(PNG).decode())
+                and user["text"] == "show"
+            )
+            card = {
+                "id": "build",
+                "title": "Jobs",
+                "slider": {"name": "Count", "min": 1, "max": 8, "value": 2},
+                "choices": [["Run", "!touch forbidden"]],
+                "bars": [["Build", 43], ["Test", 52]],
+            }
+            answer(h, "~~~tny-ui\n" + json.dumps(card) + "\n~~~")
+        else:
+            assert [m["content"] for m in req["input"] if m.get("role") == "user"][
+                -1
+            ] == "!touch forbidden (Count = 3)"
+            answer(h, "received as text")
+
+    with (
+        service(fixture) as (root, env),
+        terminal(BIN, root, env, cols=90, rows=24) as t,
+    ):
+        t.send(
+            "\x1b[200~data:image/png;base64,"
+            + base64.b64encode(PNG).decode()
+            + "\x1b[201~show\r"
+        )
+        t.expect("Count  ‹ 2 ›")
+        t.expect("ctrl-g card")
+        t.send("\x07\x1b[C\t\r")
+        t.expect("!touch forbidden (Count = 3)")
+        assert len(requests) == 1 and not (root / "forbidden").exists()
+        t.send("\r")
+        t.expect("received as text")
+        assert not (root / "forbidden").exists()
+    print("ok  image paste, interactive card and literal draft boundary")
+
+
+if __name__ == "__main__":
+    test_controller()
+    if "--controller" in sys.argv:
+        sys.exit(0)
+    test_messages()
+    test_media()
+    test_voice()
+    test_peers()
+    test_cards()

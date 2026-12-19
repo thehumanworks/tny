@@ -1,0 +1,579 @@
+use crate::{
+    controller,
+    effect::{Action, Phase},
+    store,
+};
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    collections::BTreeMap,
+    fs::{self, File},
+    io::{BufRead, BufReader, Read, Seek, Write},
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+pub fn id() -> Result<String> {
+    let mut bytes = [0; 8];
+    File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(format!("{:016x}", u64::from_le_bytes(bytes)))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Media {
+    pub name: String,
+    pub mime: String,
+    pub data: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct Call {
+    pub id: String,
+    pub command: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "role", rename_all = "snake_case")]
+pub enum Message {
+    User {
+        text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        media: Vec<Media>,
+    },
+    Assistant {
+        text: String,
+        calls: Vec<Call>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replay: Option<Value>,
+    },
+    Tool {
+        id: String,
+        text: String,
+        ok: bool,
+    },
+}
+
+impl Message {
+    pub fn text(&self) -> &str {
+        match self {
+            Self::User { text, .. } | Self::Assistant { text, .. } | Self::Tool { text, .. } => {
+                text
+            }
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+enum Record {
+    Message { message: Message },
+    Dispatch { id: String, command: String },
+    Interrupt { id: String, reason: String },
+    Install { source: String },
+    Import { messages: Vec<Message> },
+    Finish { usage: Value },
+    Focus { keep: Vec<usize>, note: String },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Info {
+    pub id: String,
+    pub workspace: String,
+    pub title: String,
+    pub updated: u64,
+}
+
+#[derive(Default)]
+struct State {
+    messages: Vec<Message>,
+    pending: BTreeMap<String, Phase>,
+    harness: Option<String>,
+    previous: Option<String>,
+    turns: usize,
+    keep: Vec<usize>,
+    note: Option<Message>,
+    last: Value,
+    transient: BTreeMap<String, String>,
+}
+
+impl State {
+    fn check(&self, record: &Record) -> Result<Option<Phase>> {
+        let (id, action) = match record {
+            Record::Message {
+                message: Message::Tool { id, .. },
+            } => (id, Action::Receive),
+            Record::Interrupt { id, .. } => (id, Action::Interrupt),
+            Record::Dispatch { id, .. } => (id, Action::Dispatch),
+            Record::Install { .. } | Record::Focus { .. } => return Ok(None),
+            _ => {
+                ensure!(self.pending.is_empty(), "terminal results still pending");
+                if let Record::Message {
+                    message: Message::Assistant { calls, .. },
+                } = record
+                {
+                    for (i, c) in calls.iter().enumerate() {
+                        ensure!(
+                            !c.id.is_empty() && !calls[..i].iter().any(|p| p.id == c.id),
+                            "invalid or duplicate call id"
+                        );
+                    }
+                }
+                return Ok(None);
+            }
+        };
+        Ok(Some(
+            self.pending
+                .get(id)
+                .context("unexpected terminal result")?
+                .next(action)?,
+        ))
+    }
+
+    fn apply(&mut self, record: Record, next: Option<Phase>) {
+        match record {
+            Record::Message { message } => {
+                match &message {
+                    Message::Assistant { calls, .. } => {
+                        for call in calls {
+                            self.pending.insert(call.id.clone(), Phase::Ready);
+                        }
+                    }
+                    Message::Tool { id, .. } => {
+                        self.pending.remove(id);
+                    }
+                    Message::User { .. } => self.turns += 1,
+                }
+                self.keep.push(self.messages.len());
+                self.messages.push(message);
+            }
+            Record::Dispatch { id, .. } => {
+                self.pending.insert(id, next.unwrap());
+            }
+            Record::Interrupt { id, reason } => {
+                self.pending.remove(&id);
+                let status = if next == Some(Phase::Unknown) {
+                    "outcome unknown, inspect before retry"
+                } else {
+                    "not started"
+                };
+                self.keep.push(self.messages.len());
+                self.messages.push(Message::Tool {
+                    id,
+                    ok: false,
+                    text: format!("{reason} ({status})"),
+                });
+            }
+            Record::Import { messages } => {
+                self.keep
+                    .extend(self.messages.len()..self.messages.len() + messages.len());
+                self.messages.extend(messages);
+            }
+            Record::Install { source } => {
+                self.previous = Some(
+                    self.harness
+                        .replace(source)
+                        .unwrap_or_else(|| controller::DEFAULT.into()),
+                );
+            }
+            Record::Finish { usage } => self.last = usage,
+            Record::Focus { keep, note } => {
+                self.keep = keep;
+                self.note = (!note.is_empty()).then_some(Message::Assistant {
+                    text: note,
+                    calls: vec![],
+                    replay: None,
+                });
+                self.last = Value::Null;
+            }
+        }
+    }
+}
+
+pub fn list(root: &Path, workspace: &str) -> Result<Vec<Info>> {
+    let mut items = Vec::new();
+    let path = root.join("runs");
+    if path.exists() {
+        for entry in fs::read_dir(path)? {
+            let path = entry?.path();
+            if let Some(s) = store::read(&path.join("session.json"))?
+                && let Ok(info) = serde_json::from_str::<Info>(&s)
+                && info.updated > 0
+                && info.workspace == workspace
+                && path.ends_with(&info.id)
+                && store::name(&info.id).is_ok()
+            {
+                items.push(info);
+            }
+        }
+    }
+    items.sort_by_key(|s| std::cmp::Reverse(s.updated));
+    Ok(items)
+}
+
+pub fn transcript(root: &Path, id: &str) -> Result<String> {
+    let file = File::open(
+        root.join("runs")
+            .join(store::name(id)?)
+            .join("events.jsonl"),
+    )?;
+    let mut reader = BufReader::new(file);
+    let mut buf = Vec::new();
+    let mut recent = String::new();
+    loop {
+        buf.clear();
+        if reader.read_until(b'\n', &mut buf)? == 0 || buf.last() != Some(&b'\n') {
+            break;
+        }
+        if let Record::Message { message } = serde_json::from_slice::<Record>(&buf)? {
+            let role = match message {
+                Message::User { .. } => "User",
+                Message::Assistant { .. } => "Assistant",
+                _ => continue,
+            };
+            let text = message
+                .text()
+                .split("\n\n<tny-context>")
+                .next()
+                .unwrap_or_default();
+            if !text.is_empty() {
+                recent.push_str(&format!("{role} · {text}\n"));
+                if recent.len() > 16000 {
+                    recent.drain(..recent.ceil_char_boundary(recent.len() - 16000));
+                }
+            }
+        }
+    }
+    Ok(recent)
+}
+
+// A dispatch is single-use. Only a successful durable journal append can mint it.
+pub struct Dispatch(String);
+impl Dispatch {
+    pub async fn shell(self, workspace: &crate::terminal::Workspace) -> crate::terminal::Output {
+        workspace
+            .run(&self.0, 1 << 20, std::time::Duration::from_secs(1800))
+            .await
+            .unwrap_or_else(crate::terminal::Output::failure)
+    }
+    pub fn control<T>(self, f: impl FnOnce(&str) -> T) -> T {
+        f(&self.0)
+    }
+}
+
+pub struct Session {
+    info: Info,
+    dir: PathBuf,
+    file: Option<File>,
+    state: State,
+    poisoned: bool,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        // A concurrent fork may briefly share the descriptor before exec.
+        if let Some(file) = &self.file {
+            let _ = file.unlock();
+        }
+    }
+}
+
+impl Session {
+    pub fn open(root: &Path, workspace: &str, id: &str, ephemeral: bool) -> Result<Self> {
+        let dir = root.join("runs").join(store::name(id)?);
+        let mut state = State::default();
+        let mut info = Info {
+            id: id.into(),
+            workspace: workspace.into(),
+            title: String::new(),
+            updated: 0,
+        };
+        let file = if ephemeral {
+            None
+        } else {
+            let path = dir.join("events.jsonl");
+            let mut file = store::private(&path)?;
+            file.try_lock().context("session busy in another agent")?;
+            if let Some(s) = store::read(&dir.join("session.json"))? {
+                info = serde_json::from_str(&s)?;
+                ensure!(
+                    info.id == id && info.workspace == workspace,
+                    "session belongs to another workspace"
+                );
+            } else {
+                ensure!(file.metadata()?.len() == 0, "session metadata missing");
+                store::publish(&dir.join("session.json"), serde_json::to_vec(&info)?)?;
+            }
+            let mut reader = BufReader::new(&mut file);
+            let mut bytes = Vec::new();
+            let mut valid = 0;
+            while reader.read_until(b'\n', &mut bytes)? != 0 {
+                if bytes.last() != Some(&b'\n') {
+                    reader.get_mut().set_len(valid)?;
+                    break;
+                }
+                let record = serde_json::from_slice(&bytes).context("invalid session journal")?;
+                let next = state.check(&record)?;
+                state.apply(record, next);
+                valid += bytes.len() as u64;
+                bytes.clear();
+            }
+            file.seek(std::io::SeekFrom::End(0))?;
+            Some(file)
+        };
+        let mut session = Self {
+            info,
+            dir,
+            state,
+            file,
+            poisoned: false,
+        };
+        session.recover()?;
+        Ok(session)
+    }
+
+    fn append(&mut self, record: Record) -> Result<()> {
+        ensure!(!self.poisoned, "journal write failed, reopen session");
+        let next = self.state.check(&record)?;
+        if let Some(file) = &mut self.file {
+            self.poisoned = true;
+            let mut bytes = serde_json::to_vec(&record)?;
+            bytes.push(b'\n');
+            file.write_all(&bytes)?;
+            file.sync_data()?;
+            self.poisoned = false;
+        }
+        self.state.apply(record, next);
+        Ok(())
+    }
+
+    pub fn preview(&mut self, text: String) -> Result<String> {
+        if text.len() <= 8192 {
+            return Ok(text);
+        }
+        let key = id()?;
+        let preview = format!(
+            "{}\n… {} bytes …\n{}\ntny context read @{key}",
+            &text[..text.floor_char_boundary(4032)],
+            text.len(),
+            &text[text.ceil_char_boundary(text.len() - 4032)..]
+        );
+        if self.saved() {
+            store::publish(&self.dir.join("blobs").join(key), text)?;
+        } else {
+            self.state.transient.insert(key, text);
+        }
+        Ok(preview)
+    }
+    pub fn blob(&self, key: &str) -> Result<String> {
+        let key = store::name(key)?;
+        let s = if self.saved() {
+            store::read(&self.dir.join("blobs").join(key))?
+        } else {
+            self.state.transient.get(key).cloned()
+        };
+        s.context("unknown output")
+    }
+    pub fn saved(&self) -> bool {
+        self.file.is_some()
+    }
+    pub fn id(&self) -> &str {
+        &self.info.id
+    }
+    pub fn messages(&self) -> &[Message] {
+        &self.state.messages
+    }
+    pub fn rename(&mut self, title: &str) -> Result<()> {
+        ensure!(!title.trim().is_empty(), "missing session title");
+        self.info.title = title.chars().take(80).collect();
+        if self.file.is_some() {
+            store::publish(
+                &self.dir.join("session.json"),
+                serde_json::to_vec(&self.info)?,
+            )?;
+        }
+        Ok(())
+    }
+    pub fn turns(&self) -> usize {
+        self.state.turns
+    }
+    pub fn message(&mut self, message: Message) -> Result<()> {
+        if let Message::User { text, .. } = &message {
+            if self.info.title.is_empty() {
+                self.info.title = text.lines().next().unwrap_or("").chars().take(80).collect();
+            }
+            self.info.updated = SystemTime::now().duration_since(UNIX_EPOCH)?.as_micros() as u64;
+            if self.file.is_some() {
+                store::publish(
+                    &self.dir.join("session.json"),
+                    serde_json::to_vec(&self.info)?,
+                )?;
+            }
+        }
+        self.append(Record::Message { message })
+    }
+
+    pub fn dispatch(&mut self, id: &str, command: &str) -> Result<Dispatch> {
+        self.append(Record::Dispatch {
+            id: id.into(),
+            command: command.into(),
+        })?;
+        Ok(Dispatch(command.into()))
+    }
+    pub fn interrupt(&mut self, id: &str, reason: &str) -> Result<()> {
+        self.append(Record::Interrupt {
+            id: id.into(),
+            reason: reason.into(),
+        })
+    }
+    pub fn finish(&mut self, usage: Value) -> Result<()> {
+        self.append(Record::Finish { usage })
+    }
+    pub fn recover(&mut self) -> Result<()> {
+        while let Some((id, _)) = self.state.pending.first_key_value() {
+            self.interrupt(&id.clone(), "interrupted")?;
+        }
+        Ok(())
+    }
+    pub fn last(&self) -> &Value {
+        &self.state.last
+    }
+    pub fn active(&self, i: usize) -> bool {
+        self.state.keep.binary_search(&i).is_ok()
+    }
+    pub fn history(&self) -> Vec<&Message> {
+        self.state
+            .note
+            .iter()
+            .chain(
+                self.state
+                    .keep
+                    .iter()
+                    .filter_map(|&i| self.state.messages.get(i)),
+            )
+            .collect()
+    }
+    pub fn select(&self, indexes: &[usize]) -> Result<Vec<usize>> {
+        let mut keep = vec![];
+        for &idx in indexes {
+            ensure!(idx < self.messages().len(), "unknown message {idx}");
+            let mut from = idx;
+            while from > 0 && matches!(self.messages()[from], Message::Tool { .. }) {
+                from -= 1;
+            }
+            let n = match &self.messages()[from] {
+                Message::Assistant { calls, .. } => calls.len(),
+                _ => 0,
+            };
+            ensure!(
+                from + n < self.messages().len(),
+                "terminal batch is incomplete"
+            );
+            keep.extend(from..=from + n);
+        }
+        keep.sort_unstable();
+        keep.dedup();
+        Ok(keep)
+    }
+    pub fn focus(&mut self, note: String, indexes: &[usize]) -> Result<()> {
+        let mut keep = self.select(indexes)?;
+        if !self.state.pending.is_empty() {
+            let i = self
+                .messages()
+                .iter()
+                .rposition(|m| matches!(m, Message::Assistant { .. }))
+                .context("missing terminal batch")?;
+            keep.extend(i..self.messages().len());
+        }
+        self.append(Record::Focus { note, keep })
+    }
+    pub fn fork(&self, root: &Path, note: String, indexes: &[usize]) -> Result<String> {
+        ensure!(self.file.is_some(), "fork requires a saved session");
+        let keep = self.select(indexes)?;
+        let id = id()?;
+        let mut child = Session::open(root, &self.info.workspace, &id, false)?;
+        child.message(Message::User {
+            text: note,
+            media: vec![],
+        })?;
+        let messages = keep
+            .into_iter()
+            .map(|i| self.messages()[i].clone())
+            .collect();
+        child.append(Record::Import { messages })?;
+        if let Some(source) = &self.state.harness {
+            child.install(source)?;
+        }
+        Ok(id)
+    }
+    pub fn source(&self) -> &str {
+        self.state.harness.as_deref().unwrap_or(controller::DEFAULT)
+    }
+    pub fn install(&mut self, source: &str) -> Result<()> {
+        controller::validate(source)?;
+        self.append(Record::Install {
+            source: source.into(),
+        })
+    }
+    pub fn rollback(&mut self) -> Result<()> {
+        let previous = self.state.previous.clone().context("no earlier harness")?;
+        self.install(&previous)
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::OpenOptions;
+
+    #[test]
+    fn single_writer_recovers_torn_tail_without_replaying_tools() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("tny-test-{}", id()?));
+        let open = || Session::open(&root, "here", "s", false);
+        let mut s = open()?;
+        assert!(open().is_err());
+        s.message(Message::User {
+            text: "do it".into(),
+            media: vec![],
+        })?;
+        s.message(Message::Assistant {
+            text: String::new(),
+            calls: ["a", "b", "c"]
+                .map(|k| Call {
+                    id: k.into(),
+                    command: "pwd".into(),
+                })
+                .to_vec(),
+            replay: None,
+        })?;
+        assert!(s.finish(Value::Null).is_err());
+        s.dispatch("a", "pwd")?;
+        assert!(s.dispatch("a", "pwd").is_err());
+        s.message(Message::Tool {
+            id: "a".into(),
+            text: "ok".into(),
+            ok: true,
+        })?;
+        s.dispatch("b", "pwd")?;
+        let log = s.dir.join("events.jsonl");
+        let inherited = s.file.as_ref().unwrap().try_clone()?;
+        drop(s);
+        OpenOptions::new()
+            .append(true)
+            .open(log)?
+            .write_all(b"{\"event\":")?;
+        let mut recovered = open()?;
+        drop(inherited);
+        assert!(recovered.dispatch("a", "pwd").is_err());
+        assert!(recovered.dispatch("b", "pwd").is_err());
+        assert!(recovered.dispatch("c", "pwd").is_err());
+        assert_eq!(recovered.messages()[2].text(), "ok");
+        assert!(recovered.messages()[3].text().contains("unknown"));
+        assert!(recovered.messages()[4].text().contains("not started"));
+        recovered.finish(Value::Null)?;
+        drop(recovered);
+        assert_eq!(open()?.messages().len(), 5);
+        assert!(Session::open(&root, "elsewhere", "s", false).is_err());
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+}

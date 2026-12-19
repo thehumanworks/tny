@@ -10,6 +10,8 @@ import { resolve } from 'node:path'
 import { tmpdir } from 'node:os'
 
 const build = resolve(process.argv[2])
+const binary = process.env.TNY_BINARY ? resolve(process.env.TNY_BINARY) : build + '/tny'
+const rust = process.argv[3] === '--rust'
 const home = mkdtempSync(tmpdir() + '/tny-test-')
 const cwd = home + '/project'
 mkdirSync(cwd)
@@ -102,7 +104,7 @@ async function ask(script, flags = [], status = 0, inputs = []) {
     counts = inputs
     requests = []
     const args = ['ask', '--json', ...flags, 'original goal']
-    const result = await run(build + '/tny', args, opts).catch(e => e)
+    const result = await run(binary, args, opts).catch(e => e)
     assert.equal(result.code ?? 0, status, result.stderr)
     assert.doesNotMatch(result.stderr, /tok\/s/)
     const response = JSON.parse(result.stdout)
@@ -151,7 +153,7 @@ async function turnStats(wire) {
     cached = [11]
     commands = []
     requests = []
-    const { stdout, stderr } = await run(build + '/tny', ['ask', ...flags, 'plain'], opts)
+    const { stdout, stderr } = await run(binary, ['ask', ...flags, 'plain'], opts)
     assert.equal(stdout, 'done\n')
     assert.match(stderr, /^ [\d.]+ tok\/s · first [\d.]+m?s · total [\d.]+m?s · 17 in 3 out · cache 64.7% hit 35.3% miss\n$/)
     cached = []
@@ -164,9 +166,9 @@ async function turnStats(wire) {
 async function providers() {
     const flags = ['--provider', 'openrouter']
     // The OpenAI credentials in opts must never be the fallback for another profile.
-    await assert.rejects(run(build + '/tny', [...flags, 'status'], opts), /set OPENROUTER_API_KEY/)
+    await assert.rejects(run(binary, [...flags, 'status'], opts), /set OPENROUTER_API_KEY/)
     env.OPENROUTER_API_KEY = 'router-fixture'
-    await run(build + '/tny', [...flags, 'status'], opts) // no settings.json or base URL
+    await run(binary, [...flags, 'status'], opts) // no settings.json or base URL
     env.OPENROUTER_BASE_URL = new URL('/api/v1/', base).href
     await ask([], [...flags, '--ephemeral'])
     assert.equal(requests[0].model, 'openai/gpt-6.3-astra')
@@ -246,7 +248,7 @@ async function pressure(wire) {
     assert.doesNotMatch(json(requests[3]), /original goal/)
     assert.doesNotMatch(meter(3), high)
     assert.doesNotMatch(meter(4), high)
-    const saved = await run(build + '/tny', ['session', result.session_id], opts)
+    const saved = await run(binary, ['session', result.session_id], opts)
     assert.doesNotMatch(saved.stdout, /tny context ~|HANDOVER/)
     assert.equal(JSON.parse(saved.stdout).messages.length, 10)
     await ask(["tny context fork 'short child'"], [...flags, '--resume', result.session_id], 0, [219300, 219300])
@@ -305,7 +307,7 @@ async function context(chat, saved) {
     await ask([], [...flags, '--resume', result.session_id])
     assert.match(json(requests[0]), /context cleared/)
     assert.doesNotMatch(json(requests[0]), /MIDDLE/)
-    const file = await run(build + '/tny', ['session', result.session_id], opts)
+    const file = await run(binary, ['session', result.session_id], opts)
     const savedSession = JSON.parse(file.stdout)
     assert.equal(savedSession.messages[0].content, 'original goal')
     assert.equal(savedSession.messages.filter(x => x.content?.includes('MIDDLE')).length, 10)
@@ -315,14 +317,14 @@ async function context(chat, saved) {
 async function isolation() {
     commands = ['echo ready > started; sleep 30; echo late > unexpected']
     requests = []
-    const child = spawn(build + '/tny', ['ask', '--json', 'lock test'], opts)
+    const child = spawn(binary, ['ask', '--json', 'lock test'], opts)
     const exited = once(child, 'exit')
     for (let i = 0; i < 300 && !existsSync(cwd + '/started'); ++i)
         await new Promise(resolve => setTimeout(resolve, 10))
     assert.ok(existsSync(cwd + '/started'))
-    const ids = await run(build + '/tny', ['sessions', '--json'], opts)
+    const ids = await run(binary, ['sessions', '--json'], opts)
     const id = JSON.parse(ids.stdout)[0]
-    await assert.rejects(run(build + '/tny', ['ask', '--resume', id, 'overlap'], opts), /busy/)
+    await assert.rejects(run(binary, ['ask', '--resume', id, 'overlap'], opts), /busy/)
     child.kill('SIGINT')
     assert.equal((await exited)[0], 130)
     await ask([], ['--resume', id])
@@ -337,7 +339,7 @@ function outputOfTool(request) {
 // Local medians, alternating binaries against the exact same provider.
 async function measure(other) {
     const before = resolve(other)
-    const after = build + '/tny'
+    const after = binary
     console.log('commands,bytes_per_result,saved,runs,before_ms,after_ms')
     for (const [steps, bytes, save, runs] of [
         [-1, 0, false, 35], [0, 0, false, 21], [1, 1, true, 17],
@@ -367,15 +369,15 @@ async function measure(other) {
 
 async function test() {
     const { version } = JSON.parse(readFileSync('release.json'))
-    assert.equal((await run(build + '/tny', ['--version'], opts)).stdout, `tny ${version}\n`)
-    if (process.platform === 'linux') {
+    assert.equal((await run(binary, ['--version'], opts)).stdout, `tny ${version}\n`)
+    if (!rust && process.platform === 'linux') {
         const { stdout } = await run('nm', ['-D', '--defined-only', build + '/libtny.so.1'])
         const symbols = [...stdout.matchAll(/\b(tny_\w+)@@(LIBTNY_[0-9.]+)/g)]
         const actual = Object.fromEntries(symbols.map(([, name, version]) => [name, version]))
         assert.deepEqual(actual, JSON.parse(readFileSync('abi/baseline-v1.json')).exports)
     }
     const defaultModel = 'gpt-6.3-astra'
-    const { stdout: help } = await run(build + '/tny', ['--help'], opts)
+    const { stdout: help } = await run(binary, ['--help'], opts)
     assert.ok(help.includes(defaultModel))
     await ask([], ['--ephemeral'])
     assert.equal(requests[0].model, defaultModel)
@@ -404,7 +406,7 @@ async function test() {
     await context(false, true)
     await context(true, true)
     for (const wire of ['chat', 'responses']) await pressure(wire)
-    await assert.rejects(run(build + '/tny', ['--context-window', '0', 'status'], opts), /positive/)
+    await assert.rejects(run(binary, ['--context-window', '0', 'status'], opts), /positive/)
 
     await ask([['tny context clear', 'printf other'], 'tny context compact "small"'])
     assert.match(json(requests[1]), /single terminal call/)
@@ -422,6 +424,10 @@ async function test() {
     assert.equal(requests.length, 1)
     await isolation()
     await providers()
+    if (rust) {
+        console.log('Rust CLI, terminal, context, resume, OpenRouter and compatible providers OK')
+        return
+    }
     embedded = true
     requests = []
     commands = []
@@ -437,7 +443,7 @@ async function test() {
     console.log('CLI, C embedding, terminal, context, resume, OpenRouter and compatible providers OK')
 }
 try {
-    if (process.argv[3]) await measure(process.argv[3])
+    if (process.argv[3] && !rust) await measure(process.argv[3])
     else await test()
 } finally {
     server.close()

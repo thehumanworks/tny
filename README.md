@@ -1,31 +1,23 @@
 # tny
 
-A C11 and C++20 agent harness with one tool, `terminal`. The agent can use
-anything its OS user can run, write scripts, leave instructions for later turns
-and decide what stays in context. There is no automatic compaction.
+A Rust agent harness with one tool, `terminal`. The agent can edit its Lua
+controller, run commands locally or over SSH and decide what stays in context.
 
-**Commands run on your host with your permissions.** Use a trusted workspace.
+**Commands run with your permissions on the selected host.** Use a trusted workspace.
 `--permission-mode ask` requires approval per call and denies calls without
 a terminal. It provides no sandbox. Ephemeral runs can still change files.
 
 ## Run
 
-Build on Linux or macOS with make, C11 and C++20 compilers, libcurl 7.85+
-and OpenSSL 3 development files. On Debian or Ubuntu install
-`build-essential libcurl4-openssl-dev libssl-dev`. On macOS install the
-Command Line Tools and `brew install openssl@3`. The JSON parser is vendored.
-
 ```sh
-make -j4
-build/tny
+nix run . -- login
+nix run .
 ```
 
 In the terminal UI, type `/login` to **Continue with ChatGPT** in your browser.
-You can also run `build/tny login` before starting a session. If you prefer an
+You can also run `tny login` before starting a session. If you prefer an
 API key, set `OPENAI_API_KEY`. A configured key takes precedence over ChatGPT.
-The header shows the active credential, model, permission mode and session.
-Use `/sessions`, `/resume ID`, `/new`, `/status`, `/logout` or `/quit`.
-Run `tny status` or `tny logout` from the shell.
+Use `/help` for commands, `/recall` for earlier chats and `/resume` for saved Rust sessions.
 
 To reconnect, press Enter at the saved account prompt. For another ChatGPT
 workspace, pick a new name, for example `tny login personal` or `/login personal`.
@@ -40,10 +32,10 @@ Enter. The paste stays hidden. No port forwarding is needed.
 For batch use, pass a prompt or pipe it into `tny ask`.
 
 ```sh
-build/tny ask 'Find the smallest failing test and run it'
-build/tny ask --resume last --json 'Fix it and rerun the test'
-build/tny sessions
-build/tny session last
+nix run . -- ask 'Find the smallest failing test and run it'
+nix run . -- ask --resume last --json 'Fix it and rerun the test'
+nix run . -- sessions
+nix run . -- session last
 ```
 
 `--cwd DIR` selects the workspace. `--max-steps N` caps provider requests. `--ephemeral` skips
@@ -96,7 +88,7 @@ arguments. The session owner handles them, even when tny is absent from PATH.
 | `tny context compact 'Tests pass. Check docs.' 0,4` | Keep a summary and selected messages in original order. Selecting a tool result keeps its call and sibling results. |
 | `tny context fork 'Explore an alternative' 0,4` | Save a separate session with that selection and return its ID. Continue the parent. |
 | `tny context clear` | Hide all prior messages. The clear call and receipt remain. |
-| `tny memory set build 'make test'` | Save a note across workspaces. Use `tny memory list` or `tny memory get build` to retrieve it. |
+| `tny memory set build 'make test'` | Save a workspace note. Read it with `tny memory get build`. |
 
 Omit the index list to keep just a summary. Context changes must be the only
 call in a batch. A compact or clear changes the next model request. The
@@ -106,15 +98,15 @@ saved session. A fork shares files with its parent and has independent history.
 ## Build and verify
 
 ```sh
-make test                           # offline, Node 20+ and Linux util-linux for the TUI test
-make quality                        # also checks clang-format
+nix develop
+make quality rust-check
 make leaks                          # Linux, AddressSanitizer and UBSan
 make install PREFIX="$HOME/.local"  # installs one executable
 make lib                            # optional C embedding library
 nix flake check                     # or nix build, nix develop
 ```
 
-The shipped harness has no interpreter dependency beyond the host shell.
+Lua is embedded. The bundled C ABI and `nix run .#tny-classic` retain the C++ implementation.
 [ADR 0224](docs/adr/0224-one-terminal.md) records the live task comparison,
 latency measurements and compatibility changes. [ADR 0225](docs/adr/0225-interactive-cli.md)
 covers the TUI and ChatGPT login. See the [migration notes](docs/README.md)

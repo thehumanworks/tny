@@ -1,0 +1,276 @@
+use anyhow::{Result, bail};
+use std::io::{self, IsTerminal, Read, Write};
+use tokio::sync::mpsc;
+
+pub struct Input {
+    chunks: mpsc::Receiver<Vec<u8>>,
+    bytes: std::vec::IntoIter<u8>,
+    pub tty: bool,
+}
+impl Input {
+    pub fn new() -> Self {
+        let (tx, chunks) = mpsc::channel(16);
+        std::thread::spawn(move || {
+            let mut buf = [0; 4096];
+            let mut input = io::stdin().lock();
+            loop {
+                match input.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if tx.blocking_send(buf[..n].to_vec()).is_err() {
+                            return;
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            chunks,
+            bytes: Vec::new().into_iter(),
+            tty: io::stdin().is_terminal(),
+        }
+    }
+    pub async fn byte(&mut self) -> Option<u8> {
+        if self.bytes.len() == 0 {
+            self.bytes = self.chunks.recv().await?.into_iter();
+        }
+        self.bytes.next()
+    }
+    pub async fn line(&mut self) -> Result<String> {
+        let mut line = vec![];
+        while let Some(c) = self.byte().await {
+            match c {
+                3 | 4 => break,
+                b'\n' | b'\r' => return Ok(String::from_utf8(line)?.trim().to_owned()),
+                8 | 127 => {
+                    line.pop();
+                }
+                _ if line.len() < 16_384 => line.push(c),
+                _ => bail!("input too long"),
+            }
+        }
+        bail!("input cancelled")
+    }
+}
+pub struct Mode {
+    saved: libc::termios,
+    editor: bool,
+}
+impl Mode {
+    pub fn enter(editor: bool) -> io::Result<Self> {
+        // SAFETY: tcgetattr initializes the whole structure on success.
+        let saved = unsafe {
+            let mut saved = std::mem::MaybeUninit::uninit();
+            if libc::tcgetattr(0, saved.as_mut_ptr()) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            saved.assume_init()
+        };
+        let mut raw = saved;
+        raw.c_lflag &= !(libc::ECHO | libc::ICANON | libc::ISIG | libc::IEXTEN);
+        raw.c_iflag &= !(libc::IXON | libc::ICRNL);
+        raw.c_cc[libc::VMIN] = 1;
+        raw.c_cc[libc::VTIME] = 0;
+        // SAFETY: raw was initialized from this terminal.
+        if unsafe { libc::tcsetattr(0, libc::TCSANOW, &raw) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mode = Self { saved, editor };
+        if editor {
+            write!(io::stdout(), "\x1b[?2004h\x1b[>1u")?;
+            io::stdout().flush()?;
+        }
+        Ok(mode)
+    }
+}
+impl Drop for Mode {
+    fn drop(&mut self) {
+        // SAFETY: restore the mode captured by enter, including during unwinding.
+        while unsafe { libc::tcsetattr(0, libc::TCSANOW, &self.saved) } != 0 {
+            if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                break;
+            }
+        }
+        if self.editor {
+            let mut w = io::stdout().lock();
+            let _ = write!(w, "\x1b[<u\x1b[?2004l\x1b[?7h\x1b[0m\x1b[?25h");
+            let _ = w.flush();
+        }
+    }
+}
+#[derive(Debug, PartialEq)]
+pub enum Key {
+    Text(String),
+    Ctrl(char),
+    Enter,
+    Newline,
+    Backspace,
+    Delete,
+    Escape,
+    Tab,
+    BackTab,
+    Up,
+    Down,
+    Left,
+    Right,
+    Home,
+    End,
+    Paste(Vec<u8>),
+    Osc(String),
+    Graphics,
+    Focus(bool),
+    Ignore,
+}
+
+fn ascii(n: u8) -> Key {
+    match n {
+        9 => Key::Tab,
+        10 | 13 => Key::Enter,
+        27 => Key::Escape,
+        127 | 8 => Key::Backspace,
+        1..=26 => Key::Ctrl((n + 96) as char),
+        32..=126 => Key::Text((n as char).to_string()),
+        _ => Key::Ignore,
+    }
+}
+
+fn csi(s: &str) -> Key {
+    match s {
+        "A" | "1;2A" => Key::Up,
+        "B" | "1;2B" => Key::Down,
+        "C" => Key::Right,
+        "D" => Key::Left,
+        "H" | "1~" => Key::Home,
+        "F" | "4~" => Key::End,
+        "3~" => Key::Delete,
+        "Z" => Key::BackTab,
+        "I" => Key::Focus(true),
+        "O" => Key::Focus(false),
+        _ if s.ends_with('u') => {
+            let mut args = s[..s.len() - 1].split(';').map(|n| {
+                n.split(':')
+                    .next()
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(0)
+            });
+            let code = args.next().unwrap_or(0);
+            let mods = args.next().unwrap_or(1).saturating_sub(1);
+            match code {
+                13 if mods & 7 != 0 => Key::Newline,
+                9 if mods & 1 != 0 => Key::BackTab,
+                97..=122 if mods & 4 != 0 => Key::Ctrl(code as u8 as char),
+                0..=127 if mods & 6 == 0 => ascii(code as u8),
+                _ => Key::Ignore,
+            }
+        }
+        _ => Key::Ignore,
+    }
+}
+
+impl Input {
+    pub fn discard(&mut self) {
+        self.bytes = Vec::new().into_iter();
+        while self.chunks.try_recv().is_ok() {}
+    }
+    pub fn queued(&self) -> bool {
+        self.bytes.len() != 0 || !self.chunks.is_empty()
+    }
+    async fn packet(&mut self, end: &[u8], limit: usize) -> Result<Vec<u8>> {
+        let mut raw = Vec::new();
+        loop {
+            let Some(c) = self.byte().await else {
+                bail!("terminal closed")
+            };
+            if end == b"\x1b\\" && c == 7 {
+                return Ok(raw);
+            }
+            raw.push(c);
+            if raw.ends_with(end) {
+                raw.truncate(raw.len() - end.len());
+                return Ok(raw);
+            }
+            if raw.len() > limit {
+                bail!("oversize terminal input");
+            }
+        }
+    }
+    pub async fn decode(&mut self, first: u8) -> Result<Key> {
+        use tokio::time::{Duration, timeout};
+        if first >= 128 {
+            let n = match first {
+                194..=223 => 2,
+                224..=239 => 3,
+                240..=244 => 4,
+                _ => return Ok(Key::Ignore),
+            };
+            let mut data = vec![first];
+            for _ in 1..n {
+                if let Some(c) = self.byte().await {
+                    data.push(c);
+                }
+            }
+            return Ok(match String::from_utf8(data) {
+                Ok(s) => Key::Text(s),
+                _ => Key::Ignore,
+            });
+        }
+        if (32..=126).contains(&first) {
+            // One terminal read often contains a whole completion query.
+            let mut run = String::from(first as char);
+            while let Some(&c @ 32..=126) = self.bytes.as_slice().first() {
+                run.push(c as char);
+                self.bytes.next();
+            }
+            return Ok(Key::Text(run));
+        }
+        if first != 27 {
+            return Ok(ascii(first));
+        }
+        let Ok(Some(next)) = timeout(Duration::from_millis(45), self.byte()).await else {
+            return Ok(Key::Escape);
+        };
+        Ok(match next {
+            b'[' | b'O' => {
+                let mut buf = String::new();
+                while let Some(c) = self.byte().await {
+                    if buf.len() > 96 {
+                        bail!("invalid key sequence");
+                    }
+                    buf.push(c as char);
+                    if (64..=126).contains(&c) {
+                        break;
+                    }
+                }
+                if buf == "200~" {
+                    Key::Paste(self.packet(b"\x1b[201~", 32 << 20).await?)
+                } else {
+                    csi(&buf)
+                }
+            }
+            b']' | b'_' | b'P' => {
+                let packet = self.packet(b"\x1b\\", 1 << 20).await?;
+                let s = String::from_utf8_lossy(&packet);
+                if next == b']' {
+                    Key::Osc(s.into_owned())
+                } else if next == b'_' && s.starts_with("Gi=31;OK") {
+                    Key::Graphics
+                } else {
+                    Key::Ignore
+                }
+            }
+            b'\r' | b'\n' => Key::Newline,
+            _ => Key::Escape,
+        })
+    }
+}
+
+#[test]
+fn kitty_modifiers_and_newline() {
+    assert_eq!(csi("13;2u"), Key::Newline);
+    assert_eq!(csi("118;5u"), Key::Ctrl('v'));
+    assert_eq!(csi("9;2u"), Key::BackTab);
+    assert_eq!(csi("97;1u"), Key::Text("a".into()));
+    assert_eq!(csi("27u"), Key::Escape);
+}

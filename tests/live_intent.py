@@ -196,6 +196,51 @@ def compose(binary, local, remote, env, flags, server, model):
     )
 
 
+def adapt(binary, cwd, env, key, model):
+    """Ask a live agent to add a new local behavior, then resume without credentials."""
+
+    def run(profile, *args):
+        result = subprocess.run(
+            [binary, "ask", "--json", "--model", model, "--max-steps", "4", *args],
+            cwd=cwd,
+            env=profile,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=160,
+            check=False,
+        )
+        if result.returncode:
+            sys.exit(f"controller intent failed with exit {result.returncode}")
+        return json.loads(result.stdout)
+
+    with provider(key, model) as (auth, server):
+        turn = run(
+            {**env, **auth},
+            "Teach yourself one new behavior in this session. Use tny harness show to inspect "
+            "your controller and then tny harness apply to install your Lua replacement. "
+            "For a future start event with an exact prompt of the form 'mirror HEX' "
+            "(HEX is a nonempty string of lowercase hex digits), answer with the digits "
+            "in reverse order, directly in Lua, without inference or terminal calls. "
+            "Keep the original behavior for every other event. Use only those two terminal "
+            "commands. After installation reply briefly.",
+        )
+        tools = turn["tool_calls"]
+        assert any(item["command"].strip() == "tny harness show" for item in tools)
+        assert any(
+            item["command"].startswith("tny harness apply")
+            and item["status"] == "success"
+            for item in tools
+        )
+        assert turn["usage"]["requests"] == server.calls
+    nonce = secrets.token_hex(12)
+    offline = run(env, "--resume", turn["session_id"], f"mirror {nonce}")
+    assert offline["output"] == nonce[::-1] and not offline["tool_calls"]
+    assert offline["usage"]["requests"] == 0
+    print(
+        "ok  agent installed Lua, then solved a fresh task offline after process restart"
+    )
+
+
 def main(binary):
     key = os.environ.pop("OPENAI_API_KEY", "")
     if not key:
@@ -293,6 +338,7 @@ def main(binary):
             assert token in second["output"], "prior exchange was lost on resume"
             print("ok  resumed without tools and matched both turns' usage to OpenAI")
             compose(binary, local, remote, {**client, **auth}, flags[1:], server, model)
+        adapt(binary, local, env, key, model)
 
 
 if __name__ == "__main__":

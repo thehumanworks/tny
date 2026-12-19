@@ -1,0 +1,168 @@
+use crate::config::Wire;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::time::{Duration, Instant};
+
+#[derive(Default, Debug, Clone, Serialize, Deserialize)]
+pub struct Usage {
+    pub requests: u32,
+    pub reported_requests: u32,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub total_tokens: Option<u64>,
+    pub cached_input_tokens: Option<u64>,
+    pub uncached_input_tokens: Option<u64>,
+    pub cache_hit_percent: Option<f64>,
+    pub cache_miss_percent: Option<f64>,
+    pub elapsed_ms: u64,
+    pub model_ms: u64,
+    pub ttft_ms: Option<u64>,
+    pub tokens_per_second: Option<f64>,
+}
+
+pub struct Meter {
+    start: Instant,
+    model: Duration,
+    usage: Usage,
+}
+
+fn millis(d: Duration) -> u64 {
+    (d.as_millis() as u64).max(1)
+}
+fn round(x: f64) -> f64 {
+    (x * 10.).round() / 10.
+}
+
+impl Meter {
+    pub fn new() -> Self {
+        Self {
+            start: Instant::now(),
+            model: Duration::ZERO,
+            usage: Usage {
+                cached_input_tokens: Some(0),
+                ..Usage::default()
+            },
+        }
+    }
+    pub fn requests(&self) -> usize {
+        self.usage.requests as usize
+    }
+    pub fn first(&mut self) {
+        self.usage
+            .ttft_ms
+            .get_or_insert_with(|| millis(self.start.elapsed()));
+    }
+    pub fn request(&mut self, wire: Wire, elapsed: Duration, data: &Value) {
+        self.model += elapsed;
+        let u = &mut self.usage;
+        u.requests += 1;
+        let (i, o, c) = match wire {
+            Wire::Responses => (
+                "input_tokens",
+                "output_tokens",
+                data["input_tokens_details"]["cached_tokens"].as_u64(),
+            ),
+            Wire::Chat => (
+                "prompt_tokens",
+                "completion_tokens",
+                data["prompt_tokens_details"]["cached_tokens"].as_u64(),
+            ),
+            Wire::Messages => (
+                "input_tokens",
+                "output_tokens",
+                data["cache_read_input_tokens"].as_u64(),
+            ),
+        };
+        let (Some(mut input), Some(output)) = (data[i].as_u64(), data[o].as_u64()) else {
+            u.cached_input_tokens = None;
+            u.total_tokens = None;
+            return;
+        };
+        if wire == Wire::Messages {
+            input = input
+                .saturating_add(c.unwrap_or(0))
+                .saturating_add(data["cache_creation_input_tokens"].as_u64().unwrap_or(0));
+        }
+        u.reported_requests += 1;
+        u.input_tokens = u.input_tokens.saturating_add(input);
+        u.output_tokens = u.output_tokens.saturating_add(output);
+        u.total_tokens = (u.requests == u.reported_requests)
+            .then_some(u.input_tokens.saturating_add(u.output_tokens));
+        u.cached_input_tokens = u
+            .cached_input_tokens
+            .zip(c.filter(|n| *n <= input))
+            .map(|(a, b)| a.saturating_add(b));
+    }
+    pub fn finish(mut self) -> Usage {
+        let u = &mut self.usage;
+        u.elapsed_ms = millis(self.start.elapsed());
+        if u.requests > 0 {
+            u.model_ms = millis(self.model);
+            if u.reported_requests == u.requests {
+                u.tokens_per_second =
+                    Some(round(1000. * u.output_tokens as f64 / u.model_ms as f64));
+            }
+            if let Some(c) = u.cached_input_tokens
+                && u.input_tokens > 0
+            {
+                let hit = round(100. * c as f64 / u.input_tokens as f64);
+                u.cache_hit_percent = Some(hit);
+                u.cache_miss_percent = Some(round(100. - hit));
+                u.uncached_input_tokens = Some(u.input_tokens - c);
+            }
+        } else {
+            u.cached_input_tokens = None;
+        }
+        self.usage
+    }
+}
+
+impl Usage {
+    pub fn line(&self) -> String {
+        let speed = self
+            .tokens_per_second
+            .map_or("n/a".into(), |x| x.to_string());
+        let first = self.ttft_ms.map_or("n/a".into(), |x| format!("{x}ms"));
+        let tokens = if self.reported_requests == 0 {
+            "tokens n/a".into()
+        } else {
+            format!(
+                "{} in {} out{}",
+                self.input_tokens,
+                self.output_tokens,
+                if self.reported_requests < self.requests {
+                    " (partial)"
+                } else {
+                    ""
+                }
+            )
+        };
+        let cache = self
+            .cache_hit_percent
+            .zip(self.cache_miss_percent)
+            .map_or("n/a".into(), |(h, m)| format!("{h}% hit {m}% miss"));
+        format!(
+            "{speed} tok/s · first {first} · total {:.2}s · {tokens} · cache {cache}",
+            self.elapsed_ms as f64 / 1000.
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn weighted_cache_and_partial_reporting() {
+        let mut m = Meter::new();
+        m.request(Wire::Chat,Duration::from_millis(200),&json!({"prompt_tokens":20,"completion_tokens":2,"prompt_tokens_details":{"cached_tokens":10}}));
+        m.request(Wire::Messages,Duration::from_millis(300),&json!({"input_tokens":5,"output_tokens":3,"cache_read_input_tokens":70,"cache_creation_input_tokens":5}));
+        let u = m.finish();
+        assert_eq!(u.cache_hit_percent, Some(80.));
+        assert_eq!(u.tokens_per_second, Some(10.));
+        let mut m = Meter::new();
+        m.request(Wire::Responses, Duration::from_secs(1), &Value::Null);
+        let u = m.finish();
+        assert_eq!((u.tokens_per_second, u.cached_input_tokens), (None, None));
+    }
+}

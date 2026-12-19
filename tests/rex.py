@@ -1,0 +1,126 @@
+"""Exercise the extension inside the released Rex server on a private socket."""
+
+import json
+import os
+import subprocess
+import time
+
+from programmable import BIN, answer, call, cli, service
+
+
+def fixture(h):
+    request = h.body()
+    assert h.path == "/v1/responses"
+    if any(item.get("type") == "function_call_output" for item in request["input"]):
+        answer(h, "Task finished")
+    else:
+        call(h, "printf 'verified'")
+
+
+def wait_for(get, predicate):
+    deadline = time.monotonic() + 6
+    while time.monotonic() < deadline:
+        value = get()
+        if predicate(value):
+            return value
+        time.sleep(0.03)
+    raise AssertionError(value)
+
+
+with service(fixture) as (root, env):
+    env.update(SHELL="/bin/sh", PATH=str(BIN.parent) + os.pathsep + env["PATH"])
+    path = root / ".config/rex/init.lua"
+    path.parent.mkdir(parents=True)
+    path.write_text("this is not lua\n")
+    cli(root, env, "rex", "install", status=1)
+    assert path.read_text() == "this is not lua\n"
+    path.write_text("-- before\n")
+    cli(root, env, "rex", "install")
+    installed = path.read_text()
+    assert installed.startswith("-- before\n")
+    assert cli(root, env, "rex").stdout.decode() in installed
+    cli(root, env, "rex", "install")
+    assert path.read_text() == installed
+
+    def rex(*args):
+        return subprocess.check_output(
+            ["rex", *args], env=env, cwd=root, text=True, timeout=10
+        )
+
+    report = json.loads(rex("config", "check", "--json"))
+    assert report["bindings"] == 8 and len(report["actions"]) == 8
+    assert not report.get("warnings") and not report.get("errors")
+    rex("server", "start", "--restore=true")
+    try:
+        rex(
+            "new",
+            "tiny",
+            "--shell=none",
+            "--",
+            str(BIN),
+            "--provider",
+            "local",
+            "--wire-api",
+            "responses",
+            "--base-url",
+            env["OPENAI_BASE_URL"],
+            "--model",
+            "test",
+            "--permission-mode",
+            "ask",
+        )
+        block = json.loads(rex("block", "list", "--json"))["blocks"][0]["block_id"]
+
+        def do(action, *args):
+            return rex("do", "-b", block, action, *args, "--json")
+
+        def records(name):
+            return json.loads(do("com.superlogical.terminal." + name))["records"]
+
+        def screen(text):
+            return wait_for(
+                lambda: rex("capture", "-b", block, "--trim"),
+                lambda value: text in value,
+            )
+
+        def send(*keys):
+            rex("send-key", "-b", block, *keys)
+
+        def status(state):
+            return wait_for(
+                lambda: records("program_status"),
+                lambda r: (
+                    len(r) == 2
+                    and all(a["app"] == "tny" and a["state"] == state for a in r)
+                ),
+            )
+
+        status("idle")
+        do("com.superlogical.terminal.write", "data=keep this draft")
+        do("tny_a")
+        screen("/agents")
+        send("escape")
+        screen("> keep this draft")
+        do("tny_e")
+        screen("/effort")
+        send("down", "enter")
+        assert "effort none" in screen("> keep this draft")
+        send("enter")
+        pending = status("blocked")
+        assert all(r.get("kind") == "permission" for r in pending)
+        assert "printf" in screen("Allow?")
+        send("y")
+        screen("Task finished")
+        status("done")
+        record = wait_for(lambda: records("program_resume_records"), bool)[0]
+        assert record["chosen"] and record["trusted"] and record["rule"] == "tny"
+        command = record["command"]
+        assert command[:2] == ["tny", "--resume"] and "--permission-mode" in command
+        assert command[command.index("--permission-mode") + 1] == "ask"
+        assert (root / ".tny/runs" / command[2] / "events.jsonl").is_file()
+        assert "keep this draft" not in str(record)
+        print(
+            "ok  Rex extension, scope, draft restoration, permission, activity and trusted resume"
+        )
+    finally:
+        rex("server", "stop")

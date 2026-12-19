@@ -1,0 +1,8 @@
+id: journal-state
+valid:
+  - 'fn apply(&mut self) { self.pending.insert(id,phase); self.messages.push(message); }'
+invalid:
+  - 'fn recover(&mut self) { self.pending.clear(); }'
+  - 'fn recover(&mut self) { self.state.pending.remove(&id); }'
+  - 'fn execute(&mut self) { self.keep = indexes; }'
+  - 'fn execute(&mut self) { self.messages.push(m); }'

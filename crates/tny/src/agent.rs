@@ -1,0 +1,373 @@
+use crate::{
+    config::{Config, Wire},
+    control::{self, ContextState},
+    metrics::{Meter, Usage},
+    provider::{Reply, Request, Uploads},
+};
+use anyhow::{Result, bail, ensure};
+use futures_util::{StreamExt, stream::FuturesUnordered};
+use serde::Serialize;
+use serde_json::{Value, json};
+use std::sync::Arc;
+use tny_kernel::{
+    controller::{self, Decision, Event},
+    journal::{self, Call, Media, Message, Session},
+    terminal::Output,
+};
+use tokio::sync::oneshot;
+
+pub enum Notice {
+    Thinking,
+    Text(String),
+    Message(String),
+    Running(String),
+    Receipt { ok: bool, text: String },
+    Image(crate::media::Preview),
+    Info(String),
+    Confirm(String, oneshot::Sender<bool>),
+    Stats(Usage),
+}
+
+pub type Notify = Arc<dyn Fn(Notice) + Send + Sync>;
+
+#[derive(Default)]
+pub struct Prompt {
+    pub text: String,
+    pub media: Vec<Media>,
+}
+
+#[derive(Serialize)]
+pub struct Report {
+    pub session_id: Option<String>,
+    provider: String,
+    model: String,
+    pub output: String,
+    pub tool_calls: Vec<Value>,
+    pub usage: Usage,
+    pub error: Option<String>,
+}
+
+struct Runner<'a> {
+    cfg: &'a Config,
+    session: &'a mut Session,
+    meter: Meter,
+    notify: &'a Notify,
+    uploads: Uploads,
+    tools: Vec<Value>,
+    context: ContextState,
+}
+
+pub async fn turn(
+    cfg: &Config,
+    session: &mut Session,
+    prompt: Prompt,
+    notify: &Notify,
+    stop: impl Future<Output = ()> + Send,
+) -> Report {
+    let context = ContextState::new(session, cfg);
+    let mut runner = Runner {
+        cfg,
+        session,
+        notify,
+        meter: Meter::new(),
+        uploads: Uploads::new(cfg),
+        context,
+        tools: vec![],
+    };
+    let mut result = tokio::select! {
+        biased;
+        _=stop=>Err(anyhow::anyhow!("interrupted")),
+        r=runner.run(prompt)=>r,
+    };
+    if let Err(e) = runner.session.recover() {
+        result = Err(e);
+    }
+    let usage = runner.meter.finish();
+    let mut data = json!(usage);
+    data["model"] = json!(cfg.model);
+    data["last_input_tokens"] = json!(runner.context.last);
+    if let Err(e) = runner.session.finish(data) {
+        result = Err(e);
+    }
+    if let Err(e) = runner.uploads.release().await {
+        notify(Notice::Info(format!("video cleanup failed: {e}")));
+    }
+    notify(Notice::Stats(usage.clone()));
+    let error = result.as_ref().err().map(|e| format!("{e:#}"));
+    Report {
+        session_id: runner.session.saved().then(|| runner.session.id().into()),
+        provider: cfg.provider.clone(),
+        model: cfg.model.clone(),
+        usage,
+        output: result.unwrap_or_default(),
+        error,
+        tool_calls: runner.tools,
+    }
+}
+
+impl Runner<'_> {
+    fn decision(
+        &mut self,
+        kind: &str,
+        step: usize,
+        text: &str,
+        calls: &[Call],
+        outputs: &[String],
+    ) -> Result<Decision> {
+        let commands = calls.iter().map(|c| c.command.as_str()).collect::<Vec<_>>();
+        let results = outputs.iter().map(String::as_str).collect::<Vec<_>>();
+        let event = Event {
+            kind,
+            step,
+            model: &self.cfg.model,
+            remote: self.cfg.remote.is_some(),
+            text,
+            commands: &commands,
+            outputs: &results,
+        };
+        match controller::decide(self.session.source(), &event) {
+            Ok(action) => Ok(action),
+            Err(e) if self.session.source() != controller::DEFAULT => {
+                (self.notify)(Notice::Info(format!(
+                    "controller failed, restoring default: {e}"
+                )));
+                self.session.install(controller::DEFAULT)?;
+                controller::decide(controller::DEFAULT, &event)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn record(&mut self, reply: Reply) -> Result<()> {
+        self.session.message(Message::Assistant {
+            text: reply.text,
+            calls: reply.calls,
+            replay: reply.replay,
+        })
+    }
+
+    async fn run(&mut self, prompt: Prompt) -> Result<String> {
+        let cfg = self.cfg;
+        let mut auth = None;
+        let mut reply = Reply::default();
+        let mut step = 0;
+        let mut kind = "start";
+        let mut outputs = Vec::new();
+        let question = crate::assets::expand(self.cfg, prompt.text)?;
+        if self.session.source() == controller::DEFAULT {
+            cfg.credentials()?;
+        }
+        ensure!(question.len() <= 4 << 20, "prompt exceeds 4 MiB");
+        self.session.message(Message::User {
+            text: question.clone(),
+            media: prompt.media,
+        })?;
+        let instructions = cfg.workspace().instructions().await?;
+        let place = cfg.workspace().label();
+        let policy = format!(
+            "{}\nSession {} · {place}\n{}\n{}",
+            control::GUIDE,
+            self.session.id(),
+            tny_ui::GUIDE,
+            &instructions[..instructions.floor_char_boundary(32768)]
+        );
+        loop {
+            tokio::task::yield_now().await;
+            ensure!(step < 1024, "controller step limit reached");
+            let text = if kind == "reply" {
+                &reply.text
+            } else {
+                &question
+            };
+            let action = self.decision(kind, step, text, &reply.calls, &outputs)?;
+            step += 1;
+            match action {
+                Decision::Answer(answer) => {
+                    reply.text = answer.clone();
+                    self.record(reply)?;
+                    (self.notify)(Notice::Message(answer.clone()));
+                    return Ok(answer);
+                }
+                Decision::Infer(extra) => {
+                    if kind == "reply" {
+                        (self.notify)(Notice::Message(reply.text.clone()));
+                        self.record(reply)?;
+                    }
+                    if cfg.max_steps > 0 && self.meter.requests() >= cfg.max_steps {
+                        bail!("step limit reached");
+                    }
+                    (self.notify)(Notice::Thinking);
+                    if auth.is_none() {
+                        let credential = cfg.credentials()?;
+                        if let Some(Message::User { media, .. }) = self
+                            .session
+                            .messages()
+                            .iter()
+                            .rev()
+                            .find(|m| matches!(m, Message::User { .. }))
+                        {
+                            self.uploads.prepare(cfg, &credential, media).await?;
+                        }
+                        auth = Some(credential);
+                    }
+                    let hint = self.context.hint(self.session, cfg);
+                    let mut system = policy.clone();
+                    if !extra.is_empty() {
+                        system.push('\n');
+                        system.push_str(&extra);
+                    }
+                    if cfg.wire == Wire::Messages {
+                        system.push('\n');
+                        system.push_str(&hint);
+                    }
+                    let history = self.session.history();
+                    let req = Request {
+                        cfg,
+                        auth: auth.as_ref().unwrap(),
+                        system: &system,
+                        hint: &hint,
+                        history: &history,
+                        uploads: &self.uploads,
+                    };
+                    reply = req
+                        .send(&mut self.meter, |s| {
+                            (self.notify)(Notice::Text(s.to_owned()))
+                        })
+                        .await?;
+                    self.context.last = reply.usage["input_tokens"]
+                        .as_u64()
+                        .or_else(|| reply.usage["prompt_tokens"].as_u64());
+                    outputs.clear();
+                    if reply.handoff {
+                        self.uploads.release().await?;
+                        (self.notify)(Notice::Info(
+                            "Video inspected · continuing in workspace".into(),
+                        ));
+                        outputs.push(reply.text.clone());
+                        reply.text = format!("Video observations for this task:\n{}", reply.text);
+                        self.record(std::mem::take(&mut reply))?;
+                        kind = "results";
+                    } else {
+                        kind = "reply";
+                    }
+                }
+                Decision::Run { commands, parallel } => {
+                    if !reply.text.is_empty() {
+                        (self.notify)(Notice::Message(reply.text.clone()));
+                    }
+                    if reply.calls.is_empty() {
+                        for command in &commands {
+                            reply.calls.push(Call {
+                                id: format!("lua_{}", journal::id()?),
+                                command: command.clone(),
+                            });
+                        }
+                    }
+                    let calls = reply.calls.clone();
+                    self.record(std::mem::take(&mut reply))?;
+                    outputs = self.batch(&calls, &commands, parallel).await?;
+                    kind = "results";
+                }
+            }
+        }
+    }
+
+    async fn approve(&self, command: &str) -> bool {
+        if !self.cfg.confirm {
+            return true;
+        }
+        let (tx, rx) = oneshot::channel();
+        (self.notify)(Notice::Confirm(command.into(), tx));
+        rx.await.unwrap_or(false)
+    }
+
+    fn receive(&mut self, id: &str, command: &str, result: Output) -> Result<String> {
+        let ok = result.ok;
+        let status = if result.unknown {
+            "unknown"
+        } else if ok {
+            "success"
+        } else {
+            "error"
+        };
+        let text = format!(
+            "exit: {}\n{}",
+            result.code,
+            self.session.preview(result.text)?
+        );
+        if result.unknown {
+            self.session.interrupt(id, &text)?;
+        } else {
+            self.session.message(Message::Tool {
+                id: id.into(),
+                text: text.clone(),
+                ok,
+            })?;
+        }
+        (self.notify)(Notice::Receipt {
+            ok,
+            text: text.clone(),
+        });
+        self.tools.push(
+            json!({"name":"terminal","call_id":id,"command":command,"status":status,"output":text}),
+        );
+        Ok(text)
+    }
+
+    async fn batch(
+        &mut self,
+        calls: &[Call],
+        commands: &[String],
+        parallel: bool,
+    ) -> Result<Vec<String>> {
+        let workspace = self.cfg.workspace();
+        let parallel = parallel && !commands.iter().any(|c| control::internal(c));
+        let mut pending = FuturesUnordered::new();
+        let mut results = vec![String::new(); calls.len()];
+        for (i, (call, cmd)) in calls.iter().zip(commands).enumerate() {
+            if !self.approve(cmd).await {
+                self.session.interrupt(&call.id, "permission denied")?;
+                self.tools.push(
+                    json!({"name":"terminal","call_id":call.id,"command":cmd,"status":"denied"}),
+                );
+                results[i] = "permission denied".into();
+                continue;
+            }
+            let invocation = self.session.dispatch(&call.id, cmd)?;
+            (self.notify)(Notice::Running(cmd.clone()));
+            if parallel {
+                let workspace = &workspace;
+                pending.push(async move { (i, invocation.shell(workspace).await) });
+                continue;
+            }
+            let result = if control::display(cmd) {
+                let line = invocation.control(str::to_owned);
+                match crate::media::display(&workspace, line).await {
+                    Ok(preview) => {
+                        (self.notify)(Notice::Image(preview));
+                        Output {
+                            text: "image ready".into(),
+                            ok: true,
+                            code: 0,
+                            truncated: false,
+                            unknown: false,
+                        }
+                    }
+                    Err(e) => Output::failure(e),
+                }
+            } else if control::internal(cmd) {
+                invocation.control(|line| {
+                    self.context
+                        .execute(self.cfg, self.session, line, calls.len())
+                })
+            } else {
+                invocation.shell(&workspace).await
+            };
+            results[i] = self.receive(&call.id, cmd, result)?;
+        }
+        while let Some((i, result)) = pending.next().await {
+            results[i] = self.receive(&calls[i].id, &commands[i], result)?;
+        }
+        Ok(results)
+    }
+}

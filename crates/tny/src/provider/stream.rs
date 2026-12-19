@@ -1,0 +1,242 @@
+use super::Reply;
+use crate::config::Wire;
+use anyhow::{Context, Result, bail, ensure};
+use serde_json::{Value as V, json};
+use std::collections::BTreeMap;
+
+#[derive(Default)]
+struct Function {
+    id: String,
+    name: String,
+    args: String,
+}
+
+#[derive(Default)]
+struct Stream {
+    reply: Reply,
+    functions: BTreeMap<u64, Function>,
+    items: BTreeMap<u64, V>,
+    reasoning: String,
+    details: Vec<V>,
+    completed: bool,
+}
+
+fn parts(s: &V) -> &[V] {
+    s.as_array().map(Vec::as_slice).unwrap_or(&[])
+}
+fn string(s: &V) -> &str {
+    s.as_str().unwrap_or("")
+}
+
+impl Stream {
+    fn text(&mut self, s: &str, delta: &mut dyn FnMut(&str)) {
+        if !s.is_empty() {
+            self.reply.text.push_str(s);
+            delta(s);
+        }
+    }
+    fn consume(&mut self, wire: Wire, v: &V, delta: &mut dyn FnMut(&str)) -> Result<()> {
+        ensure!(
+            v["error"].is_null() && v["type"] != "error",
+            "provider returned a stream error"
+        );
+        if wire == Wire::Chat {
+            if !v["usage"].is_null() {
+                self.reply.usage = v["usage"].clone();
+            }
+            let choice = &v["choices"][0];
+            if choice.is_null() {
+                return Ok(());
+            }
+            ensure!(!self.completed, "unexpected chat data after finish");
+            let msg = if choice["delta"].is_null() {
+                &choice["message"]
+            } else {
+                &choice["delta"]
+            };
+            self.text(string(&msg["content"]), delta);
+            self.text(string(&msg["refusal"]), delta);
+            self.reasoning.push_str(string(&msg["reasoning_content"]));
+            self.details
+                .extend_from_slice(parts(&msg["reasoning_details"]));
+            for (i, c) in parts(&msg["tool_calls"]).iter().enumerate() {
+                let f = self
+                    .functions
+                    .entry(c["index"].as_u64().unwrap_or(i as u64))
+                    .or_default();
+                f.id.push_str(string(&c["id"]));
+                f.name.push_str(string(&c["function"]["name"]));
+                f.args.push_str(string(&c["function"]["arguments"]));
+            }
+            if let Some(reason) = choice["finish_reason"].as_str() {
+                ensure!(
+                    matches!(reason, "stop" | "tool_calls"),
+                    "incomplete chat response ({reason})"
+                );
+                self.completed = true;
+            }
+            return Ok(());
+        }
+        ensure!(!self.completed, "unexpected data after response.completed");
+        let idx = v["output_index"].as_u64().unwrap_or(0);
+        match string(&v["type"]) {
+            "response.output_text.delta" | "response.refusal.delta" => {
+                self.text(string(&v["delta"]), delta)
+            }
+            "response.output_item.added" | "response.output_item.done" => {
+                self.items.insert(idx, v["item"].clone());
+            }
+            "response.function_call_arguments.delta" => {
+                let f = self.items.entry(idx).or_default();
+                let mut args = string(&f["arguments"]).to_owned();
+                args.push_str(string(&v["delta"]));
+                f["arguments"] = json!(args);
+            }
+            "response.function_call_arguments.done" => {
+                self.items.entry(idx).or_default()["arguments"] = v["arguments"].clone()
+            }
+            "response.failed" | "response.incomplete" | "response.cancelled" => {
+                bail!("incomplete response ({})", string(&v["type"]))
+            }
+            "response.completed" | "" | "response" => {
+                let r = if v["response"].is_object() {
+                    &v["response"]
+                } else {
+                    v
+                };
+                ensure!(
+                    r["status"] == "completed" || (r["status"].is_null() && r["output"].is_array()),
+                    "incomplete response"
+                );
+                self.reply.usage = r["usage"].clone();
+                if let Some(items) = r["output"].as_array() {
+                    self.items = items
+                        .iter()
+                        .cloned()
+                        .enumerate()
+                        .map(|(i, x)| (i as u64, x))
+                        .collect();
+                }
+                self.completed = true;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    fn finish(mut self, wire: Wire, delta: &mut dyn FnMut(&str)) -> Result<Reply> {
+        ensure!(self.completed, "provider stream ended before completion");
+        if wire == Wire::Chat {
+            for (_, f) in self.functions {
+                self.reply.function(&f.id, &f.name, &f.args)?;
+            }
+            if !self.details.is_empty() {
+                self.reply.replay = Some(json!({"details":self.details}));
+            } else if !self.reasoning.is_empty() {
+                self.reply.replay = Some(json!({"chat":self.reasoning}));
+            }
+        } else {
+            let mut reasoning = vec![];
+            let mut text = String::new();
+            for (_, item) in self.items {
+                match string(&item["type"]) {
+                    "function_call" => self.reply.function(
+                        string(&item["call_id"]),
+                        string(&item["name"]),
+                        string(&item["arguments"]),
+                    )?,
+                    "reasoning" if item["encrypted_content"].is_string() => {
+                        let mut block = json!({"type":"reasoning","encrypted_content":item["encrypted_content"],"summary":item["summary"]});
+                        if block["summary"].is_null() {
+                            block["summary"] = json!([]);
+                        }
+                        reasoning.push(block);
+                    }
+                    "message" => {
+                        for part in parts(&item["content"]) {
+                            text.push_str(string(&part["text"]));
+                            text.push_str(string(&part["refusal"]));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !reasoning.is_empty() {
+                self.reply.replay = Some(json!({"responses":reasoning}));
+            }
+            if !text.is_empty() {
+                if let Some(suffix) = text.strip_prefix(&self.reply.text)
+                    && !suffix.is_empty()
+                {
+                    delta(suffix);
+                }
+                self.reply.text = text;
+            }
+        }
+        Ok(self.reply)
+    }
+}
+
+pub async fn read(
+    mut response: reqwest::Response,
+    wire: Wire,
+    delta: &mut (dyn FnMut(&str) + Send),
+) -> Result<Reply> {
+    let mut state = Stream::default();
+    let mut buffer = Vec::new();
+    let mut offset = 0usize;
+    let mut data = String::new();
+    let mut is_json = None;
+    let mut size = 0;
+    while let Some(chunk) = response.chunk().await? {
+        size += chunk.len();
+        ensure!(size <= 64 << 20, "oversize provider response");
+        buffer.extend_from_slice(&chunk);
+        if is_json.is_none() {
+            is_json = buffer
+                .iter()
+                .find(|b| !b.is_ascii_whitespace())
+                .map(|b| *b == b'{');
+        }
+        if is_json == Some(true) {
+            continue;
+        }
+        let mut start = 0;
+        while let Some(end) = buffer[offset..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map(|n| offset + n)
+        {
+            let line = std::str::from_utf8(&buffer[start..end])?.trim_end_matches('\r');
+            if let Some(value) = line.strip_prefix("data:") {
+                data.push_str(value.trim_start());
+                data.push('\n');
+            } else if line.is_empty() && !data.is_empty() {
+                if data.trim() != "[DONE]" {
+                    state.consume(
+                        wire,
+                        &serde_json::from_str(&data).context("invalid stream event")?,
+                        delta,
+                    )?;
+                }
+                data.clear();
+            }
+            start = end + 1;
+            offset = start;
+        }
+        if start > 0 {
+            buffer.drain(..start);
+        }
+        offset = buffer.len();
+    }
+    if is_json == Some(true) {
+        state.consume(wire, &serde_json::from_slice(&buffer)?, delta)?;
+    } else {
+        if let Some(value) = std::str::from_utf8(&buffer)?.strip_prefix("data:") {
+            data.push_str(value.trim());
+        }
+        if !data.is_empty() && data.trim() != "[DONE]" {
+            state.consume(wire, &serde_json::from_str(&data)?, delta)?;
+        }
+    }
+    state.finish(wire, delta)
+}

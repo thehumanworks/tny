@@ -1,0 +1,21 @@
+id: journal-state
+language: Rust
+severity: error
+message: Apply journal state only after validating and appending an event or replaying the log.
+files:
+  - crates/kernel/src/journal.rs
+rule:
+  all:
+    - any:
+        - pattern: $OWNER.pending.insert($$$ARGS)
+        - pattern: $OWNER.pending.remove($$$ARGS)
+        - pattern: $OWNER.pending.clear()
+        - pattern: $OWNER.keep = $INDICES
+        - pattern: $OWNER.messages.push($VALUE)
+    - not:
+        inside:
+          kind: function_item
+          stopBy: end
+          has:
+            field: name
+            regex: ^apply$

@@ -1,0 +1,527 @@
+mod commands;
+mod editor;
+mod screen;
+mod terminal;
+
+use crate::{
+    agent::{self, Notice, Notify, Prompt},
+    assets::{Assets, Files},
+    config::{Args, Config},
+    control,
+    input::{Input, Key, Mode},
+    provider::{self, Model},
+};
+use anyhow::Result;
+use editor::{Catalog, Editor, Kind};
+use screen::Screen;
+use std::{collections::VecDeque, sync::Arc, time::Duration};
+use tny_kernel::journal::{Info, Media, Session};
+use tny_ui::{rex::State, *};
+use tokio::sync::{
+    mpsc::{self, UnboundedSender},
+    oneshot,
+};
+
+struct Worker {
+    cfg: Config,
+    session: Option<Session>,
+    id: String,
+    title: String,
+    status: String,
+    editor: Editor,
+    draft: Option<Editor>,
+    media: Vec<Media>,
+    attached: Option<String>,
+    stop: Option<oneshot::Sender<()>>,
+    confirm: Option<(String, oneshot::Sender<bool>)>,
+    pending: VecDeque<Prompt>,
+    unread: bool,
+    failed: bool,
+    backlog: VecDeque<String>,
+    streaming: String,
+    live: Canvas,
+    card: Canvas,
+    voice: Option<oneshot::Sender<()>>,
+    return_audio: Option<oneshot::Sender<String>>,
+}
+
+impl Worker {
+    fn new(cfg: Config, session: Option<Session>, n: usize) -> Self {
+        let id = session
+            .as_ref()
+            .map_or_else(|| format!("job{n}"), |s| s.id().into());
+        Self {
+            cfg,
+            session,
+            id,
+            title: format!("Agent {n}"),
+            status: String::new(),
+            editor: Editor::default(),
+            draft: None,
+            media: vec![],
+            attached: None,
+            stop: None,
+            confirm: None,
+            pending: VecDeque::new(),
+            unread: false,
+            failed: false,
+            backlog: VecDeque::new(),
+            streaming: String::new(),
+            live: Canvas::default(),
+            card: Canvas::default(),
+            voice: None,
+            return_audio: None,
+        }
+    }
+    fn summary(&self) -> String {
+        let status = if self.confirm.is_some() {
+            "! approval"
+        } else if self.busy() {
+            "◌ working"
+        } else if self.failed {
+            "× stopped"
+        } else if self.voice.is_some() {
+            "◉ listening"
+        } else if self.unread {
+            "◆ finished"
+        } else if !self.editor.text.is_empty() && self.draft.is_none() {
+            "✎ draft"
+        } else {
+            "○ ready"
+        };
+        let count = self.pending.len();
+        let queue = if count > 0 {
+            format!("  +{count} queued")
+        } else {
+            String::new()
+        };
+        format!("{status:<11}  {}{queue}", self.title)
+    }
+
+    fn busy(&self) -> bool {
+        !self.status.is_empty()
+    }
+    fn stop(&mut self) {
+        if let Some(tx) = self.stop.take() {
+            let _ = tx.send(());
+        }
+        self.pending.clear();
+        self.confirm = None;
+    }
+}
+
+enum Update {
+    Files(u64, Result<Files>),
+    Models(u64, Result<Vec<Model>>),
+    Agent(usize, Notice),
+    Finish(usize, Box<Session>, Option<String>),
+    Shell(usize, Result<tny_kernel::terminal::Output>),
+    Pasted(usize, Result<Media>),
+    Voice(usize, u64, crate::voice::Event),
+}
+
+struct App {
+    work: Vec<Worker>,
+    active: usize,
+    tx: UnboundedSender<Update>,
+    screen: Screen,
+    mode: Option<Mode>,
+    input: Input,
+    assets: Assets,
+    files: Option<Files>,
+    file_epoch: u64,
+    models: Vec<Model>,
+    model_epoch: u64,
+    loading: bool,
+    error: Option<String>,
+    sessions: Vec<Info>,
+    frame: usize,
+    alert: Option<String>,
+    dirty: bool,
+    exiting: bool,
+    voice_epoch: u64,
+    term: terminal::Features,
+}
+
+pub async fn start(cfg: Config, args: &Args) -> Result<()> {
+    let mut session = if args.resume.is_some() || args.harness.is_some() {
+        Some(control::open(&cfg, args.resume.as_deref())?)
+    } else {
+        None
+    };
+    if let Some(path) = &args.harness {
+        session
+            .as_mut()
+            .unwrap()
+            .install(&std::fs::read_to_string(path)?)?;
+    }
+    let assets = Assets::scan(&cfg);
+    let mut worker = Worker::new(cfg, session, 1);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let input = Input::new();
+    let mode = Mode::enter(true)?;
+    let mut screen = Screen::default();
+    screen.dims = screen::size();
+    if let Some(session) = &worker.session
+        && session.turns() > 0
+    {
+        worker.title = worker.id.clone();
+    }
+    let mut app = App {
+        work: vec![worker],
+        active: 0,
+        tx,
+        screen,
+        input,
+        mode: Some(mode),
+        assets,
+        files: None,
+        file_epoch: 0,
+        models: vec![],
+        model_epoch: 0,
+        loading: false,
+        error: None,
+        sessions: vec![],
+        frame: 0,
+        alert: None,
+        dirty: true,
+        exiting: false,
+        voice_epoch: 0,
+        term: terminal::Features::new(),
+    };
+    app.intro();
+    app.scan();
+    for path in &args.attach {
+        app.attach(0, crate::media::read(path)?)?;
+    }
+    app.resume_record();
+    app.publish(0, State::Idle, "Ready");
+    let mut tick = tokio::time::interval(Duration::from_millis(40));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut resize = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change())?;
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut hangup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
+    loop {
+        if app.exiting && app.work.iter().all(|a| !a.busy()) {
+            break;
+        }
+        if app.dirty
+            && (!app.input.queued()
+                || !app.screen.output.is_empty()
+                || app.work[app.active].confirm.is_some())
+        {
+            app.draw()?;
+            app.dirty = false;
+        }
+        tokio::select! {
+            _=terminate.recv()=>app.quit(),
+            _=hangup.recv()=>app.quit(),
+            _=tokio::signal::ctrl_c()=>app.quit(),
+            _=resize.recv()=>{
+                app.screen.dims=screen::size();app.dirty=true;
+            }
+            _=tick.tick()=>{
+                app.frame=app.frame.wrapping_add(1);
+                if app.work[app.active].busy() && app.frame.is_multiple_of(2){
+                    let a=&mut app.work[app.active];
+                    if !a.streaming.is_empty(){a.live.update(&a.streaming,false);}
+                    app.dirty=true;
+                }
+            }
+            Some(update)=rx.recv()=>{
+                let draw=!matches!(&update,Update::Agent(_,Notice::Text(_)));
+                if let Err(e)=app.update(update).await{app.fail(e);}
+                app.dirty|=draw;
+            }
+            byte=app.input.byte(),if !app.exiting=>{
+                if let Some(c)=byte {
+                    let key=app.input.decode(c).await?;
+                    if !matches!(key,Key::Ignore|Key::Osc(_)|Key::Graphics|Key::Focus(_)){app.alert=None;}
+                    if let Err(e)=app.key(key).await{app.fail(e);}
+                }else{app.quit();}
+                app.dirty=true;
+            }
+        }
+    }
+    for i in 0..app.work.len() {
+        app.publish(i, State::Clear, "");
+    }
+    app.term.clear_resume(&mut app.screen.output);
+    app.screen.output.push_str("\x1b[?1004l");
+    app.screen.suspend()?;
+    Ok(())
+}
+
+impl App {
+    fn quit(&mut self) {
+        for a in &mut self.work {
+            a.stop();
+            a.voice.take();
+        }
+        self.exiting = true;
+    }
+    fn current(&mut self) -> &mut Worker {
+        &mut self.work[self.active]
+    }
+    fn editor(&mut self) -> &mut Editor {
+        &mut self.current().editor
+    }
+    fn cfg(&self) -> &Config {
+        &self.work[self.active].cfg
+    }
+    fn fail(&mut self, e: anyhow::Error) {
+        let reason = clean(&format!("{e:#}"));
+        self.screen.print(format!(" {ROSE}tny: {reason}"));
+    }
+    fn scan(&mut self) {
+        self.files = None;
+        self.file_epoch += 1;
+        let epoch = self.file_epoch;
+        let (tx, cfg) = (self.tx.clone(), self.cfg().clone());
+        tokio::spawn(async move {
+            let _ = tx.send(Update::Files(epoch, Files::scan(&cfg).await));
+        });
+    }
+    fn lookup(&mut self) {
+        self.model_epoch += 1;
+        let epoch = self.model_epoch;
+        self.loading = true;
+        self.error = None;
+        let (tx, cfg) = (self.tx.clone(), self.cfg().clone());
+        tokio::spawn(async move {
+            let _ = tx.send(Update::Models(epoch, provider::models(&cfg).await));
+        });
+    }
+    fn refresh(&mut self) {
+        let a = &self.work[self.active];
+        let (kind, _) = a.editor.trigger();
+        let prior = a.editor.menu.kind;
+        if kind == Kind::Model && prior != kind {
+            self.lookup();
+        } else if prior == Kind::Model && kind != prior && self.loading {
+            self.loading = false;
+            self.model_epoch += 1;
+        }
+        if matches!(kind, Kind::Resume | Kind::Recall) && kind != prior {
+            self.sessions = control::sessions(self.cfg()).unwrap_or_default();
+            if kind == Kind::Recall {
+                self.sessions.extend(crate::classic::list(self.cfg()));
+            }
+        }
+        let titles = if kind == Kind::Agent {
+            self.work.iter().map(Worker::summary).collect()
+        } else {
+            vec![]
+        };
+        let a = &mut self.work[self.active];
+        a.editor.menu(Catalog {
+            cfg: &a.cfg,
+            assets: &self.assets,
+            files: self.files.as_ref(),
+            models: if self.loading { &[] } else { &self.models },
+            loading: self.loading,
+            error: self.error.as_deref(),
+            sessions: &self.sessions,
+            agents: &titles,
+        });
+    }
+    fn line(&mut self, i: usize, text: impl Into<String>) {
+        if self.active == i {
+            self.screen.print(text.into());
+        } else {
+            let a = &mut self.work[i];
+            let text = text.into();
+            let mut bytes = a.backlog.iter().map(String::len).sum::<usize>() + text.len();
+            while a.backlog.len() >= 128 || bytes > 4 << 20 {
+                let Some(old) = a.backlog.pop_front() else {
+                    break;
+                };
+                bytes -= old.len();
+            }
+            a.backlog.push_back(text);
+            a.unread = true;
+        }
+    }
+
+    fn start_job(&mut self, i: usize, prompt: Prompt) -> Result<()> {
+        let a = &mut self.work[i];
+        if a.busy() {
+            a.pending.push_back(prompt);
+            self.alert = Some("queued · ctrl-c stops and clears queue".into());
+            return Ok(());
+        }
+        let mut session = if let Some(s) = a.session.take() {
+            s
+        } else {
+            control::open(&a.cfg, None)?
+        };
+        if session.turns() == 0 && !prompt.text.trim().is_empty() {
+            a.title = clip(&prompt.text, 34);
+        }
+        a.id = session.id().into();
+        let (cancel, rx) = oneshot::channel();
+        a.stop = Some(cancel);
+        a.failed = false;
+        a.status = "Starting".into();
+        a.card = Canvas::default();
+        a.streaming.clear();
+        let answer = a.return_audio.take();
+        let cfg = a.cfg.clone();
+        let tx = self.tx.clone();
+        self.publish(i, State::Working, "Thinking");
+        self.resume_record();
+        tokio::spawn(async move {
+            let sender = tx.clone();
+            let on: Notify = Arc::new(move |event| {
+                let _ = sender.send(Update::Agent(i, event));
+            });
+            let report = agent::turn(&cfg, &mut session, prompt, &on, async {
+                let _ = rx.await;
+            })
+            .await;
+            if let Some(tx) = answer {
+                let _ = tx.send(report.error.clone().unwrap_or(report.output));
+            }
+            let _ = tx.send(Update::Finish(i, Box::new(session), report.error));
+        });
+        Ok(())
+    }
+
+    fn report(&mut self, i: usize, notice: Notice) {
+        let a = &mut self.work[i];
+        match notice {
+            Notice::Text(s) => {
+                a.streaming.push_str(&s);
+            }
+            Notice::Message(s) => {
+                a.streaming.clear();
+                a.live = Canvas::default();
+                a.card = Canvas::default();
+                a.card.update(&s, true);
+                let rendered = a.card.render(self.screen.dims.0 - 1).join("\n");
+                self.line(i, rendered);
+            }
+            Notice::Image(image) => self.show_image(i, image),
+            Notice::Info(s) => self.line(i, format!(" {AMBER}{}", clean(&s))),
+            Notice::Thinking => {
+                a.status = "Thinking".into();
+                self.publish(i, State::Working, "Thinking");
+            }
+            Notice::Running(s) => {
+                let line = clip(s.lines().next().unwrap_or(""), self.screen.dims.0 - 5);
+                a.status = format!("Running {line}");
+                self.line(i, format!(" {SKY}$ {line}"));
+                self.publish(i, State::Working, "Running a command");
+            }
+            Notice::Confirm(cmd, tx) => {
+                let details = single(&cmd).len() + 11 >= self.screen.dims.0 || cmd.contains('\n');
+                a.confirm = Some((cmd.clone(), tx));
+                if details {
+                    self.line(i, format!(" {AMBER}Review command{CLEAR}\n{}", clean(&cmd)));
+                }
+                self.publish(i, State::Permission, "Approve terminal command");
+            }
+            Notice::Receipt { ok, text } => {
+                let mut lines = text.lines();
+                let status = lines.next().unwrap_or("");
+                let snippet = lines.next().unwrap_or("");
+                let color = if ok { SOFT } else { ROSE };
+                let line = clip(
+                    if snippet.is_empty() { status } else { snippet },
+                    self.screen.dims.0 - 6,
+                );
+                self.line(i, format!(" {FAINT}╰─ {color}{line}"));
+            }
+            Notice::Stats(u) => {
+                let mut label = u.line();
+                if label.len() >= self.screen.dims.0
+                    && let Some(i) = label.find(" in ").or_else(|| label.find("tokens n/a"))
+                    && let Some(j) = label[..i].rfind(" · ")
+                {
+                    label.replace_range(j..j + " · ".len(), "\n ");
+                }
+                self.line(i, format!(" {SOFT}{label}"));
+            }
+        }
+    }
+}
+impl App {
+    async fn update(&mut self, update: Update) -> Result<()> {
+        match update {
+            Update::Agent(i, event) => self.report(i, event),
+            Update::Finish(i, session, error) => {
+                let a = &mut self.work[i];
+                a.session = Some(*session);
+                a.confirm = None;
+                a.status.clear();
+                a.stop = None;
+                a.streaming.clear();
+                a.failed = error.is_some();
+                if let Some(e) = error {
+                    self.line(i, format!(" {ROSE}tny: {}", clean(&e)));
+                    self.publish(i, State::Error, "Agent stopped");
+                } else {
+                    self.publish(i, State::Done, "Answer ready");
+                }
+                if let Some(p) = self.work[i].pending.pop_front() {
+                    self.start_job(i, p)?;
+                }
+            }
+            Update::Shell(i, result) => {
+                let a = &mut self.work[i];
+                a.status.clear();
+                a.stop = None;
+                a.failed = !result.as_ref().is_ok_and(|o| o.ok);
+                match result {
+                    Ok(out) => {
+                        let label = format!("shell exit {}", out.code);
+                        let text = clean(&out.text);
+                        self.work[i].attached = Some(text.clone());
+                        self.line(i, text.trim_end());
+                        self.line(i, format!(" {SOFT}{label}"));
+                    }
+                    Err(e) => self.line(i, format!(" {ROSE}{}", clean(&e.to_string()))),
+                }
+                self.publish(i, State::Idle, "Ready");
+                if let Some(p) = self.work[i].pending.pop_front() {
+                    self.start_job(i, p)?;
+                }
+            }
+            Update::Pasted(i, media) => self.attach(i, media?)?,
+            Update::Voice(i, epoch, event)
+                if self.voice_epoch == epoch && self.work[i].voice.is_some() =>
+            {
+                self.speech(i, event)?
+            }
+            Update::Models(epoch, result) if epoch == self.model_epoch => {
+                self.loading = false;
+                match result {
+                    Ok(models) => self.models = models,
+                    Err(e) => {
+                        self.error = Some(format!("models unavailable · {e}"));
+                        self.models.clear();
+                    }
+                }
+                self.arrived(Kind::Model).await?;
+            }
+            Update::Files(epoch, result) if epoch == self.file_epoch => {
+                self.files = Some(result?);
+                self.arrived(Kind::File).await?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    async fn arrived(&mut self, kind: Kind) -> Result<()> {
+        if self.editor().trigger().0 == kind {
+            let queued = self.editor().queued.take();
+            self.editor().menu.kind = kind;
+            self.refresh();
+            if let Some(run) = queued {
+                self.accept(run).await?;
+            }
+        }
+        Ok(())
+    }
+}

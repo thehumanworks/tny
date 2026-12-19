@@ -1,6 +1,6 @@
 { lib, stdenv, curl, openssl, runtimeShell, library ? false }:
 stdenv.mkDerivation {
-  pname = if library then "libtny" else "tny";
+  pname = if library then "libtny" else "tny-classic";
   version = (builtins.fromJSON (builtins.readFile ../release.json)).version;
   src = import ./source.nix { inherit lib; };
   buildInputs = [ curl ] ++ lib.optional (!library) openssl;
@@ -12,8 +12,8 @@ stdenv.mkDerivation {
     "CURL_LIB=${lib.getLib curl}/lib/libcurl${stdenv.hostPlatform.extensions.sharedLibrary}"
     "LTO=-flto"
   ];
-  buildFlags = [ (if library then "lib" else "all") ];
-  installTargets = [ (if library then "install-lib" else "install") ];
+  buildFlags = [ (if library then "lib" else "classic") ];
+  installTargets = [ (if library then "install-lib" else "install-classic") ];
   meta = {
     description = "Native agent harness with explicit context control";
     license = lib.licenses.mit;

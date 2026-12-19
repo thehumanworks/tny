@@ -1,0 +1,8 @@
+id: kernel-launch
+valid:
+  - 'fn job() { invocation.shell(&workspace); }'
+invalid:
+  - 'fn job() { Command::new("sh"); }'
+  - 'fn job() { std::process::Command::new("sh").arg("-c"); }'
+  - 'fn job() { tokio::process::Command::new("ssh"); }'
+  - 'fn job() { unsafe { libc::system(cmd); } }'

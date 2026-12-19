@@ -1,0 +1,29 @@
+[package]
+name = "tny"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tny-kernel = { path = "../kernel" }
+tny-ui = { path = "../ui" }
+base64.workspace = true
+libc.workspace = true
+unicode-width.workspace = true
+anthropic = { version = "0.3", default-features = false, features = ["native-tls","reqwest-0_13"] }
+clap = { version = "4", features = ["derive","wrap_help"] }
+futures-util = { version = "0.3", features = ["sink"] }
+openssl = "0.10"
+reqwest = { version = "0.13", default-features = false, features = ["native-tls","json","form","stream","query","multipart","system-proxy"] }
+time = { version = "0.3", features = ["formatting", "parsing"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "process", "net", "time", "io-util", "io-std", "sync"] }
+tokio-tungstenite = { version = "0.30", features = ["native-tls"] }
+unicode-segmentation = "1"
+url = "2"
+shlex = "2"
+image = { version = "0.25", default-features = false, features = ["png","jpeg","webp","gif"] }

@@ -1,0 +1,14 @@
+id: kernel-launch
+language: Rust
+severity: error
+message: Dispatch workspace work through the journal and the selected workspace.
+files:
+  - crates/**/*.rs
+ignores:
+  - crates/kernel/src/terminal.rs
+  - crates/tny/src/host.rs
+rule:
+  kind: call_expression
+  has:
+    field: function
+    regex: '(^|::)(Command::new|system|exec[lv]p?e?|popen)$'

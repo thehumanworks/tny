@@ -1,0 +1,265 @@
+use crate::auth::{Auth, OPENAI, Registration};
+use anyhow::{Context, Result, bail, ensure};
+use clap::Parser;
+use reqwest::Client;
+use serde_json::Value;
+use std::{env, path::PathBuf, time::Duration};
+use tny_kernel::store;
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "tny",
+    args_override_self = true,
+    version,
+    about = "Tiny · a programmable terminal agent",
+    after_help = "tny login [NAME] [--new|--device|--no-browser]\ntny ask [--json] [PROMPT]\ntny voice [--pcm] [--attach FILE]\ntny status | logout [--forget] | sessions | session ID | models\ntny harness show [--resume ID]\ntny rex [install]    Print the Rex extension or add it to init.lua\n\nIn Tiny   @ files   $ skills   / commands   ctrl-t agents   ctrl-r voice"
+)]
+pub struct Args {
+    /// openai, anthropic or a compatible provider
+    #[arg(long)]
+    pub provider: Option<String>,
+    /// OpenAI defaults to gpt-6.3-astra
+    #[arg(long)]
+    pub model: Option<String>,
+    /// Validate and install a Lua controller for this session
+    #[arg(long)]
+    pub harness: Option<PathBuf>,
+    #[arg(long,value_parser=["chat","responses","messages"])]
+    pub wire_api: Option<String>,
+    #[arg(long)]
+    pub effort: Option<String>,
+    #[arg(long)]
+    pub base_url: Option<String>,
+    #[arg(long)]
+    pub cwd: Option<PathBuf>,
+    /// Run all workspace commands over SSH
+    #[arg(long)]
+    pub remote: Option<String>,
+    #[arg(long)]
+    pub remote_cwd: Option<String>,
+    #[arg(long)]
+    pub resume: Option<String>,
+    #[arg(long, alias = "no-save")]
+    pub ephemeral: bool,
+    /// Machine-readable answer, requests, metrics and tool results
+    #[arg(long)]
+    pub json: bool,
+    /// Limit model and controller steps. Zero leaves the loop open.
+    #[arg(long, default_value_t = 0)]
+    pub max_steps: usize,
+    #[arg(long,value_parser=["ask","auto","full","allow"])]
+    pub permission_mode: Option<String>,
+    #[arg(long)]
+    pub context_window: Option<usize>,
+    #[arg(long)]
+    pub no_browser: bool,
+    #[arg(long)]
+    pub device: bool,
+    #[arg(long)]
+    pub new: bool,
+    #[arg(long)]
+    pub forget: bool,
+    /// Attach a local image, audio clip or video. Repeat for more files.
+    #[arg(long, alias = "image")]
+    pub attach: Vec<PathBuf>,
+    /// Use raw 24 kHz mono signed 16-bit PCM on stdin/stdout for voice
+    #[arg(long)]
+    pub pcm: bool,
+    #[arg(long)]
+    pub voice_model: Option<String>,
+    #[arg(value_name = "COMMAND")]
+    pub words: Vec<String>,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq, Debug)]
+pub enum Wire {
+    Responses,
+    Chat,
+    Messages,
+}
+#[derive(Clone)]
+pub struct Config {
+    pub home: PathBuf,
+    pub root: PathBuf,
+    pub cwd: PathBuf,
+    pub provider: String,
+    pub wire: Wire,
+    pub base: String,
+    pub model: String,
+    pub voice_model: String,
+    pub effort: Option<String>,
+    pub auth: Auth,
+    pub http: Client,
+    key: Option<String>,
+    key_name: String,
+    pub ephemeral: bool,
+    pub max_steps: usize,
+    pub confirm: bool,
+    pub window: usize,
+    pub remote: Option<String>,
+    pub remote_cwd: Option<String>,
+}
+#[derive(Clone)]
+pub enum Credentials {
+    Key(String),
+    Account(Registration),
+}
+impl Credentials {
+    pub async fn token(&self) -> Result<String> {
+        match self {
+            Self::Key(k) => Ok(k.clone()),
+            Self::Account(r) => r.token().await,
+        }
+    }
+}
+
+pub fn var(key: &str) -> Option<String> {
+    env::var(key).ok().filter(|s| !s.is_empty())
+}
+impl Config {
+    pub fn new(args: &Args, home: PathBuf) -> Result<Self> {
+        let cwd = args
+            .cwd
+            .clone()
+            .unwrap_or(env::current_dir()?)
+            .canonicalize()?;
+        ensure!(cwd.is_dir(), "invalid project directory");
+        let root = home.join(".tny");
+        let config: Value = serde_json::from_str(
+            &store::read(&root.join("settings.json"))?.unwrap_or_else(|| "{}".into()),
+        )?;
+        let provider = args
+            .provider
+            .clone()
+            .or_else(|| var("TNY_PROVIDER"))
+            .unwrap_or_else(|| "openai".into());
+        store::name(&provider)?;
+        let stem = provider.to_ascii_uppercase().replace('-', "_");
+        let profile = &config[&provider];
+        let setting = |key: &str| {
+            var(&format!("{stem}_{}", key.to_ascii_uppercase()))
+                .or_else(|| profile[key].as_str().map(String::from))
+        };
+        let (default_base, default_wire, default_model) = match provider.as_str() {
+            "openai" => (OPENAI, "responses", "gpt-6.3-astra"),
+            "anthropic" => ("https://api.anthropic.com", "messages", "claude-sonnet-4-6"),
+            "openrouter" => (
+                "https://openrouter.ai/api/v1",
+                "responses",
+                "openai/gpt-6.3-astra",
+            ),
+            _ => ("", "chat", ""),
+        };
+        let model = args
+            .model
+            .clone()
+            .or_else(|| setting("model"))
+            .unwrap_or_else(|| default_model.into());
+        let base = args
+            .base_url
+            .clone()
+            .or_else(|| setting("base_url"))
+            .unwrap_or_else(|| default_base.into())
+            .trim_end_matches('/')
+            .to_string();
+        let parsed = url::Url::parse(&base).context("set a provider base URL")?;
+        ensure!(
+            matches!(parsed.scheme(), "http" | "https")
+                && parsed.host().is_some()
+                && parsed.username().is_empty()
+                && parsed.password().is_none()
+                && parsed.query().is_none()
+                && parsed.fragment().is_none(),
+            "invalid base URL"
+        );
+        let wire = match args
+            .wire_api
+            .clone()
+            .or_else(|| setting("wire_api"))
+            .as_deref()
+            .unwrap_or(default_wire)
+        {
+            "responses" => Wire::Responses,
+            "chat" => Wire::Chat,
+            "messages" => Wire::Messages,
+            _ => bail!("expected responses, messages or chat"),
+        };
+        let key_name = format!("{stem}_API_KEY");
+        let http = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(20))
+            .read_timeout(Duration::from_secs(180))
+            .user_agent(concat!("tny/", env!("CARGO_PKG_VERSION")))
+            .build()?;
+        let auth = Auth::new(root.clone(), http.clone())?;
+        let window = args
+            .context_window
+            .or_else(|| setting("context_window")?.parse().ok())
+            .or_else(|| profile["context_window"].as_u64().map(|n| n as usize))
+            .unwrap_or(258000);
+        ensure!(window > 0, "context window must be positive");
+        Ok(Self {
+            home,
+            root,
+            cwd,
+            wire,
+            base,
+            model,
+            voice_model: args
+                .voice_model
+                .clone()
+                .or_else(|| var("TNY_VOICE_MODEL"))
+                .unwrap_or_else(|| "gpt-realtime-2.1".into()),
+            effort: args
+                .effort
+                .clone()
+                .or_else(|| setting("effort"))
+                .filter(|s| s != "default"),
+            key: var(&key_name),
+            key_name,
+            auth,
+            http,
+            provider,
+            window,
+            ephemeral: args.ephemeral,
+            max_steps: args.max_steps,
+            confirm: args.permission_mode.as_deref() == Some("ask"),
+            remote: args.remote.clone(),
+            remote_cwd: args.remote_cwd.clone(),
+        })
+    }
+    pub fn workspace(&self) -> tny_kernel::terminal::Workspace {
+        tny_kernel::terminal::Workspace {
+            cwd: self.cwd.clone(),
+            remote: self.remote.clone(),
+            remote_cwd: self.remote_cwd.clone(),
+        }
+    }
+    pub fn plan_eligible(&self) -> bool {
+        self.provider == "openai" && self.base == self.auth.endpoint && self.wire == Wire::Responses
+    }
+    pub fn credentials(&self) -> Result<Credentials> {
+        if let Some(k) = &self.key {
+            return Ok(Credentials::Key(k.clone()));
+        }
+        if self.provider == "local" {
+            return Ok(Credentials::Key(String::new()));
+        }
+        if self.plan_eligible() {
+            return Ok(Credentials::Account(self.auth.registration()?));
+        }
+        bail!("set {}. This endpoint requires an API key.", self.key_name)
+    }
+    pub fn status(&self) -> Result<String> {
+        if self.key.is_some() {
+            return Ok("API key".into());
+        }
+        if self.provider == "local" {
+            return Ok("local".into());
+        }
+        if self.plan_eligible() {
+            return self.auth.status();
+        }
+        Ok(format!("set {}", self.key_name))
+    }
+}
