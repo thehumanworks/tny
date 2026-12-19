@@ -179,21 +179,23 @@ impl Queue {
             unsafe { tny_audio_finish(self.handle, false) },
             "drain speakers",
         )?;
-        timeout(Duration::from_secs(5), async {
-            loop {
-                let mut running = 0;
-                // SAFETY: the query writes one UInt32 and retains no pointer.
-                check(
-                    unsafe { tny_audio_running(self.handle, &mut running) },
-                    "check speakers",
-                )?;
-                if running == 0 {
-                    return Ok(());
-                }
-                sleep(Duration::from_millis(10)).await;
+        timeout(Duration::from_secs(5), self.drain())
+            .await
+            .context("audio playback did not finish")?
+    }
+
+    async fn drain(&mut self) -> Result<()> {
+        loop {
+            let mut running = 0;
+            // SAFETY: the query writes one UInt32 and retains no pointer.
+            check(
+                unsafe { tny_audio_running(self.handle, &mut running) },
+                "check speakers",
+            )?;
+            if running == 0 {
+                return Ok(());
             }
-        })
-        .await
-        .context("audio playback did not finish")?
+            sleep(Duration::from_millis(10)).await;
+        }
     }
 }

@@ -11,13 +11,13 @@ void tny_mic_access(void *context, void (*reply)(void *, bool)) {
 // Hand ownership back to the Rust task without allocating, blocking or doing I/O.
 extern void tny_audio_ready(void *port, AudioQueueBufferRef buffer, UInt32 bytes);
 
-static void recorded(void *port, AudioQueueRef queue, AudioQueueBufferRef buffer,
-                     const AudioTimeStamp *time, UInt32 packets,
-                     const AudioStreamPacketDescription *descriptions) {
+static void recorded(void *port, AudioQueueRef __unused queue, AudioQueueBufferRef buffer,
+                     const AudioTimeStamp * __unused time, UInt32 __unused packets,
+                     const AudioStreamPacketDescription * __unused descriptions) {
     tny_audio_ready(port, buffer, 0);
 }
 
-static void played(void *port, AudioQueueRef queue, AudioQueueBufferRef buffer) {
+static void played(void *port, AudioQueueRef __unused queue, AudioQueueBufferRef buffer) {
     tny_audio_ready(port, buffer, buffer->mAudioDataByteSize);
 }
 

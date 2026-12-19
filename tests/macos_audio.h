@@ -73,7 +73,7 @@ static OSStatus enqueue(Device *d, AudioQueueBufferRef b) {
 }
 #define AudioQueueEnqueueBuffer(q, b, n, desc) enqueue((Device *)q, b)
 #define AudioQueueStop(q, now) (((Device *)q)->draining = true, 0)
-#define AudioQueueGetProperty(q, prop, value, size) (*(UInt32 *)(value) = 0, 0)
+#define AudioQueueGetProperty(q, prop, value, size) ((void)(q), (void)(size), *(UInt32 *)(value) = 0, 0)
 
 static OSStatus dispose(Device *d) {
     if (!d->started || (d->output && !d->draining)) abort();
