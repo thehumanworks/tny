@@ -1927,7 +1927,7 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
 name = "tny"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "anthropic",
  "anyhow",
@@ -1954,7 +1954,7 @@ dependencies = [
 
 [[package]]
 name = "tny-kernel"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "libc",
@@ -1966,7 +1966,7 @@ dependencies = [
 
 [[package]]
 name = "tny-ui"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

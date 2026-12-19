@@ -81,11 +81,9 @@ with service(fixture) as (root, env), contextlib.ExitStack() as stack:
                     os.write(master, "a界\033[D".encode())
                     read(master, "\033[7m界\033[27m".encode())
                     os.write(master, b"\x15\033[102:70;5:1u\033[102:70;5:3u")
-                    inline = read(master, b"@ files")
-                    assert b"\033[?1000l\033[?1006l" in inline
+                    read(master, b"\033[?1000l\033[?1006l")
                     os.write(master, b"\033[27;5;102~")
-                    full = read(master, b"ctrl-f inline")
-                    assert b"\033[?1000h\033[?1006h" in full
+                    read(master, b"\033[?1000h\033[?1006h")
                 assert b"\033]11;?" in intro and b"\033[?2031h" in intro
                 os.write(master, b"\033]11;rgb:ffff/ffff/ffff\033\\")
                 read(master, b"38;2;69;88;107m")
