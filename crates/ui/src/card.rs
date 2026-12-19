@@ -1,28 +1,51 @@
 use super::*;
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::{borrow::Cow, collections::BTreeMap};
 
-pub const GUIDE: &str = r#"When a comparison, decision or changing values are clearer visually, use a fenced tny-ui block. One JSON object per line. Reuse id for live updates. Optional fields can be omitted.
+pub const GUIDE: &str = r#"When a comparison, decision or changing values are clearer visually, use a fenced tny-ui block. One JSON object per line. Reuse id for live updates. Use only the fields shown and omit unused ones. Put units in metric strings. Each bar is [short label, actual numeric value] in the same units. Never rescale the values.
 ~~~tny-ui
 {"id":"build","title":"Builds","metrics":[["Tests","41/42"],["Time","8s"]],"trend":[3,2,7],"bars":[["Linux",9],["Mac",6]],"progress":75,"table":[["Name","Time"],["check","2s"]],"text":"One failing test","slider":{"name":"Workers","min":1,"max":8,"value":3},"choices":[["Retry","Retry the failed test"]]}
 ~~~
 Choice values are plain draft replies, never commands. Keep ordinary answers in prose."#;
 
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum Cell {
+    Text(String),
+    Number(serde_json::Number),
+}
+
+impl Cell {
+    fn label(&self, unit: Option<&String>) -> Cow<'_, str> {
+        let value: Cow<'_, str> = match self {
+            Self::Text(text) => Cow::Borrowed(text),
+            Self::Number(n) => Cow::Owned(n.to_string()),
+        };
+        if let Some(unit) = unit
+            && !value.ends_with(unit.as_str())
+        {
+            return Cow::Owned(format!("{value} {unit}"));
+        }
+        value
+    }
+}
+
 // Models sometimes use the same quoted values for a label and its numeric series.
 #[derive(Clone, Copy, Debug, Deserialize)]
-#[serde(try_from = "serde_json::Value")]
+#[serde(try_from = "Cell")]
 struct Measure(f64);
 
-impl TryFrom<serde_json::Value> for Measure {
+impl TryFrom<Cell> for Measure {
     type Error = &'static str;
 
-    fn try_from(value: serde_json::Value) -> Result<Self, Self::Error> {
-        value
-            .as_f64()
-            .or_else(|| value.as_str()?.parse().ok())
-            .filter(|n| n.is_finite())
-            .map(Self)
-            .ok_or("expected a finite number")
+    fn try_from(value: Cell) -> Result<Self, Self::Error> {
+        match value {
+            Cell::Text(s) => s.trim().parse().ok(),
+            Cell::Number(n) => n.as_f64(),
+        }
+        .filter(|n| n.is_finite())
+        .map(Self)
+        .ok_or("expected a finite number")
     }
 }
 
@@ -32,16 +55,18 @@ struct Card {
     id: String,
     title: String,
     text: String,
-    metrics: Vec<(String, String)>,
+    metrics: Vec<(String, Cell)>,
+    units: BTreeMap<String, String>,
     trend: Vec<Measure>,
     bars: Vec<(String, Measure)>,
     progress: Option<Measure>,
-    table: Vec<Vec<String>>,
+    table: Vec<Vec<Cell>>,
     slider: Option<Slider>,
     choices: Vec<(String, String)>,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Slider {
     name: String,
     min: i32,
@@ -56,6 +81,8 @@ impl Card {
             && self.title.len() <= 512
             && self.text.len() <= 2048
             && self.metrics.len() <= 8
+            && self.units.len() <= 8
+            && self.units.values().all(|s| s.len() <= 32)
             && self.trend.len() <= 1024
             && self.bars.len() <= 16
             && self.choices.len() <= 9
@@ -145,7 +172,10 @@ fn render_card(
                 ));
                 line(format!(
                     "{BOLD}{INK}{}",
-                    group.iter().map(|(_, s)| pad(s, w)).collect::<String>()
+                    group
+                        .iter()
+                        .map(|(name, v)| pad(&v.label(c.units.get(name)), w))
+                        .collect::<String>()
                 ));
             }
         }
@@ -188,7 +218,8 @@ fn render_card(
         }
         let columns = c.table.iter().map(|r| r.len()).max().unwrap_or(0);
         if let Some(max) = (inner + 2).checked_div(columns) {
-            for (i, data) in c.table.iter().enumerate() {
+            for (i, row) in c.table.iter().enumerate() {
+                let data: Vec<_> = row.iter().map(|s| s.label(None)).collect();
                 let cells = if max < 6 {
                     clip(&data.join(" · "), inner)
                 } else {
@@ -444,6 +475,43 @@ mod tests {
         for invalid in ["NaN", "inf", "1e9999", "37.96 ms", ""] {
             ui.update(
                 &chart.replace(r#""37.96""#, &format!("\"{invalid}\"")),
+                true,
+            );
+            assert_eq!(ui.controls(), 0);
+        }
+    }
+
+    #[test]
+    fn numeric_cells_keep_units_and_never_turn_into_actions() {
+        let mut ui = Canvas::default();
+        let chart = r#"~~~tny-ui
+{"id":"search","metrics":[["Cold",39.92],["Warm",0.1],["P95","0.21 ms"]],"units":{"Cold":"ms","Warm":"ms","P95":"ms"},"table":[["Runs","First"],[6,39.92]],"bars":[["Cold","39.92"],["Warm","0.10"],["P95","0.21"]],"choices":[["Inspect","Inspect the run"]]}
+~~~"#;
+        ui.update(chart, true);
+        let view = ui.render(80);
+        let text = view.join("\n");
+        for value in ["39.92 ms", "0.1 ms", "0.21 ms", "Runs", "First"] {
+            assert!(text.contains(value), "{text}");
+        }
+        assert!(!text.contains("ms ms"));
+        let lengths: Vec<_> = view
+            .iter()
+            .map(|s| s.matches('━').count())
+            .filter(|n| *n > 0)
+            .collect();
+        assert_eq!(lengths.len(), 3);
+        assert!(lengths[0] > lengths[1] && lengths[1] > 0);
+        assert_eq!(
+            ui.action(Action::Accept).as_deref(),
+            Some("Inspect the run")
+        );
+        for invalid in [
+            r#""run":"echo""#,
+            r#""units":{"Warm":{"action":"run"}}"#,
+            r#""metrics":[["Cold",false]]"#,
+        ] {
+            ui.update(
+                &format!("~~~tny-ui\n{{\"id\":\"x\",{invalid},\"choices\":[[\"A\",\"B\"]]}}\n~~~"),
                 true,
             );
             assert_eq!(ui.controls(), 0);
