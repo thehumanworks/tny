@@ -190,9 +190,11 @@ Message Provider::next(Session &s, Usage &usage, IO &io) {
     char json[] = "Content-Type: application/json", no_continue[] = "Expect:";
     curl_slist headers{json, &bearer}, first{no_continue, &headers};
     option(curl, CURLOPT_HTTPHEADER, &first);
-    size_t prior = usage.input;
     ++usage.requests;
+    // Include the wait for the model, but exclude shell execution and approvals.
+    auto started = Usage::Clock::now();
     auto code = http().perform(curl);
+    usage.model += Usage::Clock::now() - started;
     long status = 0;
     http().getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
     if (status && status != 200) {
@@ -207,7 +209,7 @@ Message Provider::next(Session &s, Usage &usage, IO &io) {
     if (stream.error) std::rethrow_exception(stream.error);
     if (code != CURLE_OK) throw Error(http().strerror(code));
     auto reply = stream.finish();
-    s.last_input = usage.input - prior;
+    s.last_input = usage.input - stream.prior.input;
     s.meter = {s.last_input ? s.last_input : estimate, bytes};
     if (cfg.embedded && !reply.calls.empty()) throw Error("unexpected tool call");
     return reply;

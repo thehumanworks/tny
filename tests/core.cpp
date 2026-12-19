@@ -15,6 +15,8 @@ static void chunks(bool chat, const string &data) {
     for (size_t k = 0; k <= data.size(); ++k) {
         IO io;
         Usage usage;
+        usage.start = Usage::Clock::now();
+        usage.requests = 1;
         string rendered;
         io.text = [&](string_view s) { rendered += s; };
         Stream stream(io, usage, chat);
@@ -25,6 +27,7 @@ static void chunks(bool chat, const string &data) {
         auto &c = m.calls.front();
         assert(c.name == "terminal" && c.id == "c1" && c.args == R"({"command":"true"})");
         assert(usage.input == 17 && usage.cached == 11 && usage.output == 3);
+        assert(usage.first && usage.complete() && usage.cache_known());
         auto saved = m.json();
         assert(Message::from(Doc(saved)).json() == saved);
     }
@@ -94,11 +97,13 @@ data: {"type":"response.output_item.done","output_index":1,"item":{"type":"funct
 )");
     chunks(
         true,
-        R"(data: {"choices":[{"delta":{"content":"€","tool_calls":[{"index":0,"id":"c1","function":{"name":"terminal","arguments":"{\"command\":"}}]}}]}
+        R"(data: {"choices":[],"usage":{"prompt_tokens":17,"prompt_tokens_details":{"cached_tokens":11},"completion_tokens":1}}
+
+data: {"choices":[{"delta":{"content":"€","tool_calls":[{"index":0,"id":"c1","function":{"name":"terminal","arguments":"{\"command\":"}}]}}]}
 
 data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"true\"}"}}]},"finish_reason":"tool_calls"}]}
 
-data: {"choices":[],"usage":{"prompt_tokens":17,"prompt_tokens_details":{"cached_tokens":11},"completion_tokens":3}}
+data: {"choices":[],"usage":{"completion_tokens":3}}
 
 data: [DONE]
 

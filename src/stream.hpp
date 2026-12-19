@@ -9,6 +9,8 @@ namespace tny {
 struct Stream {
     IO &io;
     Usage &usage;
+    const Tokens prior = usage;
+    std::optional<size_t> prompt_tokens, output_tokens, cache_tokens;
     bool chat, complete = false, sse = false;
     Message msg{"assistant", ""};
     std::map<size_t, Call> calls;
@@ -18,14 +20,29 @@ struct Stream {
     std::exception_ptr error;
     Stream(IO &i, Usage &u, bool chat) : io(i), usage(u), chat(chat) {}
     void tokens(Value u) {
-        if (!u) return;
-        usage.input += u[chat ? "prompt_tokens" : "input_tokens"].integer();
-        usage.output += u[chat ? "completion_tokens" : "output_tokens"].integer();
-        usage.cached +=
-            u[chat ? "prompt_tokens_details" : "input_tokens_details"]["cached_tokens"].integer();
+        if (!u.object()) return;
+        // A stream can split or repeat its cumulative counts. Retain the
+        // latest value for each field, counted once against the pre-request totals.
+        auto update = [](std::optional<size_t> &count, Value v) {
+            if (yyjson_is_uint(v.v)) count = v.integer();
+        };
+        update(prompt_tokens, u[chat ? "prompt_tokens" : "input_tokens"]);
+        update(output_tokens, u[chat ? "completion_tokens" : "output_tokens"]);
+        update(cache_tokens,
+               u[chat ? "prompt_tokens_details" : "input_tokens_details"]["cached_tokens"]);
+        auto input = prompt_tokens.value_or(0), output = output_tokens.value_or(0);
+        size_t room = SIZE_MAX - prior.input - prior.output;
+        if (input > room || output > room - input) return;
+        bool known = prompt_tokens && cache_tokens && *cache_tokens <= input;
+        usage.input = prior.input + input;
+        usage.output = prior.output + output;
+        usage.cached = prior.cached + (known ? *cache_tokens : 0);
+        usage.reported = prior.reported + (prompt_tokens && output_tokens);
+        usage.cache_reports = prior.cache_reports + known;
     }
     void emit(string text) {
         if (text.empty()) return;
+        usage.mark_output();
         io.text(text);
         msg.content += text;
     }
@@ -37,6 +54,7 @@ struct Stream {
             c.name = v["name"].str(c.name);
             auto args = v["arguments"].str();
             if (!args.empty()) c.args = std::move(args);
+            if (!c.name.empty() || !c.args.empty()) usage.mark_output();
         } else if (type == "message") {
             auto content = v["content"];
             string t;
@@ -44,7 +62,10 @@ struct Stream {
                 auto part = content.at(j);
                 t += part["text"].str(part["refusal"].str());
             }
-            if (!t.empty()) texts[i] = std::move(t);
+            if (!t.empty()) {
+                usage.mark_output();
+                texts[i] = std::move(t);
+            }
         } else if (type == "reasoning" && v["encrypted_content"].is_string()) {
             reasoning[i] = v.dump();
         }
@@ -54,9 +75,9 @@ struct Stream {
         size_t i = v["output_index"].integer();
         if (type == "response.completed" || (!sse && v["output"].array())) {
             auto r = v["response"] ? v["response"] : v;
+            tokens(r["usage"]);
             if (r["status"].str("completed") != "completed")
                 throw Error("response did not complete");
-            tokens(r["usage"]);
             auto output = r["output"];
             if (output.count()) {
                 // The final response is authoritative, even if deltas were missing.
@@ -75,14 +96,18 @@ struct Stream {
             complete = true;
         } else if (type == "response.output_item.done" || type == "response.output_item.added")
             item(v["item"], i);
-        else if (type == "response.function_call_arguments.delta")
-            calls[i].args += v["delta"].str();
-        else if (type == "response.function_call_arguments.done")
-            calls[i].args = v["arguments"].str();
-        else if (type == "response.output_text.delta" || type == "response.refusal.delta")
+        else if (type == "response.function_call_arguments.delta" ||
+                 type == "response.function_call_arguments.done") {
+            auto &args = calls[i].args;
+            if (type.ends_with(".delta")) args += v["delta"].str();
+            else args = v["arguments"].str();
+            if (!args.empty()) usage.mark_output();
+        } else if (type == "response.output_text.delta" || type == "response.refusal.delta")
             emit(v["delta"].str());
-        else if (type == "response.failed" || type == "response.incomplete" || type == "error")
+        else if (type == "response.failed" || type == "response.incomplete" || type == "error") {
+            tokens(v["response"]["usage"]);
             throw Error(type + ": " + v["response"]["error"]["message"].str(v["message"].str()));
+        }
     }
     void completion(Value v) {
         tokens(v["usage"]);
@@ -103,6 +128,7 @@ struct Stream {
             c.id += x["id"].str();
             c.name += x["function"]["name"].str();
             c.args += x["function"]["arguments"].str();
+            if (!c.name.empty() || !c.args.empty()) usage.mark_output();
         }
         auto finish = choice["finish_reason"].str();
         if (finish.empty()) return;

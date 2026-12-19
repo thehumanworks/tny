@@ -124,6 +124,7 @@ static string terminal(Session &s, const Call &c, IO &io, bool single, bool &suc
 
 Result turn(Session &s, const string &prompt, IO &io, string_view attachments) {
     Result result;
+    result.usage.start = Usage::Clock::now();
     if (prompt.empty() || text_prefix(prompt.data(), prompt.size()) != prompt.size())
         throw Error("expected a UTF-8 prompt");
     if (s.cfg.embedded && s.cfg.key.empty()) throw Error("missing API key");
@@ -171,6 +172,7 @@ Result turn(Session &s, const string &prompt, IO &io, string_view attachments) {
         result.status = io.cancelled() ? 130 : 1;
     }
     s.save(result.status ? "error" : "done");
+    result.usage.elapsed = Usage::Clock::now() - result.usage.start;
     return result;
 }
 } // namespace tny

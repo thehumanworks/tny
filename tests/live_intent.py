@@ -92,6 +92,7 @@ def provider(key, model):
                     continue
                 event = json.loads(line[6:])
                 if event.get("type") == "response.completed":
+                    self.server.usage.append(event["response"]["usage"])
                     self.server.reply = "".join(
                         part["text"]
                         for item in event["response"]["output"]
@@ -107,6 +108,7 @@ def provider(key, model):
 
     with HTTPServer(("127.0.0.1", 0), Responses) as server:
         server.calls = 0
+        server.usage = []
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
@@ -120,6 +122,15 @@ def provider(key, model):
         finally:
             server.shutdown()
             thread.join()
+
+
+def totals(server, start):
+    assert len(server.usage) == server.calls > start
+    reports = server.usage[start:]
+    incoming = sum(u["input_tokens"] for u in reports)
+    outgoing = sum(u["output_tokens"] for u in reports)
+    cached = sum(u["input_tokens_details"]["cached_tokens"] for u in reports)
+    return incoming, outgoing, cached
 
 
 def compose(binary, local, remote, env, flags, server, model):
@@ -157,9 +168,15 @@ def compose(binary, local, remote, env, flags, server, model):
         t.send("\r")
         t.expect("Use $receipt. Read reference.txt")
         assert marker not in t.screen() and value not in t.screen()
+        start = server.calls
         t.send("\r")
         t.expect(marker, timeout=120)
         t.expect("@ files", 20)
+        incoming, outgoing, cached = totals(server, start)
+        t.expect(f"{incoming} in {outgoing} out")
+        hit = int(1000 * cached / incoming + 0.5) / 10
+        t.expect(f"cache {hit:g}% hit {100 - hit:g}% miss")
+        assert t.screen().count(" tok/s") == 1
         if model == "gpt-5.4-nano":
             assert server.effort == "low"
         assert marker in json.dumps(server.last_input), "skill did not reach the model"
@@ -213,6 +230,7 @@ def main(binary):
             ]
 
             def ask(*args):
+                start = server.calls
                 result = subprocess.run(
                     [*flags, "ask", "--json", *args],
                     check=False,
@@ -227,6 +245,21 @@ def main(binary):
                 turn = json.loads(result.stdout)
                 assert turn["output"].strip() == server.reply.strip(), (
                     "Tiny's final output differs from the completed OpenAI message"
+                )
+                incoming, outgoing, cached = totals(server, start)
+                u = turn["usage"]
+                assert u["requests"] == u["reported_requests"] == server.calls - start
+                assert (u["input_tokens"], u["output_tokens"]) == (incoming, outgoing)
+                assert u["total_tokens"] == incoming + outgoing
+                assert u["cached_input_tokens"] == cached
+                assert u["uncached_input_tokens"] == incoming - cached
+                assert abs(u["cache_hit_percent"] - 100 * cached / incoming) <= 0.051
+                assert u["cache_hit_percent"] + u["cache_miss_percent"] == 100
+                assert 0 < u["ttft_ms"] <= u["elapsed_ms"]
+                assert 0 < u["model_ms"] <= u["elapsed_ms"]
+                assert (
+                    abs(u["tokens_per_second"] - 1000 * outgoing / u["model_ms"])
+                    <= 0.051
                 )
                 return turn
 
@@ -258,7 +291,7 @@ def main(binary):
             )
             assert second["session_id"] == session and not second["tool_calls"]
             assert token in second["output"], "prior exchange was lost on resume"
-            print("ok  resumed the local session and recovered the value without tools")
+            print("ok  resumed without tools and matched both turns' usage to OpenAI")
             compose(binary, local, remote, {**client, **auth}, flags[1:], server, model)
 
 

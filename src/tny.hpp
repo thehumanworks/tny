@@ -1,5 +1,6 @@
 #pragma once
 #include "json.hpp"
+#include <chrono>
 #include <filesystem>
 #include <functional>
 #include <map>
@@ -75,9 +76,24 @@ struct Session {
     string control(const vector<string> &words, bool single);
     string capture(string_view output);
 };
-struct Usage {
-    size_t input = 0, output = 0, cached = 0, requests = 0;
+struct Tokens {
+    size_t input = 0, output = 0, cached = 0;
+    size_t reported = 0, cache_reports = 0;
+};
+struct Usage : Tokens {
+    using Clock = std::chrono::steady_clock;
+    using Millis = std::chrono::duration<double, std::milli>;
+    size_t requests = 0;
+    Clock::time_point start{};
+    Millis elapsed{}, model{};
+    std::optional<Millis> first;
+    void mark_output() {
+        if (!first) first = Clock::now() - start;
+    }
+    bool complete() const { return requests && reported == requests; }
+    bool cache_known() const { return complete() && input && cache_reports == requests; }
     string json() const;
+    string summary(size_t width) const;
 };
 struct IO {
     std::function<string()> access_token;

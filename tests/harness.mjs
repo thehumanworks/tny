@@ -4,6 +4,7 @@ import { createServer } from 'node:http'
 import { execFile, spawn } from 'node:child_process'
 import { mkdtempSync, mkdirSync, existsSync, readFileSync, writeFileSync, rmSync } from 'node:fs'
 import { once } from 'node:events'
+import { setTimeout as delay } from 'node:timers/promises'
 import { promisify } from 'node:util'
 import { resolve } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -15,7 +16,7 @@ mkdirSync(cwd)
 mkdirSync(cwd + '/.git')
 const run = promisify(execFile)
 const json = JSON.stringify
-let commands, requests, incomplete, embedded, counts = []
+let commands, requests, incomplete, embedded, counts = [], cached = []
 const details = [
     { type: 'reasoning.summary', summary: 'fixture', index: 0 },
     { type: 'reasoning.encrypted', data: 'opaque', index: 1 },
@@ -27,6 +28,7 @@ const server = createServer(async (req, res) => {
     const body = JSON.parse(data)
     const step = requests.length
     const tokens = counts[step] ?? 17
+    const cache = cached[step] === undefined ? undefined : { cached_tokens: cached[step] }
     requests.push(body)
     const chat = !!body.messages
     const router = req.url.startsWith('/api/')
@@ -44,6 +46,7 @@ const server = createServer(async (req, res) => {
     }))
     const events = []
     if (chat) {
+        assert.equal(body.stream_options.include_usage, true)
         if (router && cmd) for (const detail of details) {
             events.push({ choices: [{ delta: { reasoning_details: [detail] }, finish_reason: null }] })
         }
@@ -52,7 +55,9 @@ const server = createServer(async (req, res) => {
             function: { name: c.name, arguments: c.arguments },
         })) } : { content: 'done' }
         events.push({ choices: [{ delta, finish_reason: cmd ? 'tool_calls' : 'stop' }] })
-        if (tokens) events.push({ choices: [], usage: { prompt_tokens: tokens, completion_tokens: 3 } })
+        if (tokens) events.push({ choices: [], usage: {
+            prompt_tokens: tokens, completion_tokens: 3, prompt_tokens_details: cache,
+        } })
     } else {
         assert.equal(body.store, false)
         assert.equal(body.previous_response_id, undefined)
@@ -63,10 +68,19 @@ const server = createServer(async (req, res) => {
             events.push({ type: 'response.output_text.delta', delta: 'done' })
         if (!incomplete) events.push({
             type: 'response.completed',
-            response: { status: 'completed', usage: tokens ? { input_tokens: tokens, output_tokens: 3 } : undefined },
+            response: { status: 'completed', usage: tokens ? {
+                input_tokens: tokens, output_tokens: 3, input_tokens_details: cache,
+            } : undefined },
         })
     }
     res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+    if (!step && cached.length) {
+        // Metadata arrives before the first actual text or tool call.
+        const meta = chat ? { choices: [{ delta: { role: 'assistant' } }], usage: null }
+            : { type: 'response.created' }
+        res.write('data: ' + json(meta) + '\n\n')
+        await delay(30)
+    }
     res.end(events.map(e => 'data: ' + json(e) + '\r\n\r\n').join('') + 'data: [DONE]\n\n')
 })
 server.listen(0, '127.0.0.1')
@@ -90,6 +104,7 @@ async function ask(script, flags = [], status = 0, inputs = []) {
     const args = ['ask', '--json', ...flags, 'original goal']
     const result = await run(build + '/tny', args, opts).catch(e => e)
     assert.equal(result.code ?? 0, status, result.stderr)
+    assert.doesNotMatch(result.stderr, /tok\/s/)
     const response = JSON.parse(result.stdout)
     assert.equal(response.usage.requests, requests.length)
     if (status === 0) {
@@ -100,6 +115,50 @@ async function ask(script, flags = [], status = 0, inputs = []) {
         assert.equal(response.usage.output_tokens, reported.filter(Boolean).length * 3)
     }
     return response
+}
+
+async function turnStats(wire) {
+    const flags = ['--ephemeral', '--wire-api', wire]
+    cached = [100, 0]
+    const { usage: u } = await ask(['sleep 0.15'], flags, 0, [100, 300])
+    assert.equal(u.reported_requests, 2)
+    assert.equal(u.total_tokens, 406)
+    assert.equal(u.cached_input_tokens, 100)
+    assert.equal(u.uncached_input_tokens, 300)
+    assert.equal(u.cache_hit_percent, 25)
+    assert.equal(u.cache_miss_percent, 75)
+    assert.ok(u.ttft_ms >= 25 && u.elapsed_ms - u.ttft_ms >= 100)
+    assert.ok(u.model_ms >= 25 && u.elapsed_ms - u.model_ms >= 100)
+    assert.ok(Math.abs(u.tokens_per_second - 6000 / u.model_ms) < 0.06)
+    const partial = (await ask(['true'], flags, 0, [100, 0])).usage
+    assert.equal(partial.reported_requests, 1)
+    for (const key of ['total_tokens', 'tokens_per_second', 'cache_hit_percent',
+        'cache_miss_percent', 'uncached_input_tokens']) assert.equal(partial[key], null)
+    cached = [0]
+    const miss = (await ask([], flags)).usage
+    assert.equal(miss.cache_hit_percent, 0)
+    assert.equal(miss.cache_miss_percent, 100)
+    const mixed = (await ask(['true'], flags)).usage
+    assert.equal(mixed.total_tokens, 40)
+    assert.equal(mixed.cache_hit_percent, null)
+    assert.equal(mixed.cache_miss_percent, null)
+    cached = [18]
+    const invalid = (await ask([], flags)).usage
+    assert.equal(invalid.cache_hit_percent, null)
+    assert.equal(invalid.uncached_input_tokens, null)
+
+    counts = [17]
+    cached = [11]
+    commands = []
+    requests = []
+    const { stdout, stderr } = await run(build + '/tny', ['ask', ...flags, 'plain'], opts)
+    assert.equal(stdout, 'done\n')
+    assert.match(stderr, /^ [\d.]+ tok\/s · first [\d.]+m?s · total [\d.]+m?s · 17 in 3 out · cache 64.7% hit 35.3% miss\n$/)
+    cached = []
+    const noCache = (await ask([], flags)).usage
+    assert.equal(noCache.total_tokens, 20)
+    assert.equal(noCache.cache_hit_percent, null)
+    assert.equal(noCache.cache_miss_percent, null)
 }
 
 async function providers() {
@@ -322,6 +381,7 @@ async function test() {
     assert.equal(requests[0].model, defaultModel)
     await ask([], ['--ephemeral', '--model', 'gpt-6.2-sol'])
     assert.equal(requests[0].model, 'gpt-6.2-sol')
+    for (const wire of ['chat', 'responses']) await turnStats(wire)
     env.OPENAI_MODEL = 'gpt-6.2-sol'
     await ask([
         { name: 'run_code', args: { code: "open('hidden','w')" } },
@@ -357,6 +417,8 @@ async function test() {
     assert.ok(!existsSync(cwd + '/forbidden'))
     const stopped = await ask(['printf x'], ['--max-steps', '1'], 1)
     assert.match(stopped.error, /step limit/)
+    assert.equal(stopped.usage.total_tokens, 20)
+    assert.ok(stopped.usage.ttft_ms !== null && stopped.usage.elapsed_ms >= stopped.usage.ttft_ms)
     assert.equal(requests.length, 1)
     await isolation()
     await providers()

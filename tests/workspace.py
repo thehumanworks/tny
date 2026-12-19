@@ -92,6 +92,21 @@ class Provider(BaseHTTPRequestHandler):
                 event,
                 {"type": "response.completed", "response": {"status": "completed"}},
             ]
+        if self.server.usage:
+            incoming, outgoing, hits = self.server.usage.pop(0)
+            if body.get("messages"):
+                usage = {
+                    "prompt_tokens": incoming,
+                    "completion_tokens": outgoing,
+                    "prompt_tokens_details": {"cached_tokens": hits},
+                }
+                events.append({"choices": [], "usage": usage})
+            else:
+                events[-1]["response"]["usage"] = {
+                    "input_tokens": incoming,
+                    "output_tokens": outgoing,
+                    "input_tokens_details": {"cached_tokens": hits},
+                }
         data = (
             "".join("data: " + json.dumps(e) + "\n\n" for e in events).encode()
             + b"data: [DONE]\n\n"
@@ -113,6 +128,7 @@ def workspace():
         with ThreadingHTTPServer(("127.0.0.1", 0), Provider) as srv:
             srv.requests = []
             srv.commands = []
+            srv.usage = []
             srv.catalogs = []
             srv.catalog = {"data": []}
             srv.catalog_status = 200
@@ -558,14 +574,15 @@ def test_model_options():
                 t.expect("choose a model")
                 assert not srv.catalogs
                 t.send("\t")
-                screen = t.expect("New Model")
-                assert "1/3" in screen and "› lab/future:v2" in screen, screen
+                # tmux can capture a partial redraw before the menu footer arrives.
+                screen = t.expect("1/3 · ↑↓  enter apply")
+                assert "› lab/future:v2  ·  New Model" in screen, screen
                 assert screen.index("elsewhere") < screen.index("start  ·  current")
                 t.send("futu\t")
                 t.expect("> /model lab/future:v2")
                 t.send("\r/eff\t")
-                screen = t.expect("provider decides")
-                assert "1/3" in screen and "xhigh" not in screen
+                screen = t.expect("1/3 · ↑↓  enter apply")
+                assert "provider decides" in screen and "xhigh" not in screen
                 t.send("hi\t")
                 t.expect("> /effort high")
                 t.send("\r")
@@ -693,6 +710,38 @@ def test_catalog_failures():
             assert len(srv.catalogs) == 3
     print(
         "ok  model lookup ignores redirects, rejects invalid lists and respects literal paste"
+    )
+
+
+def test_turn_stats():
+    for wire, flags, cols in [("responses", [], 100), ("chat", ["--ephemeral"], 46)]:
+        with (
+            workspace() as (home, ws, env, srv),
+            terminal(BIN, ws, env, "--wire-api", wire, *flags, cols=cols, rows=15) as t,
+        ):
+            srv.commands = ["printf hello"]
+            srv.usage = [(100, 3, 100), (300, 4, 0), (11, 2, 11)]
+            t.send("use a tool\r")
+            t.finished(2)
+            t.expect("400 in 7 out · cache 25% hit 75% miss")
+            t.send("/sta\rnext turn\r")
+            t.finished(3)
+            t.expect("11 in 2 out · cache 100% hit 0% miss")
+            t.send("no usage\r")
+            t.finished(4)
+            t.expect("tokens n/a")
+            t.expect("cache n/a")
+            history = t.tmux("capture-pane", "-p", "-S", "-")
+            before = history.split(" tok/s")
+            assert len(before) == 4 and "n/a tok/s" in history, history
+            assert history.count("first ") == history.count("total ") == 3, history
+            for i, section in enumerate(before[:-1], 2):
+                assert f"FINISHED-{i}" in section, history
+            assert "tok/s" not in json.dumps(srv.requests)
+            for saved in home.glob(".tny/**/session.json"):
+                assert "tok/s" not in saved.read_text()
+    print(
+        "ok  one footer per turn in scrollback, with fresh tokens and weighted cache rates"
     )
 
 
@@ -839,6 +888,7 @@ if __name__ == "__main__":
         test_files()
         test_late_scan()
         test_scrollback()
+        test_turn_stats()
         test_slash_return()
         test_model_options()
         test_model_delay()

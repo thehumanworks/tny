@@ -3,6 +3,7 @@
 #include "workspace.hpp"
 #include <csignal>
 #include <iostream>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <termios.h>
@@ -153,6 +154,14 @@ static int run(Session &s, const string &prompt, bool json, bool interactive, IO
     else {
         cout << "\n";
         if (result.status) cerr << "tny: " << display(result.error) << "\n";
+        // Keep stdout pipeable for `tny ask` and leave the footer in TUI scrollback.
+        int fd = interactive ? STDOUT_FILENO : STDERR_FILENO;
+        winsize size{};
+        bool term = isatty(fd) && env("TERM") != "dumb";
+        if (term) ioctl(fd, TIOCGWINSZ, &size);
+        bool dim = term && !getenv("NO_COLOR");
+        (interactive ? cout : cerr) << (dim ? "\033[2m" : "") << result.usage.summary(size.ws_col)
+                                    << (dim ? "\033[0m\n" : "\n");
     }
     return result.status;
 }
