@@ -198,17 +198,38 @@ fn letters(text: &str) -> u64 {
     text.bytes().fold(0, |mask, byte| mask | (1 << (byte & 63)))
 }
 
+pub enum FileIndex {
+    Cold,
+    Scanning,
+    Ready(Files),
+    Failed(String),
+}
+
 pub struct Files(Vec<Entry>);
 impl Files {
     pub async fn scan(cfg: &Config) -> Result<Self> {
-        let cmd = r#"git ls-files -co --exclude-standard -z 2>/dev/null || find . \( -name .git -o -name target -o -name node_modules -o -name .tny \) -prune -o -type f -print0"#;
+        // A protected directory can make find exit 1 after returning thousands of
+        // good paths. Keep diagnostics out of the NUL-delimited stream.
+        let cmd = r#"
+            git ls-files -co --exclude-standard -z 2>/dev/null && exit 0
+            set --
+            if [ "$PWD" = "$HOME" ]; then
+                set -- -path ./Library -o -path ./.Trash -o -path ./.cache -o -path ./.local/share -o
+            fi
+            find . \( "$@" -name .git -o -name target -o -name node_modules -o -name .tny \) -prune -o -type f -print0 2>/dev/null
+        "#;
         let out = cfg
             .workspace()
             .run(cmd, 16 << 20, Duration::from_secs(25))
             .await?;
-        ensure!(out.ok, "workspace scan failed");
+        let complete = out.text.rsplit_once('\0');
+        ensure!(
+            out.ok || (!out.unknown && out.code == 1 && complete.is_some()),
+            "file search unavailable · check workspace access"
+        );
         let mut files = Vec::new();
-        for path in out.text.split_terminator('\0') {
+        // Ignore a cut-off last path and the terminal's output-limit marker.
+        for path in complete.map_or("", |(s, _)| s).split('\0') {
             let path = path.strip_prefix("./").unwrap_or(path);
             if path.is_empty()
                 || path.len() > 4096

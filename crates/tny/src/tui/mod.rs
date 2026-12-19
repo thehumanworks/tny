@@ -5,7 +5,7 @@ mod terminal;
 
 use crate::{
     agent::{self, Notice, Notify, Prompt},
-    assets::{Assets, Files},
+    assets::{Assets, FileIndex, Files},
     config::{Args, Config},
     control,
     input::{Input, Key, Mode},
@@ -147,7 +147,7 @@ struct App {
     input: Input,
     mode: Option<Mode>,
     assets: Assets,
-    files: Option<Files>,
+    files: FileIndex,
     file_epoch: u64,
     models: Vec<Model>,
     model_epoch: u64,
@@ -194,7 +194,7 @@ pub async fn start(cfg: Config, args: &Args) -> Result<()> {
         input,
         mode: Some(mode),
         assets,
-        files: None,
+        files: FileIndex::Cold,
         file_epoch: 0,
         models: vec![],
         model_epoch: 0,
@@ -209,7 +209,7 @@ pub async fn start(cfg: Config, args: &Args) -> Result<()> {
         term: terminal::Features::new(),
     };
     app.intro();
-    app.scan();
+    app.reset_index();
     for path in &args.attach {
         app.attach(0, crate::media::read(path)?)?;
     }
@@ -294,9 +294,21 @@ impl App {
         let reason = clean(&format!("{e:#}"));
         self.screen.print(format!(" {ROSE}tny: {reason}"));
     }
-    fn scan(&mut self) {
-        self.files = None;
+    fn reset_index(&mut self) {
+        self.files = FileIndex::Cold;
         self.file_epoch += 1;
+        let cfg = self.cfg();
+        let home = if cfg.remote.is_some() {
+            cfg.remote_cwd.is_none()
+        } else {
+            cfg.cwd == cfg.home || cfg.home.canonicalize().as_ref().ok() == Some(&cfg.cwd)
+        };
+        if !home {
+            self.scan();
+        }
+    }
+    fn scan(&mut self) {
+        self.files = FileIndex::Scanning;
         let epoch = self.file_epoch;
         let (tx, cfg) = (self.tx.clone(), self.cfg().clone());
         tokio::spawn(async move {
@@ -317,6 +329,12 @@ impl App {
         let a = &self.work[self.active];
         let (kind, _) = a.editor.trigger();
         let prior = a.editor.menu.kind;
+        if kind == Kind::File
+            && (matches!(self.files, FileIndex::Cold)
+                || prior != kind && matches!(self.files, FileIndex::Failed(_)))
+        {
+            self.scan();
+        }
         if kind == Kind::Model && prior != kind {
             self.lookup();
         } else if prior == Kind::Model && kind != prior && self.loading {
@@ -335,7 +353,7 @@ impl App {
         a.editor.menu(Catalog {
             cfg: &a.cfg,
             assets: &self.assets,
-            files: self.files.as_ref(),
+            files: &self.files,
             models: if self.loading { &[] } else { &self.models },
             loading: self.loading,
             error: self.error.as_deref(),
@@ -539,7 +557,10 @@ impl App {
                 self.arrived(Kind::Model).await?;
             }
             Update::Files(epoch, result) if epoch == self.file_epoch => {
-                self.files = Some(result?);
+                self.files = match result {
+                    Ok(files) => FileIndex::Ready(files),
+                    Err(e) => FileIndex::Failed(format!("{e}")),
+                };
                 self.arrived(Kind::File).await?;
             }
             _ => {}

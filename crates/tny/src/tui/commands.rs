@@ -390,7 +390,7 @@ impl App {
         }
         self.current().cfg = cfg;
         self.replace_worker(None);
-        self.scan();
+        self.reset_index();
         if let Some(host) = &self.cfg().remote {
             self.screen.print(format!(
                 " remote {}  |  {}",

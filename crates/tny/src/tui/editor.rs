@@ -1,5 +1,5 @@
 use crate::{
-    assets::{Assets, Files, Form},
+    assets::{Assets, FileIndex, Form},
     config::{Config, Wire},
     input::Key,
     provider::Model,
@@ -244,7 +244,7 @@ impl Editor {
 pub struct Catalog<'a> {
     pub cfg: &'a Config,
     pub assets: &'a Assets,
-    pub files: Option<&'a Files>,
+    pub files: &'a FileIndex,
     pub models: &'a [Model],
     pub loading: bool,
     pub error: Option<&'a str>,
@@ -267,15 +267,15 @@ impl Editor {
             }
         };
         match kind {
-            Kind::File => {
-                if let Some(files) = data.files {
+            Kind::File => match data.files {
+                FileIndex::Ready(files) => {
                     for file in files.search(&q[1..]) {
                         add(&file, "");
                     }
-                } else {
-                    menu.waiting = true;
                 }
-            }
+                FileIndex::Failed(error) => menu.error = Some(error.clone()),
+                _ => menu.waiting = true,
+            },
             Kind::Skill => {
                 for (name, desc) in &data.assets.skills {
                     if name.to_lowercase().contains(&q[1..]) {

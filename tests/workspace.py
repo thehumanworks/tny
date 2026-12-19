@@ -4,6 +4,8 @@ import contextlib
 import json
 import os
 import pathlib
+import shlex
+import shutil
 import socket
 import subprocess
 import sys
@@ -453,6 +455,62 @@ def test_files():
     )
 
 
+def test_home_scan():
+    with workspace() as (home, ws, env, srv):
+        put(home / "project/useful.rs", "")
+        put(home / "Library/CloudStorage/no-cloud-index.rs", "")
+        put(home / ".tny/runs/no-session-index.rs", "")
+        helper = ws / "bin/find"
+        put(
+            helper,
+            "#!/bin/sh\ntouch scanned\n"
+            + f'{shlex.quote(shutil.which("find"))} "$@"\n'
+            + "echo 'find: private folder: Operation not permitted' >&2\nexit 1\n",
+        )
+        helper.chmod(0o700)
+        env["PATH"] = str(helper.parent) + ":" + env["PATH"]
+        with terminal(BIN, home, env, cols=100, rows=24) as t:
+            t.send("hello\r")
+            t.finished(1)
+            assert not (home / "scanned").exists(), "indexed HOME without @"
+            t.send("@useful\t")
+            screen = t.expect("> project/useful.rs")
+            assert (home / "scanned").exists()
+            assert "workspace scan failed" not in screen
+            t.send("\x03@no-cloud-index")
+            t.expect("no matches")
+            t.send("\x03@no-session-index")
+            t.expect("no matches")
+            t.send("\x03@permitted")
+            t.expect("no matches")
+            assert len(srv.requests) == 1
+    print(
+        "ok  HOME is lazy, skips private data and keeps matches despite unreadable folders"
+    )
+
+
+def test_search_retry():
+    with workspace() as (home, ws, env, srv):
+        helper = home / "bin/find"
+        put(
+            helper,
+            "#!/bin/sh\nif test -f retry; then printf 'found\\0'; else exit 1; fi\n",
+        )
+        helper.chmod(0o700)
+        env["PATH"] = str(helper.parent) + ":" + env["PATH"]
+        with terminal(BIN, ws, env) as t:
+            t.send("hello\r")
+            t.finished(1)
+            assert "file search unavailable" not in t.screen()
+            t.send("@f")
+            t.expect("file search unavailable")
+            (ws / "retry").touch()
+            t.send("\x03@f\t")
+            t.expect("> found")
+            assert len(srv.requests) == 1
+    print("ok  a file search failure stays in its menu and the next @ retries")
+
+
 def test_late_scan():
     with workspace() as (home, ws, env, srv):
         put(ws / "only-locally.txt", "")
@@ -879,6 +937,8 @@ if __name__ == "__main__":
         test_templates()
         test_skills()
         test_files()
+        test_home_scan()
+        test_search_retry()
         test_late_scan()
         test_scrollback()
         test_turn_stats()
