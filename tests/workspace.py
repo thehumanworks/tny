@@ -320,7 +320,7 @@ def test_templates():
                 t.send(f"\x03/{name}\r")
                 t.expect("cannot read prompt")
                 t.expect(f"> /{name}")
-            t.send("\x03/literal\r")
+            t.send("\x03/literal\t")
             t.expect("> /quit")
             assert len(srv.requests) == 1
             t.send("\r")
@@ -466,6 +466,61 @@ def test_late_scan():
             t.expect("> only-locally.txt")
             assert not srv.requests
     print("ok  a late scan cannot replace an edited draft")
+
+
+def test_slash_return():
+    with workspace() as (home, ws, env, srv):
+        put(ws / ".agents/prompts/translate.md", "Translate {{phrase}}")
+        put(ws / ".agents/prompts/brief.md", "!touch never")
+        srv.catalog = {"data": [{"id": "picked-on-return"}]}
+        with terminal(BIN, ws, env) as t:
+            t.send("/he")
+            t.expect("› /help")
+            t.send("\r")
+            t.expect("/clear discards it")
+            t.send("/re\x1b[B\x1b[B")
+            t.expect("› /remote")
+            t.send("\r")
+            t.expect("> /remote\n")
+            t.send("/mo\r")
+            t.expect("› picked-on-return")
+            t.send("\r/ef\r")
+            t.expect("provider decides")
+            t.send("med\r")
+            t.expect("model picked-on-return  ·  effort medium")
+            t.send("/trans\r")
+            t.expect("phrase  1/1")
+            t.send("morning\r")
+            t.expect("> Translate morning")
+            assert not srv.requests
+            t.send("\r")
+            t.finished(1)
+            assert user(srv) == "Translate morning"
+            t.send("/ren\r")
+            t.expect("> /rename")
+            t.send("My title\r/new\r/resu\r")
+            t.expect("My title")
+            t.send("title\r")
+            t.expect("> /resume ")
+            t.send("continue\r")
+            t.finished(2)
+            assert "Translate morning" in json.dumps(srv.requests[1])
+            assert len(list(home.glob(".tny/**/session.json"))) == 1
+            t.send("/bri\r")
+            t.finished(3)
+            assert user(srv) == "!touch never" and not (ws / "never").exists()
+            t.send("/stat\t")
+            t.expect("> /status")
+            assert len(srv.requests) == 3
+            t.send("\x03")
+            t.expect("@ files")
+            history = t.tmux("capture-pane", "-p", "-S", "-")
+            assert (
+                "cannot read prompt" not in history and "unknown command" not in history
+            )
+    print(
+        "ok  Return runs the highlighted command, including pickers, forms and resume"
+    )
 
 
 def test_model_options():
@@ -784,6 +839,7 @@ if __name__ == "__main__":
         test_files()
         test_late_scan()
         test_scrollback()
+        test_slash_return()
         test_model_options()
         test_model_delay()
         test_catalog_failures()

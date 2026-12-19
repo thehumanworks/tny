@@ -142,17 +142,16 @@ static string exchange(const fs::path &file, const string &issuer, const string 
 void ChatGPT::login(string name, LoginMode mode, const std::function<bool()> &cancelled) const {
     if (!eligible()) throw Error("ChatGPT requires OpenAI Responses at " + endpoint);
     if (name.empty()) {
-        name = selected();
-        // Workspace denials can stop at OpenAI's page without a callback.
-        // Let the user choose a different registration before opening it.
-        if (mode == LoginMode::browser && isatty(STDIN_FILENO) && isatty(STDOUT_FILENO) &&
-            fs::exists(record(name))) {
-            std::cout << "Enter to reconnect [" << name
-                      << "], + for another account, or type a saved or new name > " << std::flush;
-            string choice;
-            if (!std::getline(std::cin, choice) || cancelled()) throw Error("sign-in cancelled");
-            if (!choice.empty()) name = choice;
+        auto active = selected();
+        if (!fs::exists(record(active))) name = active;
+        else if (mode == LoginMode::browser && isatty(STDIN_FILENO) && isatty(STDOUT_FILENO)) {
+            std::cout << "Enter for a new ChatGPT account or workspace.\n"
+                         "To reconnect, type a saved name (current: "
+                      << active << ") > " << std::flush;
+            if (!std::getline(std::cin, name) || cancelled()) throw Error("sign-in cancelled");
         }
+        // Only a named reconnect should constrain the browser to a saved workspace.
+        if (name.empty()) name = "--new";
     }
     // An issued client is scoped to one account and workspace. Never replace
     // it just because a different account was chosen in the browser.
@@ -174,11 +173,12 @@ void ChatGPT::login(string name, LoginMode mode, const std::function<bool()> &ca
     }
     if (mode == LoginMode::browser && endpoint != openai_base) mode = LoginMode::no_browser;
     auto grant = authorize(issuer, host, prior, mode, cancelled);
+    if (!grant) return login("--new", mode, cancelled);
     Lock lock;
     lock.acquire(state / "openai-auth.lock", true);
     if (load(file, issuer).dump() != prior.dump())
         throw Error("ChatGPT credentials changed during login. Try again.");
-    exchange(file, issuer, host, prior, grant);
+    exchange(file, issuer, host, prior, *grant);
     publish(state / "openai-account", name);
 }
 

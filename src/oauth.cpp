@@ -144,7 +144,7 @@ static Params callback(int fd, const std::function<bool()> &cancelled) {
 }
 
 static Params wait_callback(int listener, int input, const string &uri, const string &state,
-                            const std::function<bool()> &cancelled) {
+                            const std::function<bool()> &cancelled, bool reconnect) {
     auto matches = [&](Params &p) {
         return p["state"] == state &&
                (!p["code"].empty() || p.contains("error") || p.contains("error_code"));
@@ -171,7 +171,10 @@ static Params wait_callback(int listener, int input, const string &uri, const st
                     continue;
                 }
                 auto last = line.find_last_not_of(" \t\r");
-                auto p = parse_callback(string_view(line).substr(first, last - first + 1), uri);
+                auto text = string_view(line).substr(first, last - first + 1);
+                // OpenAI may show the denial in the browser without redirecting.
+                if (reconnect && text == "+") return {};
+                auto p = parse_callback(text, uri);
                 if (matches(p)) return p;
                 line.clear();
                 std::cout << "Invalid callback. Paste the full callback URL from this login and "
@@ -211,8 +214,8 @@ struct Browser {
     }
 };
 
-Grant authorize(const string &issuer, const string &host, Value account, LoginMode mode,
-                const std::function<bool()> &cancelled) {
+std::optional<Grant> authorize(const string &issuer, const string &host, Value account,
+                               LoginMode mode, const std::function<bool()> &cancelled) {
     Socket listener{socket(AF_INET, SOCK_STREAM, 0)};
     if (listener.fd < 0) throw Error("cannot create sign-in socket");
     sockaddr_in addr{};
@@ -253,28 +256,30 @@ Grant authorize(const string &issuer, const string &host, Value account, LoginMo
                      "to load.\n"
                      "Paste the full callback URL here and press Enter."
                   << (hidden.tty ? " Input is hidden.\n" : "\n");
-    if (!client.empty())
-        std::cout << "For a different account or workspace, press Ctrl-C and use "
-                     "/login --new or tny login --new.\n";
+    if (!client.empty() && input >= 0)
+        std::cout << "Workspace denied in the browser? Type + here and press Enter "
+                     "to choose a new account or workspace.\n";
     std::cout << std::flush;
     Browser opener;
     if (mode == LoginMode::browser) opener.open(url);
-    auto p = wait_callback(listener.fd, input, uri, state, cancelled);
+    auto p = wait_callback(listener.fd, input, uri, state, cancelled, !client.empty());
+    if (p.empty()) return std::nullopt;
     if (p.contains("error") || p.contains("error_code")) {
         constexpr auto denied = "3p_login_workspace_scope_denied";
         if (p["error"] != denied && p["error_code"] != denied)
             throw Error("ChatGPT authorization denied");
         throw Error(string("ChatGPT denied workspace access (") + denied + "). " +
-                    (client.empty() ? "Choose an eligible workspace or check with its admin."
-                                    : "Use the original account or run tny login --new."));
+                    (client.empty()
+                         ? "Choose an eligible workspace or check with its admin."
+                         : "Choose a new workspace with /login --new or tny login --new."));
     }
     if (client.empty()) client = p["client_id"];
     if (client.empty() || client == "dynamic_agent_client" ||
         (p.contains("client_id") && p["client_id"] != client) || p["code"].empty())
         throw Error("incomplete or mismatched ChatGPT authorization");
-    return {client, nonce,
-            "grant_type=authorization_code&code=" + encode(p["code"]) +
-                "&code_verifier=" + verifier + "&redirect_uri=" + encode(uri)};
+    return Grant{client, nonce,
+                 "grant_type=authorization_code&code=" + encode(p["code"]) +
+                     "&code_verifier=" + verifier + "&redirect_uri=" + encode(uri)};
 }
 
 static string unbase64(string s) {

@@ -175,8 +175,11 @@ struct Panel {
         if (c.kind) {
             if (!c.matches.empty()) {
                 status = to_string(c.selected + 1) + "/" + to_string(c.matches.size());
-                status += c.kind == 'M' || c.kind == 'E' ? " · ↑↓  enter apply  tab fill  esc close"
-                                                         : "  ·  ↑↓ move   tab select   esc close";
+                if (c.kind == '/' || c.kind == 'S')
+                    status += " · ↑↓  enter run  tab fill  esc close";
+                else if (c.kind == 'M' || c.kind == 'E')
+                    status += " · ↑↓  enter apply  tab fill  esc close";
+                else status += "  ·  ↑↓ move   tab select   esc close";
             } else if (c.kind == 'M')
                 status = c.request ? "loading models…" : "no matches · enter to use this ID";
             else status = c.kind == '@' && c.loading() ? "searching…" : "no matches";

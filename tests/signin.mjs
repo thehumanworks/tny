@@ -173,7 +173,7 @@ async function callback(url, returning, paste) {
     assert.equal(await get(target + grant), 200)
 }
 
-async function login({ returning = false, error, name, device = false } = {}) {
+async function login({ returning = false, error, name = returning ? 'default' : undefined, device = false } = {}) {
     fault = error
     const child = spawn(binary, ['login', device ? '--device' : '--no-browser', ...(name ? [name] : [])], opts)
     const done = once(child, 'close')
@@ -225,6 +225,9 @@ try {
     assert.equal((await cancelled)[0], 1)
     await login({ returning: true, error: 'workspace' })
     await login({ returning: true, device: true, error: 'denied' })
+    // An unnamed login must not silently reuse a workspace-bound registration.
+    await login({ device: true, error: 'denied' })
+    await login({ error: 'denied' })
     await login({ name: 'personal', error: 'direct' })
     assert.equal(exchanges, count)
     assert.deepEqual(saved(), before)
@@ -264,8 +267,8 @@ try {
         const closed = once(pty, 'close')
         let screen = ''
         pty.stderr.on('data', chunk => { screen += chunk })
-        pty.stdin.write('/help\n/login\n\n')
-        let attempts = 0, signed = 0, picked = 0
+        pty.stdin.write('/help\n/logi\ndefault\n')
+        let attempts = 0, signed = 0, picked = 0, abandoned, finished = false
         for await (const chunk of pty.stdout) {
             screen += chunk
             // Do not send commands until sign-in has restored terminal echo.
@@ -277,35 +280,55 @@ try {
                 } else if (signed === 2) {
                     expected = 'fixture-personal'
                     pty.stdin.write('/model\n')
-                } else pty.stdin.end('/status\n/quit\n')
+                } else pty.stdin.write('/login default\n')
             }
             if (picked === 0 && screen.includes('Plan pick')) {
                 ++picked
-                pty.stdin.write('\n/effort high\ncheck\n/sessions\n/new\n/resume last\n/login\npersonal\n')
+                pty.stdin.write('\n/effort high\ncheck\n/sessions\n/new\n/resume last\n/login\n\n')
             }
             if (picked === 1 && screen.includes('Second account pick')) {
                 ++picked
-                pty.stdin.write('\x15/login --device personal\n')
+                pty.stdin.write('\x15/login --device account-1\n')
+            }
+            if (!finished && screen.includes('tny: ChatGPT denied workspace access')) {
+                finished = true
+                pty.stdin.end('/status\n/quit\n')
             }
             const link = screen.match(/http:.*\r?\n/g)?.[attempts]
             if (!link) continue
             if (++attempts === 2) {
                 client = 'oaiapp_personal'
                 await callback(link.trim(), false)
+            } else if (attempts === 4) {
+                // OpenAI can show a workspace denial without any callback.
+                abandoned = Object.fromEntries(new URL(link.trim()).searchParams)
+                assert.equal(abandoned.client_id, 'oaiapp_test')
+                pty.stdin.write('+\n')
+            } else if (attempts === 5) {
+                fault = 'workspace'
+                await callback(link.trim(), false)
+                fault = undefined
+                for (const key of ['state', 'nonce', 'code_challenge'])
+                    assert.notEqual(pending[key], abandoned[key])
             } else await callback(link.trim(), true, pty.stdin)
         }
         assert.equal((await closed)[0], 0, screen)
         assert.doesNotMatch(screen, /\x1b\[\?(?:47|1047|1049)[hl]|\x1b\[[23]J/)
-        assert.equal(attempts, 3)
+        assert.equal(attempts, 5)
         assert.equal(signed, 3)
         assert.equal(catalogs, 2)
         assert.equal(refreshes, 2)
         assert.doesNotMatch(screen, /Internal model|hidden-model|login_hint|id_token_hint/)
         assert.match(screen, /› plan-model  ·  Plan pick/)
         assert.match(screen, /› second-model  ·  Second account pick/)
-        assert.match(screen, /new name/)
-        assert.match(screen, /ChatGPT \(personal\)/)
-        assert.equal(JSON.parse(readFileSync(dir + '/openai-accounts/personal.json')).client_id, client)
+        assert.match(screen, /Enter for a new ChatGPT account or workspace/)
+        assert.match(screen, /Type \+ here/)
+        assert.match(screen, /3p_login_workspace_scope_denied/)
+        assert.match(screen, /ChatGPT \(account-1\)/)
+        assert.equal(JSON.parse(readFileSync(dir + '/openai-accounts/account-1.json')).client_id, client)
+        assert(!existsSync(dir + '/openai-accounts/account-2.json'))
+        assert.match((await run(['status'])).stdout, /ChatGPT \(account-1\)/)
+        await run(['logout', '--forget'])
         client = 'oaiapp_test'
         assert.equal(saved().client_id, client)
         assert.match(screen, /Continue with ChatGPT/)

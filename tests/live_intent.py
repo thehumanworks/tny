@@ -145,14 +145,14 @@ def compose(binary, local, remote, env, flags, server, model):
     with terminal(
         binary, local, env, *flags, "--ephemeral", "--model", "unselected", cols=120
     ) as t:
-        t.send("/model " + model)
+        t.send("/mo\r" + model)
         t.expect("› " + model, 12)
         t.send("\r")
         t.expect("model " + model + "  ·  effort default")
         if model == "gpt-5.4-nano":
-            t.send("/effort lo\t\r")
+            t.send("/ef\rlo\r")
             t.expect("model " + model + "  ·  effort low")
-        t.send("/inspect\t$rece\t\r@reference\t")
+        t.send("/insp\r$rece\t\r@reference\t")
         t.expect("> reference.txt")
         t.send("\r")
         t.expect("Use $receipt. Read reference.txt")
@@ -190,7 +190,7 @@ def main(binary):
         )
         for path in (home, local, remote):
             path.mkdir()
-        token = secrets.token_hex(12)
+        token = "-".join(secrets.token_hex(2) for _ in range(6))
         (remote / "input.txt").write_text(token + "\n")
         (local / "input.txt").write_text("wrong-machine\n")
         env = {
@@ -224,12 +224,17 @@ def main(binary):
                 )
                 if result.returncode:
                     raise SystemExit(f"live turn failed with exit {result.returncode}")
-                return json.loads(result.stdout)
+                turn = json.loads(result.stdout)
+                assert turn["output"].strip() == server.reply.strip(), (
+                    "Tiny's final output differs from the completed OpenAI message"
+                )
+                return turn
 
             first = ask(
-                "Use the terminal in the current workspace. Copy input.txt verbatim to "
-                "receipt.txt, verify the copy and reply with the value you read. "
-                "Only access these two relative paths."
+                "In one terminal call, copy input.txt verbatim to receipt.txt, "
+                "compare the files and print the line from receipt.txt. Only access "
+                "those two relative paths. Reply with that line exactly, including "
+                "all hyphens. No other text."
             )
             assert any(
                 c["name"] == "terminal" and c["status"] == "success"
@@ -239,7 +244,7 @@ def main(binary):
             assert not (local / "receipt.txt").exists(), (
                 "command leaked to local workspace"
             )
-            assert token in first["output"], "agent did not report the verified value"
+            assert token in first["output"], "model did not report the verified value"
             session = first["session_id"]
             assert session and list(home.glob(f".tny/**/{session}/session.json"))
             print(

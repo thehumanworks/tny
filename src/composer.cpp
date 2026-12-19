@@ -496,7 +496,16 @@ bool Composer::enter() {
         return false;
     }
     if (draft.literal || !s.starts_with('/')) return true;
-    if (picker(s)) {
+    // Dispatch the highlighted command. Tab fills it for review instead.
+    if (kind == '/' && cursor == s.size() && !matches.empty()) {
+        if (!builtin(matches[selected].name)) {
+            choose_prompt(matches[selected].name);
+            return draft.literal; // A prompt with fields still needs input.
+        }
+        s = "/" + matches[selected].name;
+        cursor = s.size();
+    }
+    if (picker(s) || s == "/rename") {
         s += ' ';
         cursor = s.size();
         changed();
@@ -507,10 +516,10 @@ bool Composer::enter() {
         else if (query.empty()) return false;
         return true;
     }
-    if (s.starts_with("/recall ") || s == "/resume ") {
+    if (kind == 'S' || kind == 'R') {
         if (matches.empty()) throw Error("no matching saved chat");
         accept();
-        return false;
+        return kind == 'S';
     }
     auto name = s.substr(1);
     if (valid(name) && !builtin(name)) {

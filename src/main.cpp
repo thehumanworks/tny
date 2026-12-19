@@ -15,8 +15,8 @@ static void print_help() {
     cout << R"(tny — an agent with one terminal (full host access)
 
   tny [options]                      interactive terminal UI (/help)
-  tny login [NAME] [--no-browser]    Continue with ChatGPT
-  tny login --new                    Sign in to another account or workspace
+  tny login [NAME] [--no-browser]    Continue with ChatGPT (name a saved workspace to reconnect)
+  tny login --new                    Choose a new account or workspace without prompting
   tny login --device [NAME|--new]    Open on another device and paste the callback URL
   tny status                         show active credentials
   tny logout [--forget]              sign out of ChatGPT
@@ -346,7 +346,8 @@ static int cli(int argc, char **argv) {
                 output.clear();
             } else if (line == "/quit" || line == "/exit") break;
             else if (line == "/help")
-                cout << "@ files  $ skills  / prompts  ·  arrows move  tab select  esc cancel\n"
+                cout << "@ files  $ skills  / commands  ·  arrows move  enter run  tab fill  esc "
+                        "cancel\n"
                         ".agents/skills/NAME/SKILL.md  .agents/prompts/NAME.md  {{field}}\n"
                         "/model [ID]  /effort [LEVEL|default]  ·  enter applies to the next turn\n"
                         "!command attaches output to the next message  /clear discards it\n"
