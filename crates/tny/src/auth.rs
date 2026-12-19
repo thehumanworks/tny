@@ -1,3 +1,4 @@
+use crate::config::Http;
 use crate::input::{Input, Mode};
 use anyhow::{Context, Result, bail, ensure};
 use aws_lc_rs::{
@@ -6,7 +7,6 @@ use aws_lc_rs::{
     signature,
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
-use reqwest::Client;
 use serde_json::{Value as V, json};
 use std::{
     collections::HashMap,
@@ -77,10 +77,10 @@ pub struct Auth {
     pub endpoint: String,
     issuer: String,
     root: PathBuf,
-    http: Client,
+    http: Http,
 }
 impl Auth {
-    pub fn new(root: PathBuf, http: Client) -> Result<Self> {
+    pub fn new(root: PathBuf, http: Http) -> Result<Self> {
         let issuer = env::var("TNY_OPENAI_OAUTH_ISSUER")
             .ok()
             .filter(|s| !s.is_empty())
@@ -174,6 +174,7 @@ impl Auth {
         let kid = string(&h, "kid")?;
         let jwks: V = self
             .http
+            .client()?
             .get(format!("{}/.well-known/jwks.json", self.issuer))
             .timeout(Duration::from_secs(20))
             .send()
@@ -232,6 +233,7 @@ impl Auth {
         form.extend([("client_id", client.as_str()), ("resource", OPENAI)]);
         let response = self
             .http
+            .client()?
             .post(format!("{}/api/accounts/oauth/token", self.issuer))
             .form(&form)
             .timeout(Duration::from_secs(30))
@@ -308,18 +310,21 @@ impl Auth {
         }
         let mut revoked = true;
         if let Some(token) = a["refresh_token"].as_str() {
-            revoked = self
-                .http
-                .post(format!("{}/api/accounts/oauth/revoke", self.issuer))
-                .form(&[
-                    ("token_type_hint", "refresh_token"),
-                    ("token", token),
-                    ("client_id", string(&a, "client_id")?),
-                ])
-                .timeout(Duration::from_secs(15))
-                .send()
-                .await
-                .is_ok_and(|r| r.status().is_success());
+            revoked = if let Ok(client) = self.http.client() {
+                client
+                    .post(format!("{}/api/accounts/oauth/revoke", self.issuer))
+                    .form(&[
+                        ("token_type_hint", "refresh_token"),
+                        ("token", token),
+                        ("client_id", string(&a, "client_id")?),
+                    ])
+                    .timeout(Duration::from_secs(15))
+                    .send()
+                    .await
+                    .is_ok_and(|r| r.status().is_success())
+            } else {
+                false
+            };
         }
         if forget {
             fs::remove_file(path)?

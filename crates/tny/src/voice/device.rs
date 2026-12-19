@@ -1,7 +1,6 @@
-use crate::host::Host;
+use crate::{host::Host, input::Stdin};
 use anyhow::{Context, Result, ensure};
 use std::{
-    io::Read,
     process::Stdio,
     sync::{
         Arc,
@@ -54,25 +53,20 @@ fn open(record: bool) -> Result<Child> {
         .context("start SoX audio device")
 }
 
-pub struct Mic {
-    pub frames: mpsc::Receiver<Vec<u8>>,
-    task: Option<JoinHandle<()>>,
+pub enum Mic {
+    Pcm(Stdin),
+    Device {
+        frames: mpsc::Receiver<Vec<u8>>,
+        task: JoinHandle<()>,
+    },
 }
+
 impl Mic {
     pub fn start(pcm: bool) -> Result<Self> {
-        let (tx, frames) = mpsc::channel(25);
         if pcm {
-            std::thread::spawn(move || {
-                let mut audio = std::io::stdin().lock();
-                let mut buf = [0; FRAME];
-                while let Ok(n) = audio.read(&mut buf) {
-                    if n == 0 || tx.blocking_send(buf[..n].into()).is_err() {
-                        break;
-                    }
-                }
-            });
-            return Ok(Self { frames, task: None });
+            return Ok(Self::Pcm(Stdin::open::<FRAME>()?));
         }
+        let (tx, frames) = mpsc::channel(25);
         let mut child = open(true)?;
         let mut input = child.stdout.take().unwrap();
         let task = tokio::spawn(async move {
@@ -84,15 +78,18 @@ impl Mic {
                 }
             }
         });
-        Ok(Self {
-            frames,
-            task: Some(task),
-        })
+        Ok(Self::Device { frames, task })
+    }
+    pub async fn frame(&mut self) -> Option<Vec<u8>> {
+        match self {
+            Self::Pcm(source) => source.chunks.recv().await,
+            Self::Device { frames, .. } => frames.recv().await,
+        }
     }
 }
 impl Drop for Mic {
     fn drop(&mut self) {
-        if let Some(task) = &self.task {
+        if let Self::Device { task, .. } = self {
             task.abort();
         }
     }
@@ -200,6 +197,7 @@ impl Utterance {
             .saturating_mul(BYTES_PER_MS)
             .min(self.total)
             .saturating_sub(begin) as usize;
+        self.start = self.total;
         self.last = if from < to {
             self.history.range(from..to).copied().collect()
         } else {

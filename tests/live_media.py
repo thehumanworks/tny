@@ -24,18 +24,25 @@ def main(binary):
         def make(*args):
             subprocess.run(args, env=env, cwd=tmp, check=True, timeout=25)
 
-        make(
-            "espeak-ng",
-            "-v",
-            "en-us",
-            "-s",
-            "142",
-            "-w",
-            "a.wav",
-            "Please say only, violet umbrella.",
-        )
         ffmpeg = ("ffmpeg", "-loglevel", "error", "-nostdin")
-        make(*ffmpeg, "-i", "a.wav", "-ar", "24000", "-ac", "1", "-f", "s16le", "a.pcm")
+
+        def speak(phrase, name):
+            make("espeak-ng", "-v", "en-us", "-s", "142", "-w", f"{name}.wav", phrase)
+            make(
+                *ffmpeg,
+                "-i",
+                f"{name}.wav",
+                "-ar",
+                "24000",
+                "-ac",
+                "1",
+                "-f",
+                "s16le",
+                f"{name}.pcm",
+            )
+            return (home / f"{name}.pcm").read_bytes()
+
+        phrase = speak("Please say only, violet umbrella.", "a")
         make(
             *ffmpeg,
             "-f",
@@ -80,7 +87,7 @@ def main(binary):
                 sys.exit(error[:500])
             return result.stdout, result.stderr.decode(errors="replace").lower()
 
-        pcm, transcript = run("voice", "--pcm", audio=(home / "a.pcm").read_bytes())
+        pcm, transcript = run("voice", "--pcm", audio=phrase)
         assert len(pcm) > 4800 and len(pcm) % 2 == 0 and any(pcm)
         assert re.search(r"‹ .*violet umbrella", transcript)
         assert "tok/s" in transcript and "cache" in transcript
@@ -104,6 +111,16 @@ def main(binary):
         )
         assert "tok/s" in stats and "cache" in stats
         print("ok · Astra understood the audio and the time order of the video")
+
+        question = speak(
+            "Please ask the coding agent to inspect the attached video. Say the two colors in order. Only the two colors.",
+            "question",
+        )
+        pcm, transcript = run("voice", "--pcm", "--attach", "b.mp4", audio=question)
+        assert len(pcm) > 4800 and len(pcm) % 2 == 0 and any(pcm)
+        assert "agent ·" in transcript and transcript.count("voice ·") >= 2
+        assert re.search(r"‹.*\bred\b.*\bblue\b", transcript)
+        print("ok · Realtime handed the video to Astra and spoke the colors in order")
 
 
 if __name__ == "__main__":

@@ -3,7 +3,12 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::Parser;
 use reqwest::Client;
 use serde_json::Value;
-use std::{env, path::PathBuf, time::Duration};
+use std::{
+    env,
+    path::PathBuf,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 use tny_kernel::store;
 
 #[derive(Parser, Debug)]
@@ -26,19 +31,25 @@ pub struct Args {
     pub harness: Option<PathBuf>,
     #[arg(long,value_parser=["chat","responses","messages"])]
     pub wire_api: Option<String>,
+    /// Set the model’s reasoning effort
     #[arg(long)]
     pub effort: Option<String>,
+    /// Override the provider endpoint
     #[arg(long)]
     pub base_url: Option<String>,
+    /// Choose the local project directory
     #[arg(long)]
     pub cwd: Option<PathBuf>,
     /// Run all workspace commands over SSH
     #[arg(long)]
     pub remote: Option<String>,
+    /// Choose the working directory on the SSH host
     #[arg(long)]
     pub remote_cwd: Option<String>,
+    /// Continue a saved session by ID
     #[arg(long)]
     pub resume: Option<String>,
+    /// Keep this conversation in memory
     #[arg(long)]
     pub ephemeral: bool,
     /// Machine-readable answer, requests, metrics and tool results
@@ -47,16 +58,22 @@ pub struct Args {
     /// Limit model and controller steps. Zero leaves the loop open.
     #[arg(long, default_value_t = 0)]
     pub max_steps: usize,
+    /// Review each command with ask. Defaults to auto.
     #[arg(long,value_parser=["ask","auto"])]
     pub permission_mode: Option<String>,
+    /// Set the context budget in tokens
     #[arg(long)]
     pub context_window: Option<usize>,
+    /// Print the sign-in link without opening a browser
     #[arg(long)]
     pub no_browser: bool,
+    /// Sign in with a device code
     #[arg(long)]
     pub device: bool,
+    /// Sign in without reusing the saved account identity
     #[arg(long)]
     pub new: bool,
+    /// Remove the saved account on logout
     #[arg(long)]
     pub forget: bool,
     /// Attach a local image, audio clip or video. Repeat for more files.
@@ -65,6 +82,7 @@ pub struct Args {
     /// Use raw 24 kHz mono signed 16-bit PCM on stdin/stdout for voice
     #[arg(long)]
     pub pcm: bool,
+    /// Choose the Realtime model for speech
     #[arg(long)]
     pub voice_model: Option<String>,
     #[arg(value_name = "COMMAND")]
@@ -77,6 +95,25 @@ pub enum Wire {
     Chat,
     Messages,
 }
+// Loading system certificates is unnecessary for local commands and the first frame.
+#[derive(Clone, Default)]
+pub struct Http(Arc<OnceLock<Client>>);
+
+impl Http {
+    pub fn client(&self) -> Result<&Client> {
+        if let Some(client) = self.0.get() {
+            return Ok(client);
+        }
+        let client = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(20))
+            .read_timeout(Duration::from_secs(180))
+            .user_agent(concat!("tny/", env!("CARGO_PKG_VERSION")))
+            .build()?;
+        Ok(self.0.get_or_init(|| client))
+    }
+}
+
 #[derive(Clone)]
 pub struct Config {
     pub home: PathBuf,
@@ -89,7 +126,7 @@ pub struct Config {
     pub voice_model: String,
     pub effort: Option<String>,
     pub auth: Auth,
-    pub http: Client,
+    pub http: Http,
     key: Option<String>,
     key_name: String,
     pub ephemeral: bool,
@@ -185,12 +222,7 @@ impl Config {
             _ => bail!("expected responses, messages or chat"),
         };
         let key_name = format!("{stem}_API_KEY");
-        let http = Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(20))
-            .read_timeout(Duration::from_secs(180))
-            .user_agent(concat!("tny/", env!("CARGO_PKG_VERSION")))
-            .build()?;
+        let http = Http::default();
         let auth = Auth::new(root.join("auth/openai"), http.clone())?;
         let window = args
             .context_window

@@ -469,7 +469,39 @@ class Realtime:
             assert body["type"] == "input_audio_buffer.append", body["type"]
 
 
-def test_voice():
+def test_voice_disconnect():
+    def fixture(h):
+        ws = Realtime(h)
+        ws.receive("session.update")
+        ws.send("session.updated")
+        ws.receive("input_audio_buffer.append")
+        h.wfile.write(b"\x88\x02\x03\xe8")
+
+    # The upstream audio pipe stays open until Tiny has fully shut down.
+    check = shlex.split(os.environ.get("TNY_MEMCHECK", ""))
+    with (
+        service(fixture) as (root, env),
+        subprocess.Popen(
+            [*check, BIN, "voice", "--pcm"],
+            env=env,
+            cwd=root,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        ) as proc,
+    ):
+        try:
+            proc.stdin.write(b"\x10\x00" * 480)
+            proc.stdin.flush()
+            assert proc.wait(timeout=60 if check else 5) == 0, proc.stderr.read()
+            assert b"listening" in proc.stderr.read()
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+    print("ok  voice disconnect releases a still-open PCM reader")
+
+
+def test_voice(manual=False):
     audio = b"\x32\x00" * 24000
     spoken = b"\x07\x00" * 1200
     truncate = []
@@ -481,7 +513,9 @@ def test_voice():
             clip, question = req["input"][0]["content"]
             assert question["text"] == "summarize the sound"
             assert clip["format"] == {"type": "audio/pcm", "sample_rate": 24000}
-            assert base64.b64decode(clip["audio_url"].split(",")[1]) == audio[:960]
+            assert base64.b64decode(clip["audio_url"].split(",")[1]) == (
+                audio if manual else audio[:960]
+            )
             answer(h, "agent result")
             return
         ws = Realtime(h)
@@ -491,19 +525,23 @@ def test_voice():
         ws.send("session.updated")
         chunk = ws.receive("input_audio_buffer.append")
         assert base64.b64decode(chunk["audio"]) == audio[:960]
-        ws.send("response.created")
-        ws.send(
-            "response.output_audio.delta",
-            item_id="first",
-            content_index=0,
-            delta=base64.b64encode(b"\0" * 34000).decode(),
-        )
-        ws.send("input_audio_buffer.speech_started", audio_start_ms=0)
-        rec = ws.receive("conversation.item.truncate")
-        assert rec["item_id"] == "first" and rec["audio_end_ms"] < 700
-        truncate.append(rec)
-        ws.send("response.done", response={"status": "cancelled"})
-        ws.send("input_audio_buffer.speech_stopped", audio_end_ms=20)
+        if manual:
+            ws.receive("input_audio_buffer.commit")
+            ws.receive("response.create")
+        else:
+            ws.send("response.created")
+            ws.send(
+                "response.output_audio.delta",
+                item_id="first",
+                content_index=0,
+                delta=base64.b64encode(b"\0" * 34000).decode(),
+            )
+            ws.send("input_audio_buffer.speech_started", audio_start_ms=0)
+            rec = ws.receive("conversation.item.truncate")
+            assert rec["item_id"] == "first" and rec["audio_end_ms"] < 700
+            truncate.append(rec)
+            ws.send("response.done", response={"status": "cancelled"})
+            ws.send("input_audio_buffer.speech_stopped", audio_end_ms=20)
         ws.send(
             "conversation.item.input_audio_transcription.completed",
             transcript="Please inspect that",
@@ -533,12 +571,13 @@ def test_voice():
         }
         ws.receive("response.create")
         ws.send("response.created")
-        ws.send(
-            "response.output_audio.delta",
-            item_id="first",
-            content_index=0,
-            delta=base64.b64encode(b"STALE").decode(),
-        )
+        if not manual:
+            ws.send(
+                "response.output_audio.delta",
+                item_id="first",
+                content_index=0,
+                delta=base64.b64encode(b"STALE").decode(),
+            )
         ws.send(
             "response.output_audio.delta",
             item_id="second",
@@ -562,7 +601,7 @@ def test_voice():
 
     with service(fixture) as (root, env):
         r = cli(root, env, "voice", "--pcm", data=audio)
-        assert truncate and complete.is_set()
+        assert (manual or truncate) and complete.is_set()
         assert (
             r.stdout.endswith(spoken)
             and len(r.stdout) < 34000
@@ -571,7 +610,9 @@ def test_voice():
         assert b"Please inspect that" in r.stderr and b"I heard it" in r.stderr
         assert b"200 in 23 out" in r.stderr
     print(
-        "ok  realtime bidirectional PCM, interruption, stale playback suppression and Astra handoff"
+        "ok  voice handoff on EOF"
+        if manual
+        else "ok  realtime PCM, interruption, stale playback suppression and Astra handoff"
     )
 
 
@@ -700,12 +741,14 @@ def test_cards():
 
 if __name__ == "__main__":
     test_controller()
-    if "--controller" in sys.argv:
+    test_voice_disconnect()
+    if "--valgrind" in sys.argv:
         sys.exit(0)
     test_chat_usage()
     test_catalog()
     test_messages()
     test_media()
     test_voice()
+    test_voice(manual=True)
     test_peers()
     test_cards()

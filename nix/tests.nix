@@ -11,6 +11,8 @@ runCommand "tny-tested-${tny.version}" {
   ast-grep scan crates
   node ${../tests/harness.mjs} ${tny}/bin
   node ${../tests/signin.mjs} ${tny}/bin
+  export SSL_CERT_FILE="$PWD/missing-ca-bundle"
+  ${tny}/bin/tny --ephemeral harness show >/dev/null
   cmp ${tny}/share/tny/tny.lua <(${tny}/bin/tny rex)
   touch "$out"
 ''

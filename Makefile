@@ -55,7 +55,7 @@ bench-composer: all
 	python3 tests/bench/composer.py $(BUILD)/tny
 MEMCHECK := valgrind --quiet --leak-check=full --errors-for-leak-kinds=definite,indirect,possible --error-exitcode=98
 valgrind: debug
-	TNY_MEMCHECK="$(MEMCHECK)" python3 tests/programmable.py $(BIN) --controller
+	TNY_MEMCHECK="$(MEMCHECK)" python3 tests/programmable.py $(BIN) --valgrind
 	@set -eu; dir=$$(mktemp -d); trap 'cat "$$dir"/*.log 2>/dev/null || :; rm -rf "$$dir"' EXIT; \
 		TNY_MEMCHECK="$(MEMCHECK) --log-file=$$dir/%p.log" python3 tests/workspace.py $(BIN)
 

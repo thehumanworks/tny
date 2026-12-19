@@ -71,6 +71,7 @@ async fn connect(cfg: &Config) -> Result<Socket> {
     let nonce = generate_key();
     let response = cfg
         .http
+        .client()?
         .get(format!("{}/realtime", cfg.base))
         .query(&[("model", &cfg.voice_model)])
         .version(reqwest::Version::HTTP_11)
@@ -137,7 +138,7 @@ async fn session(cfg: Config, pcm: bool, notify: Deliver) -> Result<()> {
             _=async{if let Some(d)=deadline{tokio::time::sleep_until(d).await}},if deadline.is_some()=>bail!("realtime response timed out"),
             buffer=async {
                 if pcm {tokio::time::sleep_until(next_frame).await;}
-                input.as_mut().unwrap().frames.recv().await
+                input.as_mut().unwrap().frame().await
             },if input.is_some() && !eof=>{
                 match buffer{
                     Some(mut data)=>{
@@ -156,6 +157,8 @@ async fn session(cfg: Config, pcm: bool, notify: Deliver) -> Result<()> {
                         deadline=Some(tokio::time::Instant::now()+Duration::from_secs(90));
                         if !responding && tasks.is_empty(){
                             if bytes<4800 {break;}
+                            // EOF can commit the last utterance before server VAD fires.
+                            utterance.stop(u64::MAX);
                             send(&mut socket,json!({"type":"input_audio_buffer.commit"})).await?;
                             send(&mut socket,json!({"type":"response.create"})).await?;
                             responding=true;

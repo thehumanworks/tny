@@ -2,7 +2,7 @@ mod encode;
 mod stream;
 
 use crate::{
-    config::{Config, Credentials, Wire},
+    config::{Config, Credentials, Http, Wire},
     metrics::Meter,
 };
 use anthropic::{Client, types::messages::MessageCreateParams};
@@ -68,7 +68,7 @@ fn authorize(request: RequestBuilder, token: &str, wire: Wire) -> RequestBuilder
 
 pub struct Uploads {
     ids: HashMap<usize, String>,
-    client: reqwest::Client,
+    http: Http,
     endpoint: String,
     key: Option<String>,
 }
@@ -80,7 +80,7 @@ impl Uploads {
     pub fn new(cfg: &Config) -> Self {
         Self {
             ids: HashMap::new(),
-            client: cfg.http.clone(),
+            http: cfg.http.clone(),
             endpoint: format!("{}/files", cfg.base),
             key: None,
         }
@@ -109,7 +109,8 @@ impl Uploads {
                 .text("expires_after[anchor]", "created_at")
                 .text("expires_after[seconds]", "3600");
             let r: V = self
-                .client
+                .http
+                .client()?
                 .post(&self.endpoint)
                 .bearer_auth(&key)
                 .multipart(form)
@@ -134,7 +135,8 @@ impl Uploads {
     pub async fn release(&mut self) -> Result<()> {
         let Some(key) = &self.key else { return Ok(()) };
         for i in self.ids.keys().copied().collect::<Vec<_>>() {
-            self.client
+            self.http
+                .client()?
                 .delete(format!("{}/{}", self.endpoint, self.ids[&i]))
                 .bearer_auth(key)
                 .timeout(Duration::from_secs(10))
@@ -150,10 +152,10 @@ impl Drop for Uploads {
     fn drop(&mut self) {
         if let Some(key) = self.key.take()
             && let Ok(rt) = tokio::runtime::Handle::try_current()
+            && let Ok(client) = self.http.client()
         {
             for (_, id) in self.ids.drain() {
-                let request = self
-                    .client
+                let request = client
                     .delete(format!("{}/{}", self.endpoint, id))
                     .bearer_auth(&key);
                 rt.spawn(async move {
@@ -173,7 +175,7 @@ async fn anthropic(
     let client = Client::builder()
         .api_key(token)
         .base_url(cfg.base.trim_end_matches("/v1"))
-        .http_client(cfg.http.clone())
+        .http_client(cfg.http.client()?.clone())
         .max_retries(0)
         .build()
         .context("configure Anthropic SDK")?;
@@ -259,7 +261,7 @@ impl Request<'_> {
                         "chat/completions"
                     };
                     let url = format!("{}/{path}", cfg.base);
-                    let request = authorize(cfg.http.post(url), &token, wire);
+                    let request = authorize(cfg.http.client()?.post(url), &token, wire);
                     let request = request.header("Accept", "text/event-stream").json(&body);
                     drop(body);
                     let response = request.send().await?.error_for_status()?;
@@ -318,7 +320,11 @@ pub async fn models(cfg: &Config) -> Result<Vec<Model>> {
     } else {
         cfg.base.clone()
     };
-    let mut request = authorize(cfg.http.get(format!("{base}/models")), &token, cfg.wire);
+    let mut request = authorize(
+        cfg.http.client()?.get(format!("{base}/models")),
+        &token,
+        cfg.wire,
+    );
     if cfg.wire == Wire::Messages {
         request = request.query(&[("limit", "1000")]);
     }

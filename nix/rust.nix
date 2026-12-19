@@ -1,4 +1,4 @@
-{ lib, stdenv, rustPlatform, cmake, makeWrapper, python3, openssh, sox, wl-clipboard, xclip }:
+{ lib, stdenv, cacert, rustPlatform, cmake, makeWrapper, python3, openssh, sox, wl-clipboard, xclip }:
 let
   manifest = builtins.fromTOML (builtins.readFile ../Cargo.toml);
   tools = [ openssh sox ] ++ lib.optionals stdenv.hostPlatform.isLinux [ wl-clipboard xclip ];
@@ -14,6 +14,9 @@ rustPlatform.buildRustPackage {
   cargoLock.lockFile = ../Cargo.lock;
   nativeBuildInputs = [ makeWrapper cmake python3 ];
   dontUseCmakeConfigure = true;
+  preBuild = ''
+    export HOME="$TMPDIR"
+  '';
   cargoBuildFlags = [ "--workspace" ];
   cargoTestFlags = [ "--workspace" ];
   stripAllList = lib.optional stdenv.hostPlatform.isLinux "bin";
@@ -22,7 +25,8 @@ rustPlatform.buildRustPackage {
     install -Dm644 LICENSE "$out/share/doc/tny/LICENSE"
     cargo metadata --offline --locked --format-version 1 --filter-platform "${stdenv.hostPlatform.rust.rustcTarget}" \
       | python3 ${./notices.py} > "$out/share/doc/tny/NOTICES"
-    wrapProgram "$out/bin/tny" --suffix PATH : ${lib.makeBinPath tools}
+    wrapProgram "$out/bin/tny" --suffix PATH : ${lib.makeBinPath tools} \
+      --set-default SSL_CERT_FILE ${cacert}/etc/ssl/certs/ca-bundle.crt
   '';
   meta = {
     description = "Programmable terminal agent";

@@ -7,15 +7,13 @@ use std::{
 };
 use tokio::sync::mpsc;
 
-pub struct Input {
-    chunks: mpsc::Receiver<Vec<u8>>,
-    bytes: std::vec::IntoIter<u8>,
-    pub tty: bool,
+pub struct Stdin {
+    pub chunks: mpsc::Receiver<Vec<u8>>,
     stop: Option<io::PipeWriter>,
     reader: Option<thread::JoinHandle<()>>,
 }
 
-impl Drop for Input {
+impl Drop for Stdin {
     fn drop(&mut self) {
         // Wake both a full channel and an idle terminal before returning to the shell.
         self.chunks.close();
@@ -25,13 +23,13 @@ impl Drop for Input {
         }
     }
 }
-impl Input {
-    pub fn new() -> io::Result<Self> {
+impl Stdin {
+    pub fn open<const FRAME: usize>() -> io::Result<Self> {
         let (tx, chunks) = mpsc::channel(16);
         let (wake, stop) = io::pipe()?;
         let mut input = File::from(io::stdin().as_fd().try_clone_to_owned()?);
         let reader = thread::Builder::new().spawn(move || {
-            let mut buf = [0; 4096];
+            let mut buf = [0; FRAME];
             let mut fds = [input.as_raw_fd(), wake.as_raw_fd()].map(|fd| libc::pollfd {
                 fd,
                 events: libc::POLLIN,
@@ -59,15 +57,29 @@ impl Input {
         })?;
         Ok(Self {
             chunks,
-            bytes: Vec::new().into_iter(),
-            tty: io::stdin().is_terminal(),
             stop: Some(stop),
             reader: Some(reader),
         })
     }
+}
+
+pub struct Input {
+    source: Stdin,
+    bytes: std::vec::IntoIter<u8>,
+    pub tty: bool,
+}
+
+impl Input {
+    pub fn new() -> io::Result<Self> {
+        Ok(Self {
+            source: Stdin::open::<4096>()?,
+            bytes: Vec::new().into_iter(),
+            tty: io::stdin().is_terminal(),
+        })
+    }
     pub async fn byte(&mut self) -> Option<u8> {
         if self.bytes.len() == 0 {
-            self.bytes = self.chunks.recv().await?.into_iter();
+            self.bytes = self.source.chunks.recv().await?.into_iter();
         }
         self.bytes.next()
     }
@@ -214,10 +226,10 @@ fn csi(s: &str) -> Key {
 impl Input {
     pub fn discard(&mut self) {
         self.bytes = Vec::new().into_iter();
-        while self.chunks.try_recv().is_ok() {}
+        while self.source.chunks.try_recv().is_ok() {}
     }
     pub fn queued(&self) -> bool {
-        self.bytes.len() != 0 || !self.chunks.is_empty()
+        self.bytes.len() != 0 || !self.source.chunks.is_empty()
     }
     async fn packet(&mut self, end: &[u8], limit: usize) -> Result<Vec<u8>> {
         let mut raw = Vec::new();
