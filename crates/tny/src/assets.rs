@@ -211,9 +211,12 @@ impl Files {
         // A protected directory can make find exit 1 after returning thousands of
         // good paths. Keep diagnostics out of the NUL-delimited stream.
         let cmd = r#"
-            git ls-files -co --exclude-standard -z 2>/dev/null && exit 0
             set --
             if [ "$PWD" = "$HOME" ]; then
+                set -- --exclude=/Library/ --exclude=/.Trash/ --exclude=/.cache/ --exclude=/.local/share/ --exclude=/.tny/
+            fi
+            git ls-files -co --exclude-standard -z "$@" 2>/dev/null && exit 0
+            if [ "$#" -gt 0 ]; then
                 set -- -path ./Library -o -path ./.Trash -o -path ./.cache -o -path ./.local/share -o
             fi
             find . \( "$@" -name .git -o -name target -o -name node_modules -o -name .tny \) -prune -o -type f -print0 2>/dev/null

@@ -162,6 +162,15 @@ with service(fixture) as (root, env):
             lambda r: r and r[0]["command"][2] != command[2],
         )[0]
         assert resumed["trusted"] and "Second review" not in str(resumed)
+
+        do("com.superlogical.terminal.write", "data=/help\r/help\r")
+        screen("pgup/pgdn scroll")
+        do("com.superlogical.terminal.write", "data=preserve this draft")
+        screen("> preserve this draft")
+        do("com.superlogical.terminal.write", "data=\x1b[5~")
+        screen("scrollback")
+        do("com.superlogical.terminal.write", "data=\x1b[F")
+        screen("> preserve this draft")
         print(
             "ok  Rex extension, scope, draft restoration, permission, activity and trusted resume"
         )

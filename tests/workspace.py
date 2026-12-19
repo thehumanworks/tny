@@ -484,6 +484,21 @@ def test_home_scan():
             t.send("\x03@permitted")
             t.expect("no matches")
             assert len(srv.requests) == 1
+
+        # Home directories under version control must skip untracked system
+        # data too. Keep explicitly versioned dotfiles discoverable.
+        subprocess.run(["git", "init", "-q"], cwd=home, env=env, check=True)
+        put(home / ".config/tracked.conf", "")
+        subprocess.run(
+            ["git", "add", ".config/tracked.conf"], cwd=home, env=env, check=True
+        )
+        with terminal(BIN, home, env) as t:
+            t.send("@tracked.conf\t")
+            t.expect("> .config/tracked.conf")
+            t.send("\x03@no-cloud-index")
+            t.expect("no matches")
+            t.send("\x03@no-session-index")
+            t.expect("no matches")
     print(
         "ok  HOME is lazy, skips private data and keeps matches despite unreadable folders"
     )
