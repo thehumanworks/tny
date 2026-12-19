@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { execFile, spawn } from 'node:child_process'
 import { createHash, generateKeyPairSync, sign } from 'node:crypto'
 import { once } from 'node:events'
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { resolve } from 'node:path'
@@ -126,7 +126,12 @@ const env = {
 const dir = home + '/.tny/loopback-' + port
 const file = dir + '/openai-auth.json'
 const saved = () => JSON.parse(readFileSync(file))
-const expire = () => writeFileSync(file, json({ ...saved(), expires_at: '2000-01-01T00:00:00Z' }))
+function expire() {
+    // The interactive prompt can read the account again as soon as login prints.
+    const next = file + '.expired'
+    writeFileSync(next, json({ ...saved(), expires_at: '2000-01-01T00:00:00Z' }), { mode: 0o600 })
+    renameSync(next, file)
+}
 const opts = { cwd: home, env, timeout: 15000 }
 const run = (args, extra) => promisify(execFile)(binary, args, { ...opts, env: { ...env, ...extra } })
 const ask = ['ask', '--ephemeral', 'check']
