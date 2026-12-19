@@ -1,7 +1,7 @@
 { lib, stdenv, cacert, rustPlatform, cmake, makeWrapper, python3, openssh, sox, wl-clipboard, xclip }:
 let
   manifest = builtins.fromTOML (builtins.readFile ../Cargo.toml);
-  tools = [ openssh sox ] ++ lib.optionals stdenv.hostPlatform.isLinux [ wl-clipboard xclip ];
+  tools = [ openssh ] ++ lib.optionals stdenv.hostPlatform.isLinux [ sox wl-clipboard xclip ];
   version = (builtins.fromJSON (builtins.readFile ../release.json)).version;
 in assert manifest.workspace.package.version == version;
 rustPlatform.buildRustPackage {

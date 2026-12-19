@@ -501,8 +501,28 @@ def test_voice_disconnect():
     print("ok  voice disconnect releases a still-open PCM reader")
 
 
+def test_missing_device():
+    def fixture(h):
+        ws = Realtime(h)
+        ws.receive("session.update")
+        ws.send("session.updated")
+        h.connection.settimeout(3)
+        with contextlib.suppress(OSError):
+            h.rfile.read(2)
+
+    with service(fixture) as (root, env):
+        env["PATH"] = str(root)
+        r = cli(root, env, "voice", "--ephemeral", status=1)
+        assert b"listening" not in r.stderr
+        if sys.platform == "darwin":
+            assert b"Privacy & Security" in r.stderr and b"SoX" not in r.stderr
+        else:
+            assert b"install sox" in r.stderr and b"os error 2" not in r.stderr
+    print("ok  missing audio device or permission gives actionable instructions")
+
+
 def test_voice_devices():
-    # Only synthetic devices are visible to SoX, even on a workstation with a mic.
+    # Only synthetic devices are visible to the recorder.
     samples = struct.pack("<h", 735) * 3000
 
     def fixture(h):
@@ -510,7 +530,10 @@ def test_voice_devices():
         ws.receive("session.update")
         ws.send("session.updated")
         frame = ws.receive("input_audio_buffer.append")
-        assert 0 < len(base64.b64decode(frame["audio"])) <= 960
+        captured = base64.b64decode(frame["audio"])
+        assert 0 < len(captured) <= 960
+        if sys.platform == "darwin":
+            assert captured == b"\x12\x34" * 480
         ws.send("response.created")
         ws.send(
             "response.output_audio.delta",
@@ -536,8 +559,11 @@ def test_voice_devices():
             pass
 
     with service(fixture) as (root, env):
-        config = root / "virtual.conf"
-        config.write_text("""
+        if sys.platform == "darwin":
+            env.update(PATH=str(root), ALLOW_TEST_MIC="1")
+        else:
+            config = root / "virtual.conf"
+            config.write_text("""
 pcm.tny {
   type asym
   capture.pcm { type null }
@@ -549,11 +575,16 @@ pcm.tny {
   }
 }
 """)
-        env.update(AUDIODRIVER="alsa", AUDIODEV="tny", ALSA_CONFIG_PATH=str(config))
+            env.update(AUDIODRIVER="alsa", AUDIODEV="tny", ALSA_CONFIG_PATH=str(config))
         r = cli(root, env, "voice", "--ephemeral")
         assert b"virtual playback" in r.stderr and b"19 in 7 out" in r.stderr
-        assert samples in (root / "playback.raw").read_bytes()
-    print("ok  SoX capture and playback through virtual ALSA devices")
+        playback = (root / "playback.raw").read_bytes()
+        if sys.platform == "darwin":
+            assert playback == samples
+            assert (root / "closed").read_text() == "mic\nspeaker\n"
+        else:
+            assert samples in playback
+    print("ok  microphone capture and speaker playback through virtual devices")
 
 
 def test_voice(manual=False):
@@ -796,6 +827,12 @@ def test_cards():
 
 
 if __name__ == "__main__":
+    if "--mac-fixture" in sys.argv:
+        assert sys.platform == "darwin" and BIN.name == "tny-audio-fixture"
+        test_missing_device()
+        test_voice_devices()
+        test_voice()
+        sys.exit(0)
     test_controller()
     test_voice_disconnect()
     if "--valgrind" in sys.argv:
@@ -807,6 +844,7 @@ if __name__ == "__main__":
     test_voice()
     test_voice(manual=True)
     if sys.platform == "linux":
+        test_missing_device()
         test_voice_devices()
     test_peers()
     test_cards()

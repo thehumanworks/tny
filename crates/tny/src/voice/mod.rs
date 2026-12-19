@@ -140,7 +140,7 @@ async fn session(cfg: Config, pcm: bool, notify: Deliver) -> Result<()> {
                 if pcm {tokio::time::sleep_until(next_frame).await;}
                 input.as_mut().unwrap().frame().await
             },if input.is_some() && !eof=>{
-                match buffer{
+                match buffer?{
                     Some(mut data)=>{
                         if let Some(b)=sample.take(){data.insert(0,b);}
                         if data.len()%2==1{sample=data.pop();}
@@ -166,6 +166,10 @@ async fn session(cfg: Config, pcm: bool, notify: Deliver) -> Result<()> {
                     }
                 }
             }
+            result=async {playback.as_mut().unwrap().stopped().await},if playback.is_some()=>{
+                result?;
+                bail!("audio playback stopped unexpectedly");
+            }
             Some(message)=tasks.next(),if !tasks.is_empty()=>{
                 send(&mut socket,message).await?;
                 waiting=true;
@@ -186,7 +190,7 @@ async fn session(cfg: Config, pcm: bool, notify: Deliver) -> Result<()> {
                         bail!("realtime error {code} {param}");
                     }
                     "session.updated" if input.is_none()=>{
-                        input=Some(Mic::start(pcm)?);deadline=None;
+                        input=Some(Mic::start(pcm).await?);deadline=None;
                         notify(Event::Ready);
                     }
                     "input_audio_buffer.speech_started"=>{
@@ -253,10 +257,11 @@ async fn session(cfg: Config, pcm: bool, notify: Deliver) -> Result<()> {
             waiting = false;
         }
     }
+    ensure!(input.is_some(), "voice session closed during setup");
+    drop(input);
     if let Some(player) = playback {
         player.drain().await?;
     }
-    ensure!(input.is_some(), "voice session closed during setup");
     let _ = socket.close(None).await;
     Ok(())
 }

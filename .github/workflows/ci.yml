@@ -37,8 +37,23 @@ jobs:
             ldd build/tny > linked
           else
             otool -L build/tny > linked
+            grep -q '/AudioToolbox.framework/' linked
+            grep -q '/AVFoundation.framework/' linked
+            otool -l build/tny > sections
+            grep -q '__info_plist' sections
+            codesign --verify build/tny
           fi
           if grep -E '/nix/store/|/opt/homebrew/|lib(crypto|ssl)\.' linked; then exit 1; fi
+      - name: Verify native Mac voice with simulated devices and an empty PATH
+        if: runner.os == 'macOS'
+        run: |
+          fixture=$(mktemp -d)
+          cp -R crates Cargo.toml Cargo.lock LICENSE "$fixture/"
+          bridge=crates/tny/src/voice/audio.m
+          cat tests/macos_audio.h "$bridge" > "$fixture/$bridge"
+          cargo build --manifest-path "$fixture/Cargo.toml" --locked --offline --release --target-dir target
+          cp target/release/tny "$fixture/tny-audio-fixture"
+          python3 tests/programmable.py "$fixture/tny-audio-fixture" --mac-fixture
       - name: Package tested CLI and Rex extension
         run: |
           platform="$(uname -s | tr '[:upper:]' '[:lower:]')-$(uname -m)"
