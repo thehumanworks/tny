@@ -1,4 +1,5 @@
 #include "composer.hpp"
+#include "signin.hpp"
 #include <algorithm>
 #include <fcntl.h>
 #include <strings.h>
@@ -11,6 +12,8 @@ static constexpr size_t max_text = 65536;
 static constexpr auto letters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-";
 static constexpr std::pair<string_view, string_view> commands[] = {
     {"help", "show shortcuts"},
+    {"model", "choose a model from this provider"},
+    {"effort", "set reasoning effort"},
     {"new", "start a new session"},
     {"recall", "quote a previous chat"},
     {"resume", "continue a saved session"},
@@ -23,6 +26,13 @@ static constexpr std::pair<string_view, string_view> commands[] = {
     {"clear", "discard pending shell output"},
     {"quit", "leave tny"},
     {"exit", "leave tny"}};
+static char picker(string_view command) {
+    if (command == "/model") return 'M';
+    if (command == "/effort") return 'E';
+    if (command == "/resume") return 'S';
+    if (command == "/recall") return 'R';
+    return 0;
+}
 static bool builtin(string_view name) {
     return std::any_of(std::begin(commands), std::end(commands),
                        [&](auto &c) { return name == c.first; });
@@ -107,6 +117,7 @@ string skills(const Config &cfg, string_view prompt) {
 
 vector<Choice> Composer::choices(char type) {
     vector<Choice> entries;
+    if (type == 'E') return options.efforts(cfg);
     if (type == 'R' || type == 'S') {
         if (type == 'S') entries.push_back({"last", "most recent"});
         size_t budget = 8 << 20;
@@ -273,7 +284,49 @@ void Composer::files() {
     for (auto &hit : best) matches.push_back({string(std::get<2>(hit)), {}});
 }
 
-void Composer::collect() {
+void Composer::models() {
+    if (model_state == IDX_FAILED) {
+        notice = model_error;
+        return;
+    }
+    if (index_step(&model_state, IDX_OPEN) != IDX_LAUNCH) return;
+    try {
+        auto token = ChatGPT(cfg).credentials();
+        request = request_models(cfg, token ? token() : cfg.key);
+    } catch (const Error &e) {
+        index_step(&model_state, IDX_ERROR);
+        notice = model_error = e.what();
+    }
+}
+
+bool Composer::collect() {
+    bool redraw = false;
+    if (loading()) {
+        collect_files();
+        redraw = !loading();
+    }
+    if (!request) return redraw;
+    try {
+        auto body = request(STDIN_FILENO, loading() ? scan->child.fd : -1);
+        if (!body) return redraw;
+        request = {};
+        catalog['M'] = options.parse(cfg, *body);
+        catalog.erase('E');
+    } catch (const Error &e) {
+        request = {};
+        index_step(&model_state, IDX_ERROR);
+        notice = model_error = string("models unavailable · ") + e.what() + " · type an ID";
+        return true;
+    }
+    auto action = index_step(&model_state, IDX_DONE);
+    notice.clear();
+    dirty = true;
+    refresh();
+    if (action == IDX_INSERT) accept();
+    return true;
+}
+
+void Composer::collect_files() {
     auto &child = scan->child;
     advance(&child, 0);
     if (child.pid > 0) return;
@@ -295,6 +348,7 @@ void Composer::collect() {
 }
 void Composer::changed() {
     index_step(&file_state, IDX_EDIT);
+    index_step(&model_state, IDX_EDIT);
     hidden = false;
     dirty = true;
     selected = 0;
@@ -314,15 +368,20 @@ void Composer::refresh() {
     dirty = false;
     kind = 0;
     matches.clear();
-    if (!cursor || hidden) return;
     auto &s = draft.text;
-    start = s.find_last_of(" \t\n", cursor - 1) + 1;
-    if (start == cursor && !s.starts_with("/recall ") && !s.starts_with("/resume ")) return;
-    if (!form && !draft.literal && (s.starts_with("/recall ") || s.starts_with("/resume ")) &&
-        cursor >= 8) {
-        kind = s.starts_with("/recall ") ? 'R' : 'S';
-        start = 7;
-    } else if (s[start] == '@' || s[start] == '$') {
+    if (!hidden && !form && !draft.literal && s.starts_with('/')) {
+        start = s.find(' ');
+        if (start < cursor) kind = picker(string_view(s).substr(0, start));
+    }
+    if (kind != 'M' && model_state != IDX_EMPTY) {
+        request = {};
+        catalog.erase('M');
+        index_step(&model_state, IDX_RESET);
+    }
+    if (!cursor || hidden) return;
+    if (!kind) start = s.find_last_of(" \t\n", cursor - 1) + 1;
+    if (start == cursor) return;
+    if (s[start] == '@' || s[start] == '$') {
         if (!draft.literal && !form && s.starts_with('!')) return;
         kind = s[start];
     } else if (!start && s[0] == '/' && !form && !draft.literal) kind = '/';
@@ -332,9 +391,13 @@ void Composer::refresh() {
         files();
         return;
     }
-    if (!catalog.contains(kind)) catalog[kind] = choices(kind);
+    if (kind == 'M') {
+        models();
+        if (model_state != IDX_READY) return;
+    } else if (!catalog.contains(kind)) catalog[kind] = choices(kind);
     for (auto &c : catalog.at(kind)) {
-        if (rank(c.name, query) < 0 && ((kind != 'R' && kind != 'S') || rank(c.detail, query) < 0))
+        if (rank(c.name, query) < 0 &&
+            ((kind != 'R' && kind != 'S' && kind != 'M') || rank(c.detail, query) < 0))
             continue;
         matches.push_back(c);
     }
@@ -380,6 +443,11 @@ void Composer::choose_prompt(const string &name) {
 
 void Composer::accept() {
     refresh();
+    if (kind == 'M' && request) {
+        index_step(&model_state, IDX_ACCEPT);
+        notice = "loading models · Tab queued";
+        return;
+    }
     if (kind == '@' && (file_state == IDX_LOADING || file_state == IDX_PENDING)) {
         index_step(&file_state, IDX_ACCEPT);
         notice = "searching · Tab queued";
@@ -387,13 +455,16 @@ void Composer::accept() {
     }
     if (matches.empty()) return;
     string name = matches[selected].name;
+    bool submenu = false;
     if (kind == 'R') return review(recalled(cfg, name));
-    if (kind == 'S') name = "/resume " + name;
-    else if (kind == '/') {
+    if (kind == 'M' || kind == 'E' || kind == 'S') {
+        name = draft.text.substr(0, start + 1) + name;
+        cursor = draft.text.size();
+    } else if (kind == '/') {
         if (!builtin(name)) return choose_prompt(name);
-        if (name == "resume" || name == "recall" || name == "remote" || name == "rename")
-            name += ' ';
         name = "/" + name;
+        submenu = picker(name);
+        if (submenu || name == "/remote" || name == "/rename") name += ' ';
     } else {
         if (kind == '$') name = "$" + name;
         else if (name.find_first_of(" \"\\$!") != name.npos) name = quote(name);
@@ -405,12 +476,12 @@ void Composer::accept() {
     draft.text.replace(start, cursor - start, name);
     cursor = start + name.size();
     changed();
-    hidden = !(name == "/resume " || name == "/recall ");
+    hidden = !submenu;
 }
 bool Composer::enter() {
     auto &s = draft.text;
     refresh();
-    if (file_state == IDX_PENDING) return false;
+    if (file_state == IDX_PENDING || model_state == IDX_PENDING) return false;
     if (form) {
         auto end = s.find_last_not_of(" \r\t\n");
         if (end == s.npos) throw Error("enter text for this field");
@@ -425,11 +496,16 @@ bool Composer::enter() {
         return false;
     }
     if (draft.literal || !s.starts_with('/')) return true;
-    if (s == "/recall" || s == "/resume") {
+    if (picker(s)) {
         s += ' ';
         cursor = s.size();
         changed();
         return false;
+    }
+    if (kind == 'M' || kind == 'E') {
+        if (!matches.empty()) accept();
+        else if (query.empty()) return false;
+        return true;
     }
     if (s.starts_with("/recall ") || s == "/resume ") {
         if (matches.empty()) throw Error("no matching saved chat");

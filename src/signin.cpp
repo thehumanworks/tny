@@ -109,7 +109,7 @@ static string exchange(const fs::path &file, const string &issuer, const string 
     if (!refresh || !id.empty()) {
         auto claims = identity(id, issuer, grant.client, grant.nonce);
         if (!subject.empty() && claims["sub"].str() != subject)
-            throw Error("ChatGPT account changed. Use a new login name.");
+            throw Error("Different ChatGPT account. Use /login --new or tny login --new.");
         subject = claims["sub"].str();
         email = claims["email"].str(email);
     } else id = prior["id_token"].str();
@@ -147,18 +147,25 @@ void ChatGPT::login(string name, LoginMode mode, const std::function<bool()> &ca
         // Let the user choose a different registration before opening it.
         if (mode == LoginMode::browser && isatty(STDIN_FILENO) && isatty(STDOUT_FILENO) &&
             fs::exists(record(name))) {
-            std::cout
-                << "Press Enter to reconnect [" << name
-                << "] or type a new name (e.g. work) for another ChatGPT account or workspace > "
-                << std::flush;
+            std::cout << "Enter to reconnect [" << name
+                      << "], + for another account, or type a saved or new name > " << std::flush;
             string choice;
             if (!std::getline(std::cin, choice) || cancelled()) throw Error("sign-in cancelled");
             if (!choice.empty()) name = choice;
         }
     }
+    // An issued client is scoped to one account and workspace. Never replace
+    // it just because a different account was chosen in the browser.
+    bool fresh = name == "+" || name == "--new";
+    if (fresh) {
+        size_t n = 1;
+        do name = "account-" + to_string(n++);
+        while (fs::exists(record(name)));
+    }
     auto file = record(name);
     fs::create_directories(file.parent_path());
     auto prior = load(file, issuer);
+    if (fresh && prior["client_id"]) throw Error("ChatGPT account added during login. Try again.");
     string host;
     {
         Lock lock;

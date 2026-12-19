@@ -22,11 +22,28 @@ class Provider(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    def do_GET(self):
+        srv = self.server
+        srv.catalogs.append((self.path, self.headers.get("Authorization")))
+        srv.started.set()
+        body = json.dumps(srv.catalog).encode()
+        status = srv.catalog_status
+        srv.release.wait(10)
+        with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+            self.send_response(status)
+            if status == 302:
+                self.send_header("Location", "/elsewhere")
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.requests.append(body)
         assert self.headers.get("Authorization") == "Bearer fixture"
         assert [(t.get("function") or t)["name"] for t in body["tools"]] == ["terminal"]
+        self.server.reply.wait(10)
         command = self.server.commands.pop(0) if self.server.commands else None
         tag = f"call_{len(self.server.requests)}"
         args = json.dumps({"command": command})
@@ -96,6 +113,14 @@ def workspace():
         with ThreadingHTTPServer(("127.0.0.1", 0), Provider) as srv:
             srv.requests = []
             srv.commands = []
+            srv.catalogs = []
+            srv.catalog = {"data": []}
+            srv.catalog_status = 200
+            srv.started = threading.Event()
+            srv.release = threading.Event()
+            srv.release.set()
+            srv.reply = threading.Event()
+            srv.reply.set()
             thread = threading.Thread(
                 target=srv.serve_forever, kwargs={"poll_interval": 0.03}, daemon=True
             )
@@ -118,6 +143,8 @@ def workspace():
             try:
                 yield home, ws, env, srv
             finally:
+                srv.release.set()
+                srv.reply.set()
                 srv.shutdown()
                 thread.join()
 
@@ -441,6 +468,246 @@ def test_late_scan():
     print("ok  a late scan cannot replace an edited draft")
 
 
+def test_model_options():
+    for wire in ("responses", "chat"):
+        with workspace() as (home, ws, env, srv):
+            flags = ["--wire-api", wire, "--model", "start"]
+            if wire == "chat":
+                flags.extend(["--provider", "demo", "--ephemeral"])
+                env["DEMO_API_KEY"] = env.pop("OPENAI_API_KEY")
+                env["DEMO_BASE_URL"] = env.pop("OPENAI_BASE_URL") + "/"
+            put(ws / ".agents/prompts/model.md", "shadowed model")
+            put(ws / ".agents/prompts/effort.md", "shadowed effort")
+            srv.catalog = {
+                "data": [
+                    {"id": "start", "created": 1},
+                    {
+                        "id": "lab/future:v2",
+                        "created": 100,
+                        "name": "New Model",
+                        "supported_reasoning_levels": [
+                            {"effort": "low"},
+                            {"effort": "high"},
+                        ],
+                    },
+                    {"id": "elsewhere", "created": 20},
+                    {"id": "start", "created": 0},
+                    {"id": "invalid\n/quit", "created": 120},
+                    {"id": "hidden", "visibility": "hide", "created": 101},
+                ]
+            }
+            with terminal(BIN, ws, env, *flags) as t:
+                t.send("before switch\r")
+                t.finished(1)
+                t.send("/mo")
+                t.expect("choose a model")
+                assert not srv.catalogs
+                t.send("\t")
+                screen = t.expect("New Model")
+                assert "1/3" in screen and "› lab/future:v2" in screen, screen
+                assert screen.index("elsewhere") < screen.index("start  ·  current")
+                t.send("futu\t")
+                t.expect("> /model lab/future:v2")
+                t.send("\r/eff\t")
+                screen = t.expect("provider decides")
+                assert "1/3" in screen and "xhigh" not in screen
+                t.send("hi\t")
+                t.expect("> /effort high")
+                t.send("\r")
+                t.expect("model lab/future:v2  ·  effort high")
+                t.send("after switch\r")
+                t.finished(2)
+                request = srv.requests[-1]
+                assert request["model"] == "lab/future:v2"
+                assert "before switch" in json.dumps(request)
+                if wire == "chat":
+                    assert (
+                        request["reasoning_effort"] == "high"
+                        and "reasoning" not in request
+                    )
+                else:
+                    assert (
+                        request["reasoning"] == {"effort": "high"}
+                        and "reasoning_effort" not in request
+                    )
+                assert len(srv.catalogs) == 1
+
+                # Reopen the picker after a deployment and use arrows and Enter.
+                srv.catalog = {
+                    "data": [
+                        {"id": "new-release", "created": 50},
+                        {
+                            "id": "new-mini",
+                            "created": 49,
+                            "supported_reasoning_efforts": ["low"],
+                        },
+                    ]
+                }
+                t.send("/model\r")
+                t.expect("› new-release")
+                t.send("\x1b[B\r")
+                t.expect("model new-mini  ·  effort default")
+                t.send("/effort high\r")
+                t.expect("choose a listed /effort level")
+                t.send("/effort low\r/effort default\rfinal\r")
+                t.finished(3)
+                assert srv.requests[-1]["model"] == "new-mini"
+                assert not {"reasoning", "reasoning_effort"}.intersection(
+                    srv.requests[-1]
+                )
+                assert srv.catalogs == [("/v1/models", "Bearer fixture")] * 2
+                assert len(list(home.glob(".tny/**/session.json"))) == (
+                    wire == "responses"
+                )
+    print(
+        "ok  live model catalog ordering, refresh, effort choices and continuity on both wires"
+    )
+
+
+def test_model_delay():
+    with workspace() as (_, ws, env, srv), terminal(BIN, ws, env) as t:
+        srv.catalog = {"data": [{"id": "live-new"}]}
+        srv.release.clear()
+        t.send("/model li\t")
+        t.expect("Tab queued")
+        assert srv.started.wait(5)
+        t.send("ve")
+        t.expect("> /model live")
+        srv.release.set()
+        t.expect("› live-new")
+        assert "> /model live-new" not in t.screen()
+        srv.started.clear()
+        srv.release.clear()
+        t.send("\x03")
+        t.expect("@ files")
+        t.send("/model li\t")
+        t.expect("Tab queued")
+        assert srv.started.wait(5)
+        srv.release.set()
+        t.expect("> /model live-new")
+        assert not srv.requests
+        t.send("\r")
+        t.expect("model live-new")
+        srv.started.clear()
+        srv.release.clear()
+        t.send("/model \t")
+        assert srv.started.wait(5)
+        t.send("\x03no wait\r")
+        t.finished(1)
+        assert user(srv) == "no wait" and srv.requests[-1]["model"] == "live-new"
+        srv.release.set()
+        srv.catalog_status = 503
+        srv.catalog = {"error": {"message": "DO-NOT-DISPLAY"}}
+        t.send("/model\r")
+        t.expect("models unavailable · HTTP 503")
+        t.send("private/model\r/effort max\rcheck\r")
+        t.finished(2)
+        assert srv.requests[-1]["model"] == "private/model"
+        assert srv.requests[-1]["reasoning"]["effort"] == "max"
+        assert "DO-NOT-DISPLAY" not in t.tmux("capture-pane", "-p", "-S", "-")
+    print(
+        "ok  slow catalog edits, cancellation, unavailable provider and manual model IDs"
+    )
+
+
+def test_catalog_failures():
+    with workspace() as (_, ws, env, srv):
+        with terminal(BIN, ws, env, "--model", "original") as t:
+            for status, body, reason in [
+                (302, {}, "HTTP 302"),
+                (200, {"data": "invalid"}, "invalid model list"),
+                (200, {"data": [{"id": "bad\r/quit"}]}, "no available models"),
+            ]:
+                srv.catalog_status = status
+                srv.catalog = body
+                t.send("/model\r")
+                t.expect("models unavailable · " + reason)
+                t.send("\x03")
+                t.expect("@ files")
+            assert srv.catalogs == [("/v1/models", "Bearer fixture")] * 3
+            t.send("\x1b[200~/model pasted\x1b[201~\r")
+            t.finished(1)
+            assert user(srv) == "/model pasted"
+            assert srv.requests[-1]["model"] == "original"
+            assert len(srv.catalogs) == 3
+        # A custom endpoint cannot receive a ChatGPT bearer, even for a GET.
+        del env["OPENAI_API_KEY"]
+        with terminal(BIN, ws, env) as t:
+            t.send("/model\r")
+            t.expect("set an API key for this endpoint")
+            assert len(srv.catalogs) == 3
+    print(
+        "ok  model lookup ignores redirects, rejects invalid lists and respects literal paste"
+    )
+
+
+def test_scrollback():
+    with (
+        workspace() as (_, ws, env, server),
+        terminal(BIN, ws, env, cols=90, rows=18) as t,
+    ):
+        assert t.tmux("display-message", "-p", "#{alternate_on}").strip() == "0"
+        for word in ("first", " exchange"):
+            t.send(word)
+            t.expect(word)
+        assert t.tmux("display-message", "-p", "#{history_size}").strip() == "0"
+        server.reply.clear()
+        t.send("\r")
+        t.expect("ctrl-c interrupt")
+        server.reply.set()
+        t.finished(1)
+        server.catalog = {
+            "data": [
+                {
+                    "id": f"gpt-family-{i}",
+                    "name": f"Long model name for resizing panes {i}",
+                }
+                for i in range(7)
+            ]
+        }
+        t.send("/model\r")
+        t.expect("› gpt-family-0")
+        t.size(44, 13)
+        t.send("\x1b[B")
+        t.expect("› gpt-family-1")
+        t.size(90, 20)
+        t.send("\x03")
+        t.expect("@ files")
+        t.send('!i=0; while [ "$i" -lt 55 ]; do echo "row-$i-end"; i=$((i+1)); done\r')
+        t.expect("shell output attached")
+        assert "row-0-end" not in t.screen()
+        for _ in range(3):
+            t.send("/re")
+            t.expect("quote a previous chat")
+            t.send("\x03")
+            t.expect("shell output attached")
+        t.send("/clear\rsecond exchange\r")
+        t.finished(2)
+        # Check actual scrollback, not only a log of bytes written to the PTY.
+        history = t.tmux("capture-pane", "-p", "-S", "-").splitlines()
+        for line in (
+            "> first exchange",
+            "FINISHED-1",
+            "> second exchange",
+            "FINISHED-2",
+        ):
+            assert history.count(line) == 1, history
+        assert [line for line in history if line.startswith("row-")] == [
+            f"row-{i}-end" for i in range(55)
+        ]
+        for transient in (
+            "ctrl-c interrupt",
+            "quote a previous chat",
+            "/model",
+            "gpt-family",
+        ):
+            assert not any(transient in line for line in history), history
+        assert len(server.requests) == 2
+    print(
+        "ok  native terminal scrollback preserves turns and long shell output without menus"
+    )
+
+
 def test_remote_ui(addr):
     with workspace() as (home, ws, env, srv), loopback(env, addr) as (client, target):
         remote = home.parent / "other's repo"
@@ -516,3 +783,7 @@ if __name__ == "__main__":
         test_skills()
         test_files()
         test_late_scan()
+        test_scrollback()
+        test_model_options()
+        test_model_delay()
+        test_catalog_failures()

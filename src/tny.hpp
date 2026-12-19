@@ -104,6 +104,11 @@ string random_id();
 string prefix(string_view text, size_t limit);
 Result turn(Session &session, const string &prompt, IO &io, string_view attachments = {});
 
+// Wait for the model list, keyboard or active file scan. Dropping a pending
+// request cancels it without any background threads owned by the editor.
+using ModelRequest = std::function<std::optional<string>(int input, int scan)>;
+ModelRequest request_models(const Config &, const string &credential);
+
 // A request stream owns one connection cache for the whole turn. The active
 // prefix is serialized once and only rebuilt after an explicit view change.
 class Provider {

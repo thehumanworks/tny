@@ -11,6 +11,7 @@
 
 namespace tny {
 using std::cout;
+static volatile sig_atomic_t resized;
 
 string display(string_view text, bool multiline) {
     string safe(text);
@@ -25,12 +26,8 @@ Screen::Screen(bool enable) : active(enable && isatty(STDOUT_FILENO)) {
     setlocale(LC_CTYPE, "");
     struct sigaction action{};
     sigemptyset(&action.sa_mask);
-    action.sa_handler = [](int) {};
+    action.sa_handler = [](int) { resized = 1; };
     sigaction(SIGWINCH, &action, nullptr);
-    cout << "\033[?1049h\033[2J";
-}
-Screen::~Screen() {
-    if (active) cout << "\033[r\033[0m\033[?25h\033[?1049l" << std::flush;
 }
 
 // Login, approval and child processes always see the original terminal mode.
@@ -48,7 +45,7 @@ struct Editing {
     }
     ~Editing() {
         while (tcsetattr(0, TCSANOW, &saved) < 0 && errno == EINTR) {}
-        cout << "\033[?2004l\033[?25h" << std::flush;
+        cout << "\033[?2004l\033[0m\033[?7h\033[?25h" << std::flush;
     }
 };
 
@@ -77,18 +74,18 @@ static string fit(string_view s, int width) {
     }
     return display(s.substr(0, i), false);
 }
-static string at(int row, int col = 1) {
-    return "\033[" + to_string(row) + ";" + to_string(col) + "H";
-}
+static string up(int n) { return n > 0 ? "\033[" + to_string(n) + "A" : ""; }
 
+// Only the editor is transient. Output above it belongs to the terminal's
+// primary screen, including the shell's existing scrollback.
 struct Panel {
-    int rows = 0, cols = 0, height = 2;
+    int row = -1;
     string head, workspace, hint;
     const char *accent = getenv("NO_COLOR") ? "\033[1m" : "\033[1;36m";
     const char *chosen = getenv("NO_COLOR") ? "\033[7m" : "\033[30;46m";
     Panel(const Config &cfg, const string &auth, const string &session, bool output) {
-        head = " tny  |  " + cfg.model + "  |  " + auth +
-               (cfg.confirm ? "  |  ask" : "  |  full access");
+        head = " tny  |  " + cfg.model + (cfg.effort.empty() ? "" : " · " + cfg.effort) + "  |  " +
+               auth + (cfg.confirm ? "  |  ask" : "  |  full access");
         string id = !cfg.save ? "ephemeral" : session.empty() ? "new session" : session;
         workspace =
             cfg.remote ? " remote " + cfg.remote.target() + "  |  " + cfg.remote.path + "  |  " + id
@@ -97,26 +94,28 @@ struct Panel {
                       : "@ files   $ skills   / commands   ! shell   ·   /help";
     }
 
-    void draw(const Composer &c, bool sending = false) {
+    string erase() {
+        if (row < 0) return {};
+        // ED at (1,1) sends the entire frame to tmux's history. Erase
+        // the first line separately and start ED one cell to the right.
+        string clear = "\r" + up(row) + "\033[2K\033[C\033[J\r";
+        row = -1;
+        return clear;
+    }
+    ~Panel() { cout << erase(); }
+
+    void submit(const Draft &draft) {
+        cout << erase() << accent << "> \033[0m" << display(draft.text) << "\n";
+    }
+    void draw(const Composer &c) {
         winsize size{};
         ioctl(1, TIOCGWINSZ, &size);
         int h = size.ws_row ? size.ws_row : 24, w = size.ws_col ? size.ws_col : 80;
-        int top = h >= 7 ? 3 : h >= 5 ? 2 : 1;
+        // Leave space for terminal reflow on resize. Keep the remote
+        // destination visible even when a menu replaces the normal footer.
+        int meta = h >= 7 && !c.kind ? 2 : h >= 5 && (!c.kind || c.cfg.remote) ? 1 : 0;
         int width = std::max(1, w - 5);
-        string frame = "\033[?25l\033[?7l";
-        if (rows != h || cols != w) {
-            if (rows) frame += at(std::max(1, rows - height + 1)) + "\033[J";
-            rows = h;
-            cols = w;
-            height = 2;
-            if (top > 1) {
-                auto &title = top == 2 && c.cfg.remote ? workspace : head;
-                frame += at(1) + "\033[2K" + accent + fit(title, w - 1) + "\033[0m";
-                if (w > int(title.size()) + 14)
-                    frame += at(1, w - 9) + "\033[2mv" TNY_VERSION "\033[0m";
-                if (top == 3) frame += at(2) + "\033[2K\033[2m" + fit(workspace, w - 1) + "\033[0m";
-            }
-        }
+        string frame = "\033[?25l" + erase() + "\033[?7l";
         vector<string> lines(1);
         int column = 0, cx = 0, cy = 0;
         auto s = string_view(c.draft.text);
@@ -142,59 +141,58 @@ struct Panel {
             }
             i = next;
         }
-        int count = sending ? 1 : std::clamp(int(lines.size()), 1, std::clamp(h / 3, 1, 6));
+        int count = std::clamp(int(lines.size()), 1, std::clamp(h / 3, 1, 6));
         int first = std::max(0, cy - count + 1);
-        int menu =
-            sending ? 0
-                    : std::min(int(c.matches.size()), std::clamp((h - top - count - 1) / 2, 0, 6));
-        int next_height = menu + count + 1;
-        int bottom = std::max(top + 1, h - next_height);
-        // Temporarily make room for a menu without adding it to scrollback.
-        if (h >= 6 && height != next_height) {
-            frame +=
-                at(h - height + 1) + "\033[J\033[" + to_string(top) + ";" + to_string(h - 2) + "r";
-            frame +=
-                "\033[" + to_string(abs(height - next_height)) + (height < next_height ? "S" : "T");
+        int menu = std::min({int(c.matches.size()), std::clamp((h - 3) / 3, 1, 6),
+                             std::max(0, h - meta - count - 1)});
+        for (int i = 0; i < count; ++i) {
+            if (i) frame += "\r\n";
+            frame += accent;
+            frame += first + i ? "  " : "> ";
+            frame += "\033[0m" + display(lines[first + i], false);
         }
-        height = next_height;
-        frame += "\033[" + to_string(top) + ";" + to_string(bottom) + "r";
-        frame += at(std::max(1, h - height + 1)) + "\033[J";
-        if (sending) {
-            if (h >= 5 && (c.draft.literal || !s.starts_with('/')))
-                frame +=
-                    at(h) + "\033[2m" + fit(" working  ·  ctrl-c interrupt", w - 1) + "\033[0m";
-            frame += at(bottom) + "\033[2K" + accent + "> \033[0m\033[?7h" + display(s) + "\n";
-        } else {
-            int offset = std::max(0, int(c.selected) - menu + 1);
-            for (int i = 0; i < menu; ++i) {
-                auto &m = c.matches[offset + i];
-                string mark = (c.kind == '/' || c.kind == '$') ? string(1, c.kind) : "";
-                bool current = offset + i == int(c.selected);
-                string item = (current ? " › " : "   ") + mark + m.name;
-                if (!m.detail.empty()) item += "  ·  " + m.detail;
-                frame += at(h - height + i + 1) + (current ? chosen : "\033[2m") +
-                         fit(item, w - 1) + "\033[0m";
-            }
-            for (int i = 0; i < count; ++i)
-                frame += at(h - count + i) + accent + (first + i ? "  " : "> ") + "\033[0m" +
-                         display(lines[first + i], false);
-            string status = hint;
-            if (c.draft.literal) status = "review  ·  enter send   ctrl-c discard";
-            if (c.form)
-                status =
-                    c.form->fields[c.form->current].name + "  " + to_string(c.form->current + 1) +
-                    "/" + to_string(c.form->fields.size()) +
-                    (c.form->current + 1 == c.form->fields.size() ? "  ·  enter review   esc cancel"
-                                                                  : "  ·  enter next   esc cancel");
-            if (c.kind)
-                status = c.matches.empty()
-                             ? (c.kind == '@' && c.loading() ? "searching…" : "no matches")
-                             : to_string(c.selected + 1) + "/" + to_string(c.matches.size()) +
-                                   "  ·  ↑↓ move   tab select   esc close";
-            if (!c.notice.empty()) status = c.notice;
-            if (h > 1) frame += at(h) + "\033[2m" + fit(" " + status, w - 1) + "\033[0m";
-            frame += at(std::max(1, h - count + cy - first), std::min(w, 3 + cx));
+        int offset = std::max(0, int(c.selected) - menu + 1);
+        for (int i = 0; i < menu; ++i) {
+            auto &m = c.matches[offset + i];
+            string mark = (c.kind == '/' || c.kind == '$') ? string(1, c.kind) : "";
+            bool current = offset + i == int(c.selected);
+            string item = (current ? " › " : "   ") + mark + m.name;
+            // Keep the model list compact on reflow. Show the full label
+            // for the highlighted model and the one already in use.
+            if (!m.detail.empty() && (c.kind != 'M' || current || m.name == c.cfg.model))
+                item += "  ·  " + m.detail;
+            frame += "\r\n";
+            frame += (current ? chosen : "\033[2m") + fit(item, w - 1) + "\033[0m";
         }
+        string status = hint;
+        if (c.draft.literal) status = "review  ·  enter send   ctrl-c discard";
+        if (c.form)
+            status =
+                c.form->fields[c.form->current].name + "  " + to_string(c.form->current + 1) + "/" +
+                to_string(c.form->fields.size()) +
+                (c.form->current + 1 == c.form->fields.size() ? "  ·  enter review   esc cancel"
+                                                              : "  ·  enter next   esc cancel");
+        if (c.kind) {
+            if (!c.matches.empty()) {
+                status = to_string(c.selected + 1) + "/" + to_string(c.matches.size());
+                status += c.kind == 'M' || c.kind == 'E' ? " · ↑↓  enter apply  tab fill  esc close"
+                                                         : "  ·  ↑↓ move   tab select   esc close";
+            } else if (c.kind == 'M')
+                status = c.request ? "loading models…" : "no matches · enter to use this ID";
+            else status = c.kind == '@' && c.loading() ? "searching…" : "no matches";
+        }
+        if (!c.notice.empty()) status = c.notice;
+        if (h > 1) frame += "\r\n\033[2m" + fit(" " + status, w - 1) + "\033[0m";
+        if (meta) {
+            auto &title = meta == 1 && c.cfg.remote ? workspace : head;
+            frame += "\r\n" + string(accent) + fit(title, w - 1) + "\033[0m";
+            if (w > int(title.size()) + 14)
+                frame += "\033[" + to_string(w - 9) + "G\033[2mv" TNY_VERSION "\033[0m";
+            if (meta == 2) frame += "\r\n\033[2m" + fit(workspace, w - 1) + "\033[0m";
+        }
+        row = cy - first;
+        int last = meta + menu + count - 1 + (h > 1);
+        frame += "\r" + up(last - row) + "\033[" + to_string(std::min(w, 3 + cx)) + "G";
         cout << frame << "\033[?7h\033[?25h" << std::flush;
     }
 };
@@ -246,7 +244,7 @@ std::optional<Draft> Screen::prompt(const Config &cfg, const string &auth, const
     }
     Editing mode;
     Panel panel(cfg, auth, session, has_output);
-    Composer c(cfg, session);
+    Composer c(cfg, session, options);
     size_t index = history.size();
     Draft original;
     auto &s = c.draft.text;
@@ -254,24 +252,22 @@ std::optional<Draft> Screen::prompt(const Config &cfg, const string &auth, const
     bool redraw = true;
     for (;;) {
         if (io.cancelled()) return {};
-        if (redraw) {
+        if (redraw || resized) {
+            resized = 0;
             c.refresh();
             panel.draw(c);
             redraw = false;
         }
         int fd = c.loading() ? c.scan->child.fd : -1;
         pollfd fds[] = {{0, POLLIN, 0}, {fd, POLLIN, 0}};
-        int rc = poll(fds, 2, c.loading() ? (fd < 0 ? 2 : 100) : -1);
+        int rc = poll(fds, 2, c.request ? 0 : c.loading() ? (fd < 0 ? 2 : 100) : -1);
         if (rc < 0) {
             if (errno != EINTR) throw Error("terminal input failed");
             redraw = true;
             continue;
         }
         try {
-            if (c.loading() && !fds[0].revents) {
-                c.collect();
-                redraw = !c.loading();
-            }
+            if ((c.request || c.loading()) && !fds[0].revents) redraw = c.collect();
             if (!fds[0].revents) continue;
             int key = byte();
             if (key < 0 || (key == 4 && s.empty() && !c.form)) return {};
@@ -279,7 +275,7 @@ std::optional<Draft> Screen::prompt(const Config &cfg, const string &auth, const
             if (key == '\r' || key == '\n') {
                 if (c.enter()) {
                     if (!s.empty()) {
-                        panel.draw(c, true);
+                        panel.submit(c.draft);
                         if (history.size() >= 64) history.erase(history.begin());
                         history.push_back(c.draft);
                     }
@@ -293,7 +289,7 @@ std::optional<Draft> Screen::prompt(const Config &cfg, const string &auth, const
                 if (!c.matches.empty()) {
                     size_t n = c.matches.size();
                     c.selected = (c.selected + (up ? n - 1 : 1)) % n;
-                } else if (!c.form && (up ? index > 0 : index < history.size())) {
+                } else if (!c.form && !c.request && (up ? index > 0 : index < history.size())) {
                     if (index == history.size()) original = c.draft;
                     if (up) --index;
                     else ++index;

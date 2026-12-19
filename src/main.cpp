@@ -16,7 +16,8 @@ static void print_help() {
 
   tny [options]                      interactive terminal UI (/help)
   tny login [NAME] [--no-browser]    Continue with ChatGPT
-  tny login --device [NAME]          Open on another device and paste the callback URL
+  tny login --new                    Sign in to another account or workspace
+  tny login --device [NAME|--new]    Open on another device and paste the callback URL
   tny status                         show active credentials
   tny logout [--forget]              sign out of ChatGPT
   tny ask [options] [PROMPT]         read stdin if omitted
@@ -105,18 +106,9 @@ static void configure(Config &cfg, string wire, std::optional<size_t> window) {
     unsetenv("OPENROUTER_API_KEY");
 }
 
-static IO cli_io(const Config &cfg, bool json, bool interactive) {
+static IO cli_io(const Config &cfg) {
     IO io = terminal_io();
     io.access_token = ChatGPT(cfg).credentials();
-    if (interactive && !json) {
-        io.text = [](string_view t) { cout << display(t) << std::flush; };
-        if (!cfg.confirm)
-            io.command = [](string_view cmd) {
-                cout << "\n$ " << display(prefix(cmd, 240)) << (cmd.size() > 240 ? "..." : "")
-                     << "\n"
-                     << std::flush;
-            };
-    } else if (!json) io.text = [](string_view t) { cout << t << std::flush; };
     io.allow = [&cfg](const Call &, const string &cmd) {
         if (!isatty(STDIN_FILENO)) return false;
         if (cfg.remote) cerr << "\n" << display(cfg.workspace(), false);
@@ -127,8 +119,36 @@ static IO cli_io(const Config &cfg, bool json, bool interactive) {
     return io;
 }
 
-static int run(Session &s, const string &prompt, bool json, IO io, const string &output = {}) {
+static int run(Session &s, const string &prompt, bool json, bool interactive, IO io,
+               const string &output) {
+    // Replace the waiting line with the first reply or tool, even on errors.
+    struct Waiting {
+        bool shown = false;
+        void clear() {
+            if (shown) cout << "\r\033[2K";
+            shown = false;
+        }
+        ~Waiting() { clear(); }
+    } waiting;
+    if (interactive && !json) {
+        if (isatty(STDOUT_FILENO) && env("TERM") != "dumb") {
+            waiting.shown = true;
+            cout << "\033[?7l\033[2m working  ·  ctrl-c interrupt\033[0m\033[?7h\r" << std::flush;
+        }
+        io.text = [&](string_view t) {
+            waiting.clear();
+            cout << display(t) << std::flush;
+        };
+        io.command = [&](string_view cmd) {
+            waiting.clear();
+            if (!s.cfg.confirm)
+                cout << "\n$ " << display(prefix(cmd, 240)) << (cmd.size() > 240 ? "..." : "")
+                     << "\n"
+                     << std::flush;
+        };
+    } else if (!json) io.text = [](string_view t) { cout << t << std::flush; };
     auto result = turn(s, prompt, io, skills(s.cfg, prompt) + output);
+    waiting.clear();
     if (json) cout << result.json(s) << "\n";
     else {
         cout << "\n";
@@ -142,11 +162,11 @@ static int run(Session &s, const string &prompt, bool json, IO io, const string 
 static int submit(const Config &cfg, string &resume, const string &prompt, bool json,
                   bool interactive = false, const string &output = {}) {
     stopped = 0;
-    auto io = cli_io(cfg, json, interactive);
+    auto io = cli_io(cfg);
     Session session(cfg, resume);
     if (cfg.save) resume = session.id;
     if (!cfg.save || env("TNY_ISOLATE") == "0")
-        return run(session, prompt, json, std::move(io), output);
+        return run(session, prompt, json, interactive, std::move(io), output);
     cout.flush();
     cerr.flush();
     pid_t child = fork();
@@ -155,7 +175,7 @@ static int submit(const Config &cfg, string &resume, const string &prompt, bool 
         signal(SIGHUP, SIG_IGN);
         if (setsid() < 0) _exit(125);
         try {
-            int code = run(session, prompt, json, std::move(io), output);
+            int code = run(session, prompt, json, interactive, std::move(io), output);
             cout.flush();
             _exit(code);
         } catch (const std::exception &e) {
@@ -224,6 +244,7 @@ static int cli(int argc, char **argv) {
         else if (a == "--no-save" || a == "--ephemeral") cfg.save = false;
         else if (a == "--no-browser" && mode == "login") login_mode = LoginMode::no_browser;
         else if (a == "--device" && mode == "login") login_mode = LoginMode::device;
+        else if (a == "--new" && mode == "login") args.push_back(a);
         else if (a == "--forget" && mode == "logout") forget = true;
         else if (a == "--json") json = true;
         else if (a == "--yolo") cfg.confirm = false;
@@ -320,16 +341,18 @@ static int cli(int argc, char **argv) {
         if (line.empty()) continue;
         try {
             if (input->literal || (line[0] != '/' && line[0] != '!')) {
-                if (ephemeral) run(*ephemeral, line, json, cli_io(cfg, json, true), output);
+                if (ephemeral) run(*ephemeral, line, json, true, cli_io(cfg), output);
                 else submit(cfg, resume, line, json, true, output);
                 output.clear();
             } else if (line == "/quit" || line == "/exit") break;
             else if (line == "/help")
                 cout << "@ files  $ skills  / prompts  ·  arrows move  tab select  esc cancel\n"
                         ".agents/skills/NAME/SKILL.md  .agents/prompts/NAME.md  {{field}}\n"
+                        "/model [ID]  /effort [LEVEL|default]  ·  enter applies to the next turn\n"
                         "!command attaches output to the next message  /clear discards it\n"
                         "/remote [USER@HOST[:PORT] [DIR] | off]  /recall [FILTER]  /rename TITLE\n"
-                        "/login [--device] [NAME]  /status  /logout  /sessions  /resume ID|last  "
+                        "/login [--device] [NAME|--new]  /status  /logout  /sessions  /resume "
+                        "ID|last  "
                         "/new  /quit\n";
             else if (line[0] == '!') {
                 Job job(cfg, line.substr(1));
@@ -362,13 +385,28 @@ static int cli(int argc, char **argv) {
                 screen.reset();
                 cout << "New session in " << display(cfg.workspace(), false) << "\n";
             } else if (line == "/status") cout << account.status() << "\n";
-            else if (line == "/login" || line.starts_with("/login ")) {
+            else if (line == "/model" || line == "/effort" || line.starts_with("/model ") ||
+                     line.starts_with("/effort ")) {
+                if (line.find(' ') != string::npos) {
+                    screen.options.apply(cfg, line);
+                    if (ephemeral) {
+                        if (ephemeral->cfg.model != cfg.model) ephemeral->meter = {};
+                        ephemeral->cfg.model = cfg.model;
+                        ephemeral->cfg.effort = cfg.effort;
+                    }
+                }
+                cout << "model " << display(cfg.model, false) << "  ·  effort "
+                     << (cfg.effort.empty() ? "default" : display(cfg.effort, false)) << "\n";
+            } else if (line == "/login" || line.starts_with("/login ")) {
+                screen.options = {};
                 string name = line.size() > 7 ? line.substr(7) : "";
                 if (name == "--device" || name.starts_with("--device "))
                     login(name.size() > 9 ? name.substr(9) : "", LoginMode::device);
                 else login(name, LoginMode::browser);
-            } else if (line == "/logout") logout();
-            else if (line == "/sessions") {
+            } else if (line == "/logout") {
+                screen.options = {};
+                logout();
+            } else if (line == "/sessions") {
                 auto ids = sessions(cfg);
                 if (ids.empty()) cout << "No saved sessions in this workspace.\n";
                 for (auto &id : ids) cout << id << "\n";

@@ -34,7 +34,7 @@ CORE := $(addprefix $(BUILD)/obj/,host.o yyjson.o workspace.o session.o message.
 BIN := $(BUILD)/tny
 .PHONY: all clean
 all: $(BIN)
-$(BIN): $(CORE) $(addprefix $(BUILD)/obj/,main.o composer.o tui.o signin.o oauth.o)
+$(BIN): $(CORE) $(addprefix $(BUILD)/obj/,main.o composer.o models.o tui.o signin.o oauth.o)
 	$(CXX) $(LDFLAGS) $(EXEFLAGS) $(GC) -o $@ $(filter %.o %.cpp,$^) $(LDLIBS) $(CRYPTO_FLAGS) -lcrypto
 	$(STRIP) $@
 $(BUILD)/obj:
@@ -114,7 +114,8 @@ SANITIZE = ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 $(MAKE) BUI
 .PHONY: test-intent bench-composer leaks-workspace valgrind pre-commit hooks
 leaks:
 	$(SANITIZE) test
-leaks-workspace:
+# Both targets use build-san. Serialize their recursive makes when requested together.
+leaks-workspace: $(filter leaks,$(MAKECMDGOALS))
 	$(SANITIZE) test-composer test-ssh-loopback
 
 lint-ast:

@@ -27,6 +27,29 @@ def provider(key, model):
         def log_message(self, *args):
             pass
 
+        def do_GET(self):
+            if (
+                self.path != "/v1/models"
+                or self.headers.get("Authorization") != "Bearer " + ticket
+            ):
+                self.send_error(403)
+                return
+            request = urllib.request.Request(
+                "https://api.openai.com/v1/models",
+                headers={"Authorization": "Bearer " + key},
+            )
+            try:
+                with urllib.request.urlopen(request, timeout=8) as response:
+                    data = response.read()
+            except OSError:
+                self.send_error(502)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
         def do_POST(self):
             if (
                 self.path != "/v1/responses"
@@ -41,6 +64,7 @@ def provider(key, model):
                 self.send_error(400)
                 return
             self.server.last_input = body["input"]
+            self.server.effort = body.get("reasoning", {}).get("effort")
             self.server.calls += 1
             request = urllib.request.Request(
                 "https://api.openai.com/v1/responses",
@@ -98,7 +122,7 @@ def provider(key, model):
             thread.join()
 
 
-def compose(binary, local, remote, env, flags, server):
+def compose(binary, local, remote, env, flags, server, model):
     from terminal import terminal
     from workspace import put
 
@@ -118,7 +142,16 @@ def compose(binary, local, remote, env, flags, server):
         "path. Follow the skill's exact output format. Omit labels and punctuation.",
     )
     put(remote / "reference.txt", value + "\n")
-    with terminal(binary, local, env, *flags, "--ephemeral", cols=120) as t:
+    with terminal(
+        binary, local, env, *flags, "--ephemeral", "--model", "unselected", cols=120
+    ) as t:
+        t.send("/model " + model)
+        t.expect("› " + model, 12)
+        t.send("\r")
+        t.expect("model " + model + "  ·  effort default")
+        if model == "gpt-5.4-nano":
+            t.send("/effort lo\t\r")
+            t.expect("model " + model + "  ·  effort low")
         t.send("/inspect\t$rece\t\r@reference\t")
         t.expect("> reference.txt")
         t.send("\r")
@@ -127,6 +160,8 @@ def compose(binary, local, remote, env, flags, server):
         t.send("\r")
         t.expect(marker, timeout=120)
         t.expect("@ files", 20)
+        if model == "gpt-5.4-nano":
+            assert server.effort == "low"
         assert marker in json.dumps(server.last_input), "skill did not reach the model"
         assert any(
             item.get("type") == "function_call_output" and value in str(item["output"])
@@ -139,7 +174,9 @@ def compose(binary, local, remote, env, flags, server):
         assert reply in t.screen().splitlines(), (
             "terminal differs from the final API message"
         )
-    print("ok  live TUI combined a local prompt and skill with a remote file")
+    print(
+        "ok  live TUI selected a listed model, combined a local prompt and skill with a remote file"
+    )
 
 
 def main(binary):
@@ -217,7 +254,7 @@ def main(binary):
             assert second["session_id"] == session and not second["tool_calls"]
             assert token in second["output"], "prior exchange was lost on resume"
             print("ok  resumed the local session and recovered the value without tools")
-            compose(binary, local, remote, {**client, **auth}, flags[1:], server)
+            compose(binary, local, remote, {**client, **auth}, flags[1:], server, model)
 
 
 if __name__ == "__main__":

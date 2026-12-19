@@ -234,13 +234,9 @@ Grant authorize(const string &issuer, const string &host, Value account, LoginMo
     string client = account["client_id"].str();
     string url = issuer + "/api/accounts/authorize?response_type=code&client_id=";
     url += client.empty() ? "dynamic_agent_client&agent_name_hint=tny" : encode(client);
-    if (!client.empty()) {
-        // An issued client is bound to one account and workspace. The browser
-        // may currently have a different account selected. Never print an ID token.
-        auto email = account["email"].str();
-        if (!email.empty()) url += "&login_hint=" + encode(email);
-        if (yyjson_is_false(account["plan_usage"].v)) url += "&prompt=consent";
-    }
+    // Let the system browser offer account selection and passkeys. Neither an
+    // old email nor an ID token belongs in a URL we also print to the terminal.
+    if (!client.empty() && yyjson_is_false(account["plan_usage"].v)) url += "&prompt=consent";
     url += "&ext_agent_host_id=" + encode(host) + "&redirect_uri=" + encode(uri) + "&scope=" +
            encode("openid profile email offline_access resource.invoke chatgpt.tokens.use.direct") +
            "&resource=" + encode(openai_base) + "&state=" + state + "&nonce=" + nonce +
@@ -249,15 +245,17 @@ Grant authorize(const string &issuer, const string &host, Value account, LoginMo
         throw Error("device login needs standard input");
     HiddenInput hidden;
     int input = hidden.tty || mode == LoginMode::device ? STDIN_FILENO : -1;
-    std::cout << "Continue with ChatGPT\n" << url << "\n";
+    std::cout << "Continue with ChatGPT\n"
+                 "Choose your account in the browser. For a passkey, enter its email there.\n"
+              << url << "\n";
     if (input >= 0)
         std::cout << "On another device, copy the final 127.0.0.1 address even if the page fails "
                      "to load.\n"
                      "Paste the full callback URL here and press Enter."
                   << (hidden.tty ? " Input is hidden.\n" : "\n");
     if (!client.empty())
-        std::cout << "If the browser denies this workspace, press Ctrl-C and use a new name "
-                     "with /login NAME or tny login NAME.\n";
+        std::cout << "For a different account or workspace, press Ctrl-C and use "
+                     "/login --new or tny login --new.\n";
     std::cout << std::flush;
     Browser opener;
     if (mode == LoginMode::browser) opener.open(url);
@@ -267,9 +265,8 @@ Grant authorize(const string &issuer, const string &host, Value account, LoginMo
         if (p["error"] != denied && p["error_code"] != denied)
             throw Error("ChatGPT authorization denied");
         throw Error(string("ChatGPT denied workspace access (") + denied + "). " +
-                    (client.empty()
-                         ? "Choose an eligible workspace or check with its admin."
-                         : "Use the original account or run tny login NAME with an unused name."));
+                    (client.empty() ? "Choose an eligible workspace or check with its admin."
+                                    : "Use the original account or run tny login --new."));
     }
     if (client.empty()) client = p["client_id"];
     if (client.empty() || client == "dynamic_agent_client" ||

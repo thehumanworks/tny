@@ -22,6 +22,14 @@ struct Http {
     decltype(&curl_easy_perform) perform = symbol<decltype(perform)>("curl_easy_perform");
     decltype(&curl_easy_getinfo) getinfo = symbol<decltype(getinfo)>("curl_easy_getinfo");
     decltype(&curl_easy_strerror) strerror = symbol<decltype(strerror)>("curl_easy_strerror");
+    decltype(&curl_multi_init) group = symbol<decltype(group)>("curl_multi_init");
+    decltype(&curl_multi_cleanup) release = symbol<decltype(release)>("curl_multi_cleanup");
+    decltype(&curl_multi_add_handle) add = symbol<decltype(add)>("curl_multi_add_handle");
+    decltype(&curl_multi_remove_handle) remove =
+        symbol<decltype(remove)>("curl_multi_remove_handle");
+    decltype(&curl_multi_perform) step = symbol<decltype(step)>("curl_multi_perform");
+    decltype(&curl_multi_poll) wait = symbol<decltype(wait)>("curl_multi_poll");
+    decltype(&curl_multi_info_read) result = symbol<decltype(result)>("curl_multi_info_read");
 };
 static const Http &http() {
     static const Http api;
@@ -38,17 +46,24 @@ static void prepare(CURL *curl, const string &url) {
     option(curl, CURLOPT_CONNECTTIMEOUT, 15L);
 }
 
-// A separate handle keeps issuer requests free of inference headers and
-// disables redirects. Never include a token endpoint body in diagnostics.
+static string authorization(const string &token) {
+    if (token.empty() || token.find_first_of("\r\n") != string::npos)
+        throw Error("invalid credential");
+    return "Authorization: Bearer " + token;
+}
+
+template <size_t limit>
 static size_t collect(char *data, size_t size, size_t n, void *out) noexcept {
     auto &body = *static_cast<string *>(out);
-    if (size * n > 1024 * 1024 - body.size()) return 0;
+    if (size * n > limit - body.size()) return 0;
     try {
         body.append(data, size * n);
         return size * n;
     } catch (...) { return 0; }
 }
 
+// A separate handle keeps issuer requests free of inference headers and
+// disables redirects. Never include a token endpoint body in diagnostics.
 AuthResponse auth_request(const string &url, const string &form) {
     std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> handle(http().init(), http().cleanup);
     if (!handle) throw Error("curl initialization failed");
@@ -56,13 +71,55 @@ AuthResponse auth_request(const string &url, const string &form) {
     AuthResponse result;
     prepare(curl, url);
     option(curl, CURLOPT_TIMEOUT, 30L);
-    option(curl, CURLOPT_WRITEFUNCTION, collect);
+    option(curl, CURLOPT_WRITEFUNCTION, collect<1 << 20>);
     option(curl, CURLOPT_WRITEDATA, &result.body);
     if (!form.empty()) option(curl, CURLOPT_POSTFIELDS, form.c_str());
     auto code = http().perform(curl);
     if (code != CURLE_OK) throw Error(http().strerror(code));
     http().getinfo(curl, CURLINFO_RESPONSE_CODE, &result.status);
     return result;
+}
+
+ModelRequest request_models(const Config &cfg, const string &credential) {
+    struct Request {
+        string auth, body;
+        curl_slist header{};
+        CURL *easy = http().init();
+        CURLM *multi = http().group();
+        ~Request() {
+            if (multi && easy) http().remove(multi, easy);
+            if (easy) http().cleanup(easy);
+            if (multi) http().release(multi);
+        }
+    };
+    auto r = std::make_shared<Request>();
+    if (!r->easy || !r->multi) throw Error("curl initialization failed");
+    r->auth = authorization(credential);
+    r->header.data = r->auth.data();
+    prepare(r->easy, cfg.base + "/models");
+    option(r->easy, CURLOPT_TIMEOUT, 10L);
+    option(r->easy, CURLOPT_HTTPHEADER, &r->header);
+    option(r->easy, CURLOPT_WRITEFUNCTION, collect<8 << 20>);
+    option(r->easy, CURLOPT_WRITEDATA, &r->body);
+    if (http().add(r->multi, r->easy) != CURLM_OK) throw Error("cannot start model request");
+    return [r](int input, int scan) -> std::optional<string> {
+        int running = 0;
+        if (http().step(r->multi, &running) != CURLM_OK) throw Error("model request failed");
+        if (running) {
+            curl_waitfd fds[] = {{input, CURL_WAIT_POLLIN, 0}, {scan, CURL_WAIT_POLLIN, 0}};
+            int ready = 0;
+            if (http().wait(r->multi, fds, scan < 0 ? 1 : 2, 100, &ready) != CURLM_OK)
+                throw Error("model request interrupted");
+            return {};
+        }
+        auto *msg = http().result(r->multi, &running);
+        if (!msg || msg->msg != CURLMSG_DONE) throw Error("incomplete model request");
+        if (msg->data.result != CURLE_OK) throw Error(http().strerror(msg->data.result));
+        long status = 0;
+        http().getinfo(r->easy, CURLINFO_RESPONSE_CODE, &status);
+        if (status != 200) throw Error("HTTP " + to_string(status));
+        return std::move(r->body);
+    };
 }
 Provider::Provider(const Config &c, const IO &io) : cfg(c), system(instructions(c, io)) {
     curl = http().init();
@@ -128,8 +185,7 @@ Message Provider::next(Session &s, Usage &usage, IO &io) {
     option(curl, CURLOPT_XFERINFODATA, &io);
     option(curl, CURLOPT_POSTFIELDS, body.c_str());
     option(curl, CURLOPT_POSTFIELDSIZE_LARGE, curl_off_t(body.size()));
-    string auth = "Authorization: Bearer " + (io.access_token ? io.access_token() : cfg.key);
-    if (auth.find_first_of("\r\n") != string::npos) throw Error("invalid credential");
+    string auth = authorization(io.access_token ? io.access_token() : cfg.key);
     curl_slist bearer{auth.data(), nullptr};
     char json[] = "Content-Type: application/json", no_continue[] = "Expect:";
     curl_slist headers{json, &bearer}, first{no_continue, &headers};

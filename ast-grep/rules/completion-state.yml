@@ -6,4 +6,4 @@ rule:
   kind: assignment_expression
   has:
     field: left
-    regex: '(^|\.|->)file_state$'
+    regex: '(^|\.|->)(file|model)_state$'
