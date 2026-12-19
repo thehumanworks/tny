@@ -202,6 +202,44 @@ end"""
     )
 
 
+def test_catalog():
+    models = [
+        {"id": "gpt-live-1.2", "created": 31},
+        {"id": "gpt-realtime-2.1", "created": 30},
+        {"id": "gpt-image-2", "created": 29},
+        {"id": "gpt-6.3-astra", "created": 28},
+        {"id": "next-mini", "created": 27},
+        {"id": "next", "created": 26},
+    ] + [{"id": f"model-{i}"} for i in range(50)]
+
+    def fixture(h):
+        assert h.path == "/v1/models"
+        h.reply({"data": models})
+
+    with service(fixture) as (root, env):
+        raw = cli(root, env, "models").stdout.decode()
+        assert "gpt-live-1.2" in raw and "model-49" in raw
+        with terminal(BIN, root, env) as t:
+            t.send("/mo\r")
+            screen = t.expect("1/53 · ↑↓  enter apply")
+            assert "› gpt-6.3-astra" in screen and "gpt-live" not in screen
+            t.send("\r/ef\r")
+            screen = t.expect("1/6 · ↑↓  enter apply")
+            assert "none" not in screen and "minimal" not in screen
+            t.send("\x1b[B\r")
+            t.expect("effort low")
+            t.send("/model next")
+            t.expect("› next\n    next-mini")
+            t.send("\r")
+            t.expect("model next  ·  effort low")
+        with terminal(
+            BIN, root, env, "--provider", "local", "--base-url", env["OPENAI_BASE_URL"]
+        ) as t:
+            t.send("/model\r")
+            assert "› gpt-live-1.2" in t.expect("1/56 · ↑↓  enter apply")
+    print("ok  complete catalog, terminal model suggestions and Astra effort choices")
+
+
 def test_messages():
     rounds = []
 
@@ -592,6 +630,7 @@ if __name__ == "__main__":
     test_controller()
     if "--controller" in sys.argv:
         sys.exit(0)
+    test_catalog()
     test_messages()
     test_media()
     test_voice()

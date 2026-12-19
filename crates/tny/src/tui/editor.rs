@@ -261,7 +261,7 @@ impl Editor {
         };
         let q = self.text[begin..self.at].to_lowercase();
         let mut add = |value: &str, label: &str| {
-            if menu.items.len() < 40 {
+            if kind == Kind::Model || menu.items.len() < 40 {
                 menu.items.push((value.into(), label.into()));
             }
         };
@@ -298,6 +298,9 @@ impl Editor {
                 menu.waiting = data.loading;
                 menu.error = data.error.map(String::from);
                 for model in data.models {
+                    if data.cfg.provider == "openai" && dedicated_endpoint(&model.id) {
+                        continue;
+                    }
                     if !model.id.to_lowercase().contains(&q)
                         && !model.label.to_lowercase().contains(&q)
                     {
@@ -309,6 +312,14 @@ impl Editor {
                         &model.label
                     };
                     add(&model.id, label);
+                }
+                if !q.is_empty()
+                    && let Some(at) = menu
+                        .items
+                        .iter()
+                        .position(|(id, _)| id.eq_ignore_ascii_case(&q))
+                {
+                    menu.items[..=at].rotate_right(1);
                 }
             }
             Kind::Effort => {
@@ -346,6 +357,28 @@ impl Editor {
     }
 }
 
+// OpenAI's /models also includes standalone services. Keep the CLI catalog
+// complete and let new model families appear automatically.
+fn dedicated_endpoint(id: &str) -> bool {
+    [
+        "gpt-live-",
+        "gpt-realtime",
+        "gpt-image-",
+        "chatgpt-image-",
+        "text-embedding-",
+        "whisper-",
+        "tts-",
+        "omni-moderation-",
+        "dall-e-",
+        "sora-",
+    ]
+    .iter()
+    .any(|s| id.starts_with(s))
+        || id.contains("-transcribe")
+        || id.contains("-realtime-")
+        || id.ends_with("-tts")
+}
+
 pub fn efforts<'a>(cfg: &Config, models: &'a [Model]) -> Vec<&'a str> {
     let mut values = vec!["default"];
     if let Some(m) = models
@@ -360,6 +393,13 @@ pub fn efforts<'a>(cfg: &Config, models: &'a [Model]) -> Vec<&'a str> {
         );
     } else if cfg.wire == Wire::Messages {
         values.extend(["low", "medium", "high", "max"]);
+    } else if cfg
+        .model
+        .strip_prefix("openai/")
+        .unwrap_or(&cfg.model)
+        .starts_with("gpt-6.3-astra")
+    {
+        values.extend(["low", "medium", "high", "xhigh", "max"]);
     } else {
         values.extend(["none", "minimal", "low", "medium", "high", "xhigh", "max"]);
     }
