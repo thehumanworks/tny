@@ -629,7 +629,27 @@ def test_peers():
             ask(root, env, "--resume", sessions[1], "inbox")["output"]
             == "note received"
         )
-    print("ok  concurrent sessions, drafts, background delivery and opt-in peer mail")
+        # A live worker can move from slot 2 to slot 1 before the model replies.
+        started.clear()
+        release.clear()
+        with terminal(BIN, root, env) as t:
+            t.send("/spawn watch\r")
+            assert started.wait(4)
+            t.send("/close\r")
+            t.expect("Agent closed")
+            t.send("/close\r")
+            t.expect("/stop before closing")
+            release.set()
+            t.expect("background concluded")
+            t.send("/rename Watcher\r/close\r")
+            t.expect("Agent closed")
+            t.send("/resume\r")
+            t.expect("Watcher")
+            t.send("Watch\r")
+            t.expect("> /resume ")
+    print(
+        "ok  concurrent sessions, draft retention, peer mail and closing during delivery"
+    )
 
 
 def test_cards():

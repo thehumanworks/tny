@@ -16,14 +16,14 @@
           default = packages.tny;
           release-tools = with nixpkgs.legacyPackages.${system}; buildEnv {
             name = "tny-release-tools";
-            paths = [ rustc cargo pkg-config nodejs python3 ] ++ lib.optional stdenv.hostPlatform.isLinux curl.dev;
-            pathsToLink = [ "/bin" "/include/curl" ];
+            paths = [ rustc cargo nodejs python3 gnumake cmake ];
+            pathsToLink = [ "/bin" ];
           };
         });
       checks = each (system: {
         kernel = self.packages.${system}.tny;
         harness = nixpkgs.legacyPackages.${system}.callPackage ./nix/tests.nix {
-          tny = self.packages.${system}.tny-classic;
+          inherit (self.packages.${system}) tny;
         };
       });
       devShells = each (system: {

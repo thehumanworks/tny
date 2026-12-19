@@ -1,7 +1,16 @@
-{ tny, nodejs, lib, stdenv, util-linux, ast-grep, tlaplus18 }:
-tny.overrideAttrs (old: {
-  pname = "tny-tested";
-  doCheck = true;
-  nativeCheckInputs = [ nodejs ast-grep tlaplus18 ] ++ lib.optional stdenv.hostPlatform.isLinux util-linux;
-  checkTarget = "test-classic lint-ast verify-completion";
-})
+{ tny, runtimeShell, runCommand, nodejs, git, util-linux, ast-grep, lib, stdenv }:
+runCommand "tny-tested-${tny.version}" {
+  nativeBuildInputs = [ nodejs git ast-grep ] ++ lib.optional stdenv.hostPlatform.isLinux util-linux;
+} ''
+  export SHELL=${runtimeShell}
+  cp ${../release.json} release.json
+  cp ${../sgconfig.yml} sgconfig.yml
+  cp -R ${../ast-grep} ast-grep
+  cp -R ${../crates} crates
+  ast-grep test --skip-snapshot-tests
+  ast-grep scan crates
+  node ${../tests/harness.mjs} ${tny}/bin
+  node ${../tests/signin.mjs} ${tny}/bin
+  cmp ${tny}/share/tny/tny.lua <(${tny}/bin/tny rex)
+  touch "$out"
+''

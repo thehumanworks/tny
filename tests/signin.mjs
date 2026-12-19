@@ -22,7 +22,6 @@ const scope = 'openid profile email offline_access resource.invoke chatgpt.token
 let pending, fault, host, refreshes = 0, exchanges = 0, revoked, turns = 0, interactive = false
 let client = 'oaiapp_test', expected = 'fixture-access'
 let catalogs = 0, activeRequests = 0
-const concurrent = process.argv.includes('--rust')
 let releaseTurn
 const switched = new Promise(resolve => { releaseTurn = resolve })
 function jwt() {
@@ -60,7 +59,7 @@ const server = createServer(async (req, res) => {
     if (req.url === '/v1/responses') {
         // Hold the first turn open until the account changes. Its tool follow-up
         // and the already queued turn must use the original registration.
-        if (interactive && concurrent) await switched
+        if (interactive) await switched
         assert.equal(req.headers.authorization, 'Bearer ' + (interactive ? 'rotated-access' : expected))
         const request = JSON.parse(body)
         if (interactive && ++activeRequests === 3)
@@ -120,11 +119,10 @@ const port = server.address().port
 const issuer = 'http://127.0.0.1:' + port
 const env = {
     HOME: home, PATH: process.env.PATH, OPENAI_MODEL: 'gpt-6.2-sol',
-    ASAN_OPTIONS: process.env.ASAN_OPTIONS, UBSAN_OPTIONS: process.env.UBSAN_OPTIONS,
     TNY_OPENAI_OAUTH_ISSUER: issuer, OPENAI_BASE_URL: issuer + '/v1',
 }
-const dir = home + '/.tny/loopback-' + port
-const file = dir + '/openai-auth.json'
+const dir = home + '/.tny/auth/openai/loopback-' + port
+const file = dir + '/accounts/default.json'
 const saved = () => JSON.parse(readFileSync(file))
 function expire() {
     // The interactive prompt can read the account again as soon as login prints.
@@ -244,13 +242,13 @@ try {
     await login({ name: 'personal', error: 'direct' })
     assert.equal(exchanges, count)
     assert.deepEqual(saved(), before)
-    assert(!existsSync(dir + '/openai-accounts/personal.json'))
+    assert(!existsSync(dir + '/accounts/personal.json'))
     await login({ returning: true, error: 'client' })
     await login({ returning: true, device: true, error: 'client' })
     await login({ returning: true, error: 'subject' })
     assert.equal(saved().subject, 'subject')
     await login({ name: '--new', device: true, error: 'denied' })
-    assert(!existsSync(dir + '/openai-accounts/account-1.json'))
+    assert(!existsSync(dir + '/accounts/account-1.json'))
     assert.deepEqual(saved(), before)
     assert.match((await run(['status'])).stdout, /ChatGPT \(default\)/)
     await assert.rejects(run([...ask, '--base-url', issuer + '/custom']), /API key/)
@@ -292,17 +290,14 @@ try {
                     pty.stdin.write('/status\n/model\n')
                 } else if (signed === 2) {
                     expected = 'fixture-personal'
-                    if (concurrent) releaseTurn()
-                    else pty.stdin.write('/model\n')
+                    releaseTurn()
                 } else pty.stdin.write('/login default\n')
             }
             if (picked === 0 && screen.includes('Plan pick')) {
                 ++picked
-                pty.stdin.write('\n/effort high\ncheck\n' + (concurrent
-                    ? 'queued turn\n/login\n\n'
-                    : '/sessions\n/new\n/resume last\n/login\n\n'))
+                pty.stdin.write('\n/effort high\ncheck\nqueued turn\n/login\n\n')
             }
-            if (concurrent && !resumed && screen.split('answer?[2Jok').length === 3) {
+            if (!resumed && screen.split('answer?[2Jok').length === 3) {
                 resumed = true
                 pty.stdin.write('/sessions\n/new\n/resume last\n/model\n')
             }
@@ -337,7 +332,7 @@ try {
         assert.equal(attempts, 5)
         assert.equal(signed, 3)
         assert.equal(catalogs, 2)
-        assert.equal(activeRequests, concurrent ? 3 : 2)
+        assert.equal(activeRequests, 3)
         assert.equal(refreshes, 2)
         assert.doesNotMatch(screen, /Internal model|hidden-model|login_hint|id_token_hint/)
         assert.match(screen, /› plan-model  ·  Plan pick/)
@@ -346,8 +341,8 @@ try {
         assert.match(screen, /Type \+ here/)
         assert.match(screen, /3p_login_workspace_scope_denied/)
         assert.match(screen, /ChatGPT \(account-1\)/)
-        assert.equal(JSON.parse(readFileSync(dir + '/openai-accounts/account-1.json')).client_id, client)
-        assert(!existsSync(dir + '/openai-accounts/account-2.json'))
+        assert.equal(JSON.parse(readFileSync(dir + '/accounts/account-1.json')).client_id, client)
+        assert(!existsSync(dir + '/accounts/account-2.json'))
         assert.match((await run(['status'])).stdout, /ChatGPT \(account-1\)/)
         await run(['logout', '--forget'])
         client = 'oaiapp_test'
@@ -370,7 +365,7 @@ try {
     client = 'oaiapp_second'
     await login({ name: '--new' })
     assert.match((await run(['status'])).stdout, /ChatGPT \(account-1\)/)
-    assert.equal(JSON.parse(readFileSync(dir + '/openai-accounts/account-1.json')).client_id, client)
+    assert.equal(JSON.parse(readFileSync(dir + '/accounts/account-1.json')).client_id, client)
     assert.deepEqual(saved(), original)
     client = 'oaiapp_test'
     await login({ name: 'default', returning: true })
@@ -382,7 +377,7 @@ try {
     assert.match((await run(['status'])).stdout, /ChatGPT \(work\)/)
     assert.deepEqual(saved(), reconnected)
     await run(['logout', '--forget'])
-    assert(!existsSync(dir + '/openai-accounts/work.json'))
+    assert(!existsSync(dir + '/accounts/work.json'))
     client = 'oaiapp_test'
     await login({ name: 'default', returning: true })
     expire()

@@ -1,4 +1,4 @@
-{ lib, stdenv, rustPlatform, pkg-config, openssl, makeWrapper, python3, openssh, sox, wl-clipboard, xclip }:
+{ lib, stdenv, rustPlatform, cmake, makeWrapper, python3, openssh, sox, wl-clipboard, xclip }:
 let
   manifest = builtins.fromTOML (builtins.readFile ../Cargo.toml);
   tools = [ openssh sox ] ++ lib.optionals stdenv.hostPlatform.isLinux [ wl-clipboard xclip ];
@@ -12,12 +12,13 @@ rustPlatform.buildRustPackage {
     fileset = lib.fileset.unions [ ../Cargo.toml ../Cargo.lock ../LICENSE ../crates ];
   };
   cargoLock.lockFile = ../Cargo.lock;
-  nativeBuildInputs = [ pkg-config makeWrapper python3 ];
-  buildInputs = [ openssl ];
+  nativeBuildInputs = [ makeWrapper cmake python3 ];
+  dontUseCmakeConfigure = true;
   cargoBuildFlags = [ "--workspace" ];
   cargoTestFlags = [ "--workspace" ];
   stripAllList = lib.optional stdenv.hostPlatform.isLinux "bin";
   postInstall = ''
+    install -Dm644 crates/ui/src/tny.lua "$out/share/tny/tny.lua"
     install -Dm644 LICENSE "$out/share/doc/tny/LICENSE"
     cargo metadata --offline --locked --format-version 1 --filter-platform "${stdenv.hostPlatform.rust.rustcTarget}" \
       | python3 ${./notices.py} > "$out/share/doc/tny/NOTICES"

@@ -39,7 +39,7 @@ pub struct Args {
     pub remote_cwd: Option<String>,
     #[arg(long)]
     pub resume: Option<String>,
-    #[arg(long, alias = "no-save")]
+    #[arg(long)]
     pub ephemeral: bool,
     /// Machine-readable answer, requests, metrics and tool results
     #[arg(long)]
@@ -47,7 +47,7 @@ pub struct Args {
     /// Limit model and controller steps. Zero leaves the loop open.
     #[arg(long, default_value_t = 0)]
     pub max_steps: usize,
-    #[arg(long,value_parser=["ask","auto","full","allow"])]
+    #[arg(long,value_parser=["ask","auto"])]
     pub permission_mode: Option<String>,
     #[arg(long)]
     pub context_window: Option<usize>,
@@ -60,7 +60,7 @@ pub struct Args {
     #[arg(long)]
     pub forget: bool,
     /// Attach a local image, audio clip or video. Repeat for more files.
-    #[arg(long, alias = "image")]
+    #[arg(long)]
     pub attach: Vec<PathBuf>,
     /// Use raw 24 kHz mono signed 16-bit PCM on stdin/stdout for voice
     #[arg(long)]
@@ -191,7 +191,7 @@ impl Config {
             .read_timeout(Duration::from_secs(180))
             .user_agent(concat!("tny/", env!("CARGO_PKG_VERSION")))
             .build()?;
-        let auth = Auth::new(root.clone(), http.clone())?;
+        let auth = Auth::new(root.join("auth/openai"), http.clone())?;
         let window = args
             .context_window
             .or_else(|| setting("context_window")?.parse().ok())

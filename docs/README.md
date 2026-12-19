@@ -1,9 +1,6 @@
-# Operating tny
+# Operating tny before 1.0
 
-See the [quick start](../README.md), [agent loop](adr/0224-one-terminal.md)
-and [interactive CLI](adr/0225-interactive-cli.md).
-Earlier ADRs describe earlier releases. The current product has one native
-agent loop.
+This guide and its design records cover the earlier harness. See [Tiny](../README.md) for the current CLI.
 
 ## Credentials
 

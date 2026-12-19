@@ -1,6 +1,6 @@
 #!/bin/sh
 set -eu
 if [ -n "${IN_NIX_SHELL:-}" ]; then
-    exec make -j2 pre-commit BUILD=build-check
+    exec make -j2 pre-commit
 fi
-exec nix develop --no-update-lock-file -c make -j2 pre-commit BUILD=build-check
+exec nix develop --no-update-lock-file -c make -j2 pre-commit

@@ -9,16 +9,14 @@ import { promisify } from 'node:util'
 import { resolve } from 'node:path'
 import { tmpdir } from 'node:os'
 
-const build = resolve(process.argv[2])
-const binary = process.env.TNY_BINARY ? resolve(process.env.TNY_BINARY) : build + '/tny'
-const rust = process.argv[3] === '--rust'
+const binary = resolve(process.argv[2], 'tny')
 const home = mkdtempSync(tmpdir() + '/tny-test-')
 const cwd = home + '/project'
 mkdirSync(cwd)
 mkdirSync(cwd + '/.git')
 const run = promisify(execFile)
 const json = JSON.stringify
-let commands, requests, incomplete, embedded, counts = [], cached = []
+let commands, requests, incomplete, counts = [], cached = []
 const details = [
     { type: 'reasoning.summary', summary: 'fixture', index: 0 },
     { type: 'reasoning.encrypted', data: 'opaque', index: 1 },
@@ -38,7 +36,7 @@ const server = createServer(async (req, res) => {
     assert.equal(req.url, (router ? '/api' : '') + (chat ? '/v1/chat/completions' : '/v1/responses'))
     assert.equal(req.headers.authorization, router ? 'Bearer router-fixture' : 'Bearer fixture')
     const names = (body.tools ?? []).map(t => (t.function ?? t).name)
-    assert.deepEqual(names, embedded ? [] : ['terminal'])
+    assert.deepEqual(names, ['terminal'])
     const cmd = commands[step]
     const batch = cmd ? [cmd].flat() : []
     const calls = batch.map((command, i) => ({
@@ -65,9 +63,7 @@ const server = createServer(async (req, res) => {
         assert.equal(body.previous_response_id, undefined)
         calls.forEach((item, output_index) =>
             events.push({ type: 'response.output_item.done', item, output_index }))
-        const size = embedded && step > 0 ? 200 : 1
-        if (!cmd) for (let i = 0; i < size; ++i)
-            events.push({ type: 'response.output_text.delta', delta: 'done' })
+        if (!cmd) events.push({ type: 'response.output_text.delta', delta: 'done' })
         if (!incomplete) events.push({
             type: 'response.completed',
             response: { status: 'completed', usage: tokens ? {
@@ -90,8 +86,6 @@ await once(server, 'listening')
 const base = 'http://127.0.0.1:' + server.address().port + '/v1'
 const env = {
     PATH: process.env.PATH, HOME: home, OPENAI_API_KEY: 'fixture', OPENAI_BASE_URL: base,
-    TNY_TOOLS: 'all', // Even old configuration must not enable any other tool.
-    ASAN_OPTIONS: process.env.ASAN_OPTIONS, UBSAN_OPTIONS: process.env.UBSAN_OPTIONS,
 }
 const opts = { cwd, env, timeout: 15000 }
 function output(index) {
@@ -348,12 +342,12 @@ async function measure(other) {
         commands = Array(Math.max(0, steps)).fill(bytes === 1 ? 'printf x' : 'printf %07000d 0')
         const times = new Map([[before, []], [after, []]])
         const args = steps < 0 ? ['--version'] :
-            ['ask', '--json', ...(save ? [] : ['--no-save']), 'hello']
+            ['ask', '--json', ...(save ? [] : ['--ephemeral']), 'hello']
         for (let i = 0; i < runs; i++) {
             for (const file of (i % 2 ? [before, after] : [after, before])) {
                 requests = []
                 const dir = mkdtempSync(home + '/run-')
-                const runEnv = { ...env, HOME: dir, TNY_TOOLS: 'shell' }
+                const runEnv = { ...env, HOME: dir }
                 const t = performance.now()
                 const result = await run(file, args, { cwd: dir, env: runEnv, timeout: 15000 })
                 times.get(file).push(performance.now() - t)
@@ -370,12 +364,6 @@ async function measure(other) {
 async function test() {
     const { version } = JSON.parse(readFileSync('release.json'))
     assert.equal((await run(binary, ['--version'], opts)).stdout, `tny ${version}\n`)
-    if (!rust && process.platform === 'linux') {
-        const { stdout } = await run('nm', ['-D', '--defined-only', build + '/libtny.so.1'])
-        const symbols = [...stdout.matchAll(/\b(tny_\w+)@@(LIBTNY_[0-9.]+)/g)]
-        const actual = Object.fromEntries(symbols.map(([, name, version]) => [name, version]))
-        assert.deepEqual(actual, JSON.parse(readFileSync('abi/baseline-v1.json')).exports)
-    }
     const defaultModel = 'gpt-6.3-astra'
     const { stdout: help } = await run(binary, ['--help'], opts)
     assert.ok(help.includes(defaultModel))
@@ -391,7 +379,7 @@ async function test() {
         'printf "%09000dEND" 0', 'tny memory set key forbidden',
         'test -z "$OPENAI_API_KEY" && echo future-instruction > AGENTS.md',
         'echo error >&2; exit 7',
-    ], ['--no-save'])
+    ], ['--ephemeral'])
     for (const i of [1, 2]) assert.match(output(i), /only terminal is exposed/)
     assert.match(output(3), /tny context read @/)
     assert.match(output(4), /ephemeral/)
@@ -424,26 +412,10 @@ async function test() {
     assert.equal(requests.length, 1)
     await isolation()
     await providers()
-    if (rust) {
-        console.log('Rust CLI, terminal, context, resume, OpenRouter and compatible providers OK')
-        return
-    }
-    embedded = true
-    requests = []
-    commands = []
-    await run(build + '/client', [cwd, base], opts)
-    assert.equal(requests.length, 2)
-    assert.doesNotMatch(json(requests), /tny context ~/)
-    assert.equal(requests[0].model, defaultModel)
-    requests = []
-    await run(build + '/client', [cwd, base, 'chat'], opts)
-    assert.ok(requests[0].messages)
-    assert.doesNotMatch(json(requests), /tny context ~/)
-    assert.equal(requests[0].model, 'openai/gpt-6.2-sol')
-    console.log('CLI, C embedding, terminal, context, resume, OpenRouter and compatible providers OK')
+    console.log('CLI, terminal, context, resume, OpenRouter and compatible providers OK')
 }
 try {
-    if (process.argv[3] && !rust) await measure(process.argv[3])
+    if (process.argv[3]) await measure(process.argv[3])
     else await test()
 } finally {
     server.close()

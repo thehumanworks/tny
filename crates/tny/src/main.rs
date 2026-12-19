@@ -1,7 +1,6 @@
 mod agent;
 mod assets;
 mod auth;
-mod classic;
 mod config;
 mod control;
 mod host;
@@ -51,7 +50,7 @@ async fn start(args: Args) -> Result<u8> {
                 cfg.plan_eligible(),
                 "ChatGPT requires OpenAI Responses at the official endpoint"
             );
-            let mut input = Input::new();
+            let mut input = Input::new()?;
             cfg.auth
                 .login(
                     &mut input,

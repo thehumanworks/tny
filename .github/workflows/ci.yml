@@ -28,38 +28,25 @@ jobs:
           tools=$(nix build .#release-tools --no-update-lock-file --no-link --print-out-paths)
           echo "$tools/bin" >> "$GITHUB_PATH"
           echo "RUSTFLAGS=-C linker=/usr/bin/cc" >> "$GITHUB_ENV"
-          if [[ "$RUNNER_OS" == Linux ]]; then
-            test -f "$tools/include/curl/curl.h"
-            echo "CPLUS_INCLUDE_PATH=$tools/include" >> "$GITHUB_ENV"
-            echo "PKG_CONFIG_PATH=/usr/lib/$(cc -print-multiarch)/pkgconfig" >> "$GITHUB_ENV"
-          else
-            echo "OPENSSL_DIR=$(brew --prefix openssl@3)" >> "$GITHUB_ENV"
-          fi
-      - name: Build the standalone CLI and test both public interfaces
+      - name: Test the standalone executable
         run: |
-          make -j3 LTO=-flto test-classic size
-          node tests/harness.mjs build --rust
-          node tests/signin.mjs build --rust
+          make size
+          node tests/harness.mjs build
+          node tests/signin.mjs build
           if [[ "$RUNNER_OS" == Linux ]]; then
             ldd build/tny > linked
           else
             otool -L build/tny > linked
           fi
-          if grep -F /nix/store/ linked; then exit 1; fi
-      - if: runner.os == 'Linux'
-        run: make -j3 leaks
-      - name: Package tested CLI and C library
+          if grep -E '/nix/store/|/opt/homebrew/|lib(crypto|ssl)\.' linked; then exit 1; fi
+      - name: Package tested CLI and Rex extension
         run: |
           platform="$(uname -s | tr '[:upper:]' '[:lower:]')-$(uname -m)"
           version="$(node -p 'require("./release.json").version')"
           test "$(build/tny --version)" = "tny $version"
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then test "$GITHUB_REF_NAME" = "v$version"; fi
-          make install-lib DESTDIR="$PWD/dist/sdk" PREFIX=/usr/local
-          grep -Fx "Version: $version" dist/sdk/usr/local/lib/pkgconfig/libtny.pc
-          for root in dist/cli dist/sdk/usr/local; do
-            mkdir -p "$root/share/doc/tny"
-            cp LICENSE THIRD_PARTY_NOTICES.md "$root/share/doc/tny/"
-          done
+          mkdir -p dist/cli/share/doc/tny
+          cp LICENSE dist/cli/share/doc/tny/
           host=$(rustc -vV | sed -n 's/^host: //p')
           cargo metadata --offline --locked --format-version 1 --filter-platform "$host" \
             | python3 nix/notices.py > dist/cli/share/doc/tny/NOTICES
@@ -67,7 +54,6 @@ jobs:
           mkdir -p dist/cli/share/tny
           build/tny rex > dist/cli/share/tny/tny.lua
           tar -czf "dist/tny-$platform.tar.gz" -C dist/cli tny share
-          tar -czf "dist/libtny1-$platform.tar.gz" -C dist/sdk usr/local
       - uses: actions/upload-artifact@v4
         if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
         with:
@@ -87,13 +73,11 @@ jobs:
       - name: Verify packaging and invariants
         run: nix flake check --no-update-lock-file --print-build-logs
       - name: Verify Rust, Lua, TLA+, providers, terminal protocol and OpenSSH
-        run: nix develop --no-update-lock-file -c make -j2 rust-check
+        run: nix develop --no-update-lock-file -c make -j2 quality
       - name: Exercise Tiny in the pinned Rex server
         run: nix develop .#rex --no-update-lock-file -c make test-rex
-      - name: Exercise the composer and OpenSSH under sanitizers
-        run: nix develop --no-update-lock-file -c make -j2 lint analyze leaks-workspace
-      - name: Check memory ownership under Valgrind
-        run: nix develop --no-update-lock-file -c make -j2 valgrind rust-valgrind
+      - name: Check memory ownership in the Lua controller and terminal under Valgrind
+        run: nix develop --no-update-lock-file -c make valgrind
       - name: Verify a paid OpenAI turn, resume and TUI task
         if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.live_intent
         env:

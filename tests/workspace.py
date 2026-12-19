@@ -148,14 +148,7 @@ def workspace():
                 "LANG": "C.UTF-8",
                 "OPENAI_API_KEY": "fixture",
                 "OPENAI_BASE_URL": f"http://127.0.0.1:{srv.server_port}/v1",
-                **{
-                    k: os.environ[k]
-                    for k in ("ASAN_OPTIONS", "UBSAN_OPTIONS")
-                    if k in os.environ
-                },
             }
-            if os.environ.get("TNY_MEMCHECK"):
-                env["TNY_ISOLATE"] = "0"
             try:
                 yield home, ws, env, srv
             finally:

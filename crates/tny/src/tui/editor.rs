@@ -21,6 +21,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/status", "model, workspace and account"),
     ("/stop", "interrupt work"),
     ("/clear", "discard attachments and draft"),
+    ("/close", "close this agent without deleting its session"),
     ("/attach", "attach local images, audio or video"),
     ("/voice", "start realtime voice"),
     ("/view", "interact with the last card"),

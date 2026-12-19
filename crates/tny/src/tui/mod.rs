@@ -14,7 +14,14 @@ use crate::{
 use anyhow::Result;
 use editor::{Catalog, Editor, Kind};
 use screen::Screen;
-use std::{collections::VecDeque, sync::Arc, time::Duration};
+use std::{
+    collections::VecDeque,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 use tny_kernel::journal::{Info, Media, Session};
 use tny_ui::{rex::State, *};
 use tokio::sync::{
@@ -22,7 +29,12 @@ use tokio::sync::{
     oneshot,
 };
 
+// Positions change when a peer closes. Asynchronous updates belong to one lifetime.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct WorkerId(u64);
+
 struct Worker {
+    key: WorkerId,
     cfg: Config,
     session: Option<Session>,
     id: String,
@@ -47,10 +59,13 @@ struct Worker {
 
 impl Worker {
     fn new(cfg: Config, session: Option<Session>, n: usize) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let key = WorkerId(NEXT.fetch_add(1, Ordering::Relaxed));
         let id = session
             .as_ref()
-            .map_or_else(|| format!("job{n}"), |s| s.id().into());
+            .map_or_else(|| format!("job{}", key.0), |s| s.id().into());
         Self {
+            key,
             cfg,
             session,
             id,
@@ -113,11 +128,15 @@ impl Worker {
 enum Update {
     Files(u64, Result<Files>),
     Models(u64, Result<Vec<Model>>),
-    Agent(usize, Notice),
-    Finish(usize, Box<Session>, Option<String>),
-    Shell(usize, Result<tny_kernel::terminal::Output>),
-    Pasted(usize, Result<Media>),
-    Voice(usize, u64, crate::voice::Event),
+    Worker(WorkerId, Event),
+}
+
+enum Event {
+    Agent(Notice),
+    Finish(Box<Session>, Option<String>),
+    Shell(Result<tny_kernel::terminal::Output>),
+    Pasted(Result<Media>),
+    Voice(u64, crate::voice::Event),
 }
 
 struct App {
@@ -125,8 +144,8 @@ struct App {
     active: usize,
     tx: UnboundedSender<Update>,
     screen: Screen,
-    mode: Option<Mode>,
     input: Input,
+    mode: Option<Mode>,
     assets: Assets,
     files: Option<Files>,
     file_epoch: u64,
@@ -158,7 +177,7 @@ pub async fn start(cfg: Config, args: &Args) -> Result<()> {
     let assets = Assets::scan(&cfg);
     let mut worker = Worker::new(cfg, session, 1);
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let input = Input::new();
+    let input = Input::new()?;
     let mode = Mode::enter(true)?;
     let mut screen = Screen::default();
     screen.dims = screen::size();
@@ -229,7 +248,7 @@ pub async fn start(cfg: Config, args: &Args) -> Result<()> {
                 }
             }
             Some(update)=rx.recv()=>{
-                let draw=!matches!(&update,Update::Agent(_,Notice::Text(_)));
+                let draw=!matches!(&update,Update::Worker(_,Event::Agent(Notice::Text(_))));
                 if let Err(e)=app.update(update).await{app.fail(e);}
                 app.dirty|=draw;
             }
@@ -258,6 +277,9 @@ impl App {
             a.voice.take();
         }
         self.exiting = true;
+    }
+    fn position(&self, key: WorkerId) -> Option<usize> {
+        self.work.iter().position(|worker| worker.key == key)
     }
     fn current(&mut self) -> &mut Worker {
         &mut self.work[self.active]
@@ -303,9 +325,6 @@ impl App {
         }
         if matches!(kind, Kind::Resume | Kind::Recall) && kind != prior {
             self.sessions = control::sessions(self.cfg()).unwrap_or_default();
-            if kind == Kind::Recall {
-                self.sessions.extend(crate::classic::list(self.cfg()));
-            }
         }
         let titles = if kind == Kind::Agent {
             self.work.iter().map(Worker::summary).collect()
@@ -364,6 +383,7 @@ impl App {
         a.status = "Starting".into();
         a.card = Canvas::default();
         a.streaming.clear();
+        let key = a.key;
         let answer = a.return_audio.take();
         let cfg = a.cfg.clone();
         let tx = self.tx.clone();
@@ -372,7 +392,7 @@ impl App {
         tokio::spawn(async move {
             let sender = tx.clone();
             let on: Notify = Arc::new(move |event| {
-                let _ = sender.send(Update::Agent(i, event));
+                let _ = sender.send(Update::Worker(key, Event::Agent(event)));
             });
             let report = agent::turn(&cfg, &mut session, prompt, &on, async {
                 let _ = rx.await;
@@ -381,7 +401,10 @@ impl App {
             if let Some(tx) = answer {
                 let _ = tx.send(report.error.clone().unwrap_or(report.output));
             }
-            let _ = tx.send(Update::Finish(i, Box::new(session), report.error));
+            let _ = tx.send(Update::Worker(
+                key,
+                Event::Finish(Box::new(session), report.error),
+            ));
         });
         Ok(())
     }
@@ -445,10 +468,10 @@ impl App {
     }
 }
 impl App {
-    async fn update(&mut self, update: Update) -> Result<()> {
-        match update {
-            Update::Agent(i, event) => self.report(i, event),
-            Update::Finish(i, session, error) => {
+    fn deliver(&mut self, i: usize, event: Event) -> Result<()> {
+        match event {
+            Event::Agent(event) => self.report(i, event),
+            Event::Finish(session, error) => {
                 let a = &mut self.work[i];
                 a.session = Some(*session);
                 a.confirm = None;
@@ -466,7 +489,7 @@ impl App {
                     self.start_job(i, p)?;
                 }
             }
-            Update::Shell(i, result) => {
+            Event::Shell(result) => {
                 let a = &mut self.work[i];
                 a.status.clear();
                 a.stop = None;
@@ -486,11 +509,23 @@ impl App {
                     self.start_job(i, p)?;
                 }
             }
-            Update::Pasted(i, media) => self.attach(i, media?)?,
-            Update::Voice(i, epoch, event)
+            Event::Pasted(media) => self.attach(i, media?)?,
+            Event::Voice(epoch, event)
                 if self.voice_epoch == epoch && self.work[i].voice.is_some() =>
             {
                 self.speech(i, event)?
+            }
+            Event::Voice(..) => {}
+        }
+        Ok(())
+    }
+
+    async fn update(&mut self, update: Update) -> Result<()> {
+        match update {
+            Update::Worker(key, event) => {
+                if let Some(i) = self.position(key) {
+                    self.deliver(i, event)?;
+                }
             }
             Update::Models(epoch, result) if epoch == self.model_epoch => {
                 self.loading = false;

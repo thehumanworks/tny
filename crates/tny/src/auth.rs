@@ -1,7 +1,11 @@
 use crate::input::{Input, Mode};
 use anyhow::{Context, Result, bail, ensure};
+use aws_lc_rs::{
+    digest,
+    rand::{SecureRandom, SystemRandom},
+    signature,
+};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
-use openssl::{bn::BigNum, hash::MessageDigest, pkey::PKey, rsa::Rsa, sha::sha256, sign::Verifier};
 use reqwest::Client;
 use serde_json::{Value as V, json};
 use std::{
@@ -32,7 +36,9 @@ type Params = HashMap<String, String>;
 
 pub fn random<const N: usize>() -> Result<[u8; N]> {
     let mut b = [0; N];
-    openssl::rand::rand_bytes(&mut b)?;
+    SystemRandom::new()
+        .fill(&mut b)
+        .map_err(|_| anyhow::anyhow!("system randomness unavailable"))?;
     Ok(b)
 }
 fn string<'a>(v: &'a V, key: &str) -> Result<&'a str> {
@@ -104,17 +110,11 @@ impl Auth {
         })
     }
     fn selected(&self) -> Result<String> {
-        Ok(store::read(&self.root.join("openai-account"))?.unwrap_or_else(|| "default".into()))
+        Ok(store::read(&self.root.join("current"))?.unwrap_or_else(|| "default".into()))
     }
     fn path(&self, name: &str) -> Result<PathBuf> {
         store::name(name)?;
-        Ok(if name == "default" {
-            self.root.join("openai-auth.json")
-        } else {
-            self.root
-                .join("openai-accounts")
-                .join(format!("{name}.json"))
-        })
+        Ok(self.root.join("accounts").join(format!("{name}.json")))
     }
     fn load(&self, path: &Path) -> Result<V> {
         let Some(data) = store::read(path)? else {
@@ -129,7 +129,7 @@ impl Auth {
         Ok(a)
     }
     async fn lock(&self) -> Result<File> {
-        let f = store::private(&self.root.join("openai-auth.lock"))?;
+        let f = store::private(&self.root.join("lock"))?;
         tokio::task::spawn_blocking(move || {
             f.lock()?;
             Ok(f)
@@ -192,16 +192,16 @@ impl Auth {
                 })
             })
             .context("missing ChatGPT signing key")?;
-        let bn = |field: &str| -> Result<BigNum> {
-            Ok(BigNum::from_slice(&B64.decode(string(k, field)?)?)?)
+        let key = signature::RsaPublicKeyComponents {
+            n: B64.decode(string(k, "n")?)?,
+            e: B64.decode(string(k, "e")?)?,
         };
-        let key = PKey::from_rsa(Rsa::from_public_components(bn("n")?, bn("e")?)?)?;
-        let mut verifier = Verifier::new(MessageDigest::sha256(), &key)?;
-        verifier.update(signed.as_bytes())?;
-        ensure!(
-            verifier.verify(&B64.decode(sig)?)?,
-            "invalid ChatGPT signature"
-        );
+        key.verify(
+            &signature::RSA_PKCS1_2048_8192_SHA256,
+            signed.as_bytes(),
+            &B64.decode(sig)?,
+        )
+        .map_err(|_| anyhow::anyhow!("invalid ChatGPT signature"))?;
         let c: V = serde_json::from_slice(&B64.decode(payload)?)?;
         let aud = &c["aud"];
         ensure!(
@@ -334,7 +334,7 @@ impl Auth {
     }
     async fn host(&self, previous: &V) -> Result<String> {
         let _lock = self.lock().await?;
-        let path = self.root.join("openai-host-id");
+        let path = self.root.join("host-id");
         let host = if let Some(id) = store::read(&path)? {
             id.trim().to_string()
         } else {
@@ -424,7 +424,10 @@ impl Auth {
                 ("state", &state),
                 ("nonce", &nonce),
                 ("code_challenge_method", "S256"),
-                ("code_challenge", &B64.encode(sha256(verifier.as_bytes()))),
+                (
+                    "code_challenge",
+                    &B64.encode(digest::digest(&digest::SHA256, verifier.as_bytes())),
+                ),
             ]);
             let hidden = input.tty.then(|| Mode::enter(false)).transpose()?;
             println!(
@@ -504,7 +507,7 @@ impl Auth {
                 Some(&nonce),
             )
             .await?;
-            store::publish(&self.root.join("openai-account"), &name)?;
+            store::publish(&self.root.join("current"), &name)?;
             println!("Signed in with ChatGPT ({name})");
             return Ok(());
         }

@@ -1,36 +1,69 @@
 use anyhow::{Result, bail};
-use std::io::{self, IsTerminal, Read, Write};
+use std::{
+    fs::File,
+    io::{self, IsTerminal, Read, Write},
+    os::fd::{AsFd, AsRawFd},
+    thread,
+};
 use tokio::sync::mpsc;
 
 pub struct Input {
     chunks: mpsc::Receiver<Vec<u8>>,
     bytes: std::vec::IntoIter<u8>,
     pub tty: bool,
+    stop: Option<io::PipeWriter>,
+    reader: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for Input {
+    fn drop(&mut self) {
+        // Wake both a full channel and an idle terminal before returning to the shell.
+        self.chunks.close();
+        self.stop.take();
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
+    }
 }
 impl Input {
-    pub fn new() -> Self {
+    pub fn new() -> io::Result<Self> {
         let (tx, chunks) = mpsc::channel(16);
-        std::thread::spawn(move || {
+        let (wake, stop) = io::pipe()?;
+        let mut input = File::from(io::stdin().as_fd().try_clone_to_owned()?);
+        let reader = thread::Builder::new().spawn(move || {
             let mut buf = [0; 4096];
-            let mut input = io::stdin().lock();
+            let mut fds = [input.as_raw_fd(), wake.as_raw_fd()].map(|fd| libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
             loop {
+                // SAFETY: the slice has two entries and both files outlive the poll.
+                if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, -1) } < 0 {
+                    if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    break;
+                }
+                if fds[1].revents != 0 {
+                    break;
+                }
                 match input.read(&mut buf) {
                     Ok(0) => break,
-                    Ok(n) => {
-                        if tx.blocking_send(buf[..n].to_vec()).is_err() {
-                            return;
-                        }
-                    }
+                    Ok(n) if tx.blocking_send(buf[..n].to_vec()).is_err() => break,
+                    Ok(_) => {}
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Err(_) => break,
                 }
             }
-        });
-        Self {
+        })?;
+        Ok(Self {
             chunks,
             bytes: Vec::new().into_iter(),
             tty: io::stdin().is_terminal(),
-        }
+            stop: Some(stop),
+            reader: Some(reader),
+        })
     }
     pub async fn byte(&mut self) -> Option<u8> {
         if self.bytes.len() == 0 {

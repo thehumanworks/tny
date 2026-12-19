@@ -1,9 +1,0 @@
-id: workspace-launch
-valid:
-  - 'Job::Job() { child = launch(dir, argv, timeout, limit, false); }'
-  - 'void terminal() { Job job(cfg, cmd); }'
-invalid:
-  - 'void files() { auto p = launch(dir, argv, 10, limit, true); }'
-  - 'void terminal() { std::system(cmd); }'
-  - 'void terminal() { popen(cmd, "r"); }'
-  - 'void files() { posix_spawnp(&pid, argv[0], nullptr, nullptr, argv, env); }'

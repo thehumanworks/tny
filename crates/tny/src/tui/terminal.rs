@@ -1,4 +1,4 @@
-use super::{App, Update};
+use super::{App, Event, Update, WorkerId};
 use crate::host::Host;
 use crate::{
     config::{Config, Wire, var},
@@ -19,7 +19,7 @@ use tny_ui::{
 };
 
 struct Clipboard {
-    worker: usize,
+    worker: WorkerId,
     started: Instant,
     image: Vec<u8>,
     mime: String,
@@ -34,12 +34,13 @@ pub struct Features {
 }
 
 fn sign(body: &str, token: &[u8]) -> String {
-    let mut digest = openssl::sha::Sha256::new();
+    let mut digest = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
     digest.update(body.as_bytes());
     digest.update(b":");
     digest.update(token);
     let mac = digest
         .finish()
+        .as_ref()
         .iter()
         .map(|x| format!("{x:02x}"))
         .collect::<String>();
@@ -171,7 +172,7 @@ impl App {
         let out = &mut self.screen.output;
         if self.term.rex {
             out.push_str(&rex::status(
-                Some(&format!("job{}", i + 1)),
+                Some(&format!("job{}", a.key.0)),
                 state,
                 &a.title,
                 msg,
@@ -225,7 +226,7 @@ impl App {
     }
 
     pub(super) fn paste_image(&mut self) {
-        let worker = self.active;
+        let worker = self.work[self.active].key;
         if self.term.graphics && !self.term.rex {
             self.term.clipboard = Some(Clipboard {
                 worker,
@@ -239,7 +240,7 @@ impl App {
         } else {
             let tx = self.tx.clone();
             tokio::spawn(async move {
-                let _ = tx.send(Update::Pasted(worker, clipboard().await));
+                let _ = tx.send(Update::Worker(worker, Event::Pasted(clipboard().await)));
             });
         }
     }
@@ -290,12 +291,15 @@ impl App {
             }
             "DONE" => {
                 let buf = self.term.clipboard.take().unwrap();
-                if buf.image.is_empty() {
-                    self.paste(buf.worker, &buf.text)?;
-                } else {
-                    self.attach(buf.worker, media::image("clipboard".into(), &buf.image)?)?;
-                }
                 self.alert = None;
+                let Some(i) = self.position(buf.worker) else {
+                    return Ok(());
+                };
+                if buf.image.is_empty() {
+                    self.paste(i, &buf.text)?;
+                } else {
+                    self.attach(i, media::image("clipboard".into(), &buf.image)?)?;
+                }
             }
             _ => {
                 self.term.clipboard = None;

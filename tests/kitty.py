@@ -83,8 +83,15 @@ with service(fixture) as (root, env), contextlib.ExitStack() as stack:
                 read(master, b"\033]11;?")
                 os.write(master, b"\033]11;rgb:11/17/22\007")
                 read(master, b"38;2;146;161;178m")
+                # A delayed clipboard reply must never attach to a replacement session.
+                os.write(master, b"\033[118;5u")
+                read(master, b"5522;type=read;")
+                os.write(master, b"/new\r")
+                read(master, b"New conversation")
+                os.write(master, packet(b"OK") + packet(b"DATA", PNG) + packet(b"DONE"))
                 os.write(master, b"\033[118;5u")
                 request = read(master, b"5522;type=read;")
+                assert b"image/png" not in request and b"\033_Ga=T" not in request
                 mime = re.search(rb"5522;type=read;([a-zA-Z0-9+/=]+)", request)[1]
                 assert b"image/png" in base64.b64decode(mime)
                 os.write(

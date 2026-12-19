@@ -119,6 +119,22 @@ with service(fixture) as (root, env):
         assert command[command.index("--permission-mode") + 1] == "ask"
         assert (root / ".tny/runs" / command[2] / "events.jsonl").is_file()
         assert "keep this draft" not in str(record)
+
+        do("com.superlogical.terminal.write", "data=/spawn Second review\r")
+        wait_for(
+            lambda: records("program_status"),
+            lambda r: any(a.get("id") == "job2" and a["state"] == "blocked" for a in r),
+        )
+        do("com.superlogical.terminal.write", "data=/close\r")
+        screen("Allow?")
+        assert {a.get("id") or "" for a in status("blocked")} == {"", "job2"}
+        send("y")
+        status("done")
+        resumed = wait_for(
+            lambda: records("program_resume_records"),
+            lambda r: r and r[0]["command"][2] != command[2],
+        )[0]
+        assert resumed["trusted"] and "Second review" not in str(resumed)
         print(
             "ok  Rex extension, scope, draft restoration, permission, activity and trusted resume"
         )

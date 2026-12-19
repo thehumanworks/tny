@@ -1,9 +1,0 @@
-id: context-view
-valid:
-  - 'Session::Session() { view.before = saved; }'
-  - 'string Session::control() { view = next; }'
-  - 'void read() { auto previous = s.view; }'
-invalid:
-  - 'void compact() { s.view = next; }'
-  - 'void reset() { session->view.before = 0; }'
-  - 'void reset() { view.note = ""; }'

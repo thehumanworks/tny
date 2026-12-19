@@ -1,5 +1,5 @@
 use super::{
-    App, Key, Kind, Update, Worker,
+    App, Event, Key, Kind, Update, Worker,
     editor::{COMMANDS, efforts},
 };
 use crate::{
@@ -280,6 +280,7 @@ impl App {
         ensure!(!self.current().busy(), "agent is busy, use /spawn");
         let i = self.active;
         let (stop, rx) = oneshot::channel();
+        let key = self.work[i].key;
         let workspace = self.cfg().workspace();
         let cmd = cmd.trim().to_owned();
         let tx = self.tx.clone();
@@ -292,7 +293,7 @@ impl App {
                 _=rx=>Err(anyhow::anyhow!("interrupted")),
                 output=workspace.run(&cmd,1<<20,Duration::from_secs(1800))=>output
             };
-            let _ = tx.send(Update::Shell(i, result));
+            let _ = tx.send(Update::Worker(key, Event::Shell(result)));
         });
         Ok(())
     }
@@ -300,6 +301,25 @@ impl App {
     fn switch(&mut self, i: usize) -> Result<()> {
         ensure!(i < self.work.len(), "unknown agent");
         self.restore_draft();
+        self.focus(i);
+        Ok(())
+    }
+
+    fn close(&mut self) -> Result<()> {
+        let i = self.active;
+        ensure!(!self.work[i].busy(), "agent busy · /stop before closing");
+        if self.work.len() == 1 {
+            self.replace_worker(None);
+        } else {
+            self.publish(i, State::Clear, "");
+            self.work.remove(i);
+            self.focus(i.saturating_sub(1));
+        }
+        self.alert = Some("Agent closed".into());
+        Ok(())
+    }
+
+    fn focus(&mut self, i: usize) {
         self.active = i;
         let a = &mut self.work[i];
         self.screen
@@ -318,7 +338,6 @@ impl App {
         self.publish(i, state, "Focused");
         self.resume_record();
         self.refresh();
-        Ok(())
     }
 
     fn recall(&mut self, id: &str) -> Result<()> {
@@ -440,6 +459,7 @@ impl App {
                 self.current().attached = None;
             }
             "/stop" => self.current().stop(),
+            "/close" => self.close()?,
             "/agents" => self.switch(
                 args.parse::<usize>()?
                     .checked_sub(1)
@@ -617,8 +637,9 @@ impl App {
         let epoch = self.voice_epoch;
         let i = self.active;
         let tx = self.tx.clone();
+        let key = self.work[i].key;
         self.work[i].voice = Some(crate::voice::start(cfg, false, move |e| {
-            let _ = tx.send(Update::Voice(i, epoch, e));
+            let _ = tx.send(Update::Worker(key, Event::Voice(epoch, e)));
         }));
         self.line(i, format!(" {LILAC}◌ Connecting voice…"));
         Ok(())

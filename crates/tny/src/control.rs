@@ -47,9 +47,10 @@ pub fn open(cfg: &Config, resume: Option<&str>) -> Result<Session> {
 }
 
 fn workspace_dir(cfg: &Config) -> PathBuf {
-    let hash = openssl::sha::sha256(cfg.workspace().key().as_bytes());
+    let hash =
+        aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, cfg.workspace().key().as_bytes());
     cfg.root.join("workspaces").join(
-        hash[..12]
+        hash.as_ref()[..12]
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect::<String>(),
@@ -87,9 +88,6 @@ pub fn peer(cfg: &Config, from: &str, op: &str, id: &str, text: &str) -> Result<
             .collect::<Vec<_>>()
             .join("\n"));
     }
-    if op == "recall" && !list.iter().any(|s| s.id == id) {
-        return crate::classic::quote(cfg, id);
-    }
     ensure!(
         list.iter().any(|s| s.id == id),
         "unknown peer in this workspace"
@@ -111,10 +109,7 @@ pub fn peer(cfg: &Config, from: &str, op: &str, id: &str, text: &str) -> Result<
             )?;
             Ok("sent".into())
         }
-        "recall" => {
-            let history = journal::transcript(&cfg.root, id)?;
-            Ok(history)
-        }
+        "recall" => journal::transcript(&cfg.root, id),
         _ => bail!("expected peer list, send, inbox or recall"),
     }
 }
