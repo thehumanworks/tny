@@ -4,6 +4,7 @@ use tokio::process::Command;
 pub enum Host {
     Browser,
     Rex,
+    Tmux,
     #[cfg(not(target_os = "macos"))]
     Audio,
     Pasteboard,
@@ -17,6 +18,7 @@ impl Host {
             Self::Browser if cfg!(target_os = "macos") => "open",
             Self::Browser => "xdg-open",
             Self::Rex => "rex",
+            Self::Tmux => "tmux",
             #[cfg(not(target_os = "macos"))]
             Self::Audio => "sox",
             Self::Pasteboard => "osascript",

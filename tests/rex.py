@@ -42,13 +42,27 @@ with service(fixture) as (root, env):
     cli(root, env, "rex", "install")
     assert path.read_text() == installed
 
+    previous = (
+        installed.replace('tiny("f", "Fullscreen", "f")\n', "").replace(
+            '{ ["--fullscreen"] = "keep" }', "{}"
+        )
+        + "-- after\n"
+    )
+    customized = previous.replace('"Next agent"', '"My next agent"')
+    path.write_text(customized)
+    cli(root, env, "rex", "install", status=1)
+    assert path.read_text() == customized
+    path.write_text(previous)
+    cli(root, env, "rex", "install")
+    assert path.read_text() == installed + "-- after\n"
+
     def rex(*args):
         return subprocess.check_output(
             ["rex", *args], env=env, cwd=root, text=True, timeout=10
         )
 
     report = json.loads(rex("config", "check", "--json"))
-    assert report["bindings"] == 8 and len(report["actions"]) == 8
+    assert report["bindings"] == 9 and len(report["actions"]) == 9
     assert not report.get("warnings") and not report.get("errors")
     rex("server", "start", "--restore=true")
     try:
@@ -58,6 +72,7 @@ with service(fixture) as (root, env):
             "--shell=none",
             "--",
             str(BIN),
+            "--fullscreen",
             "--provider",
             "local",
             "--wire-api",
@@ -96,7 +111,16 @@ with service(fixture) as (root, env):
             )
 
         status("idle")
+        screen("ctrl-f inline")
         do("com.superlogical.terminal.write", "data=keep this draft")
+        screen("> keep this draft")
+        do("tny_f")
+        wait_for(
+            lambda: screen("> keep this draft"),
+            lambda view: "ctrl-f inline" not in view,
+        )
+        do("tny_f")
+        assert "> keep this draft" in screen("ctrl-f inline")
         do("tny_a")
         screen("/agents")
         send("escape")
@@ -117,6 +141,9 @@ with service(fixture) as (root, env):
         command = record["command"]
         assert command[:2] == ["tny", "--resume"] and "--permission-mode" in command
         assert command[command.index("--permission-mode") + 1] == "ask"
+        assert (
+            "--fullscreen" in command and "--fullscreen" in record["reported_command"]
+        )
         assert (root / ".tny/runs" / command[2] / "events.jsonl").is_file()
         assert "keep this draft" not in str(record)
 

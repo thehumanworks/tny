@@ -1,12 +1,33 @@
 use crate::config::var;
 use crate::host::Host;
 use anyhow::{Context, Result, ensure};
+use aws_lc_rs::digest::{SHA256, digest};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use std::{
     fs,
     path::{Path, PathBuf},
 };
 use tny_kernel::store;
 use tny_ui::rex::PLUGIN;
+
+const START: &str = "-- begin tny\ndo\n";
+const END: &str = "end\n-- end tny\n";
+const PLUGIN_1_0_0: &str = "n6NuLr3oRUMSJAXQ9KZ8joedo3hs7u8dTPtTtbWVNYM=";
+
+fn merge(original: &str) -> Result<String> {
+    // Only replace the unmodified block written by a previous release.
+    if let Some((before, rest)) = original.split_once(START)
+        && let Some((old, after)) = rest.split_once(END)
+        && STANDARD.encode(digest(&SHA256, old.as_bytes())) == PLUGIN_1_0_0
+    {
+        return Ok(format!("{before}{START}{PLUGIN}{END}{after}"));
+    }
+    ensure!(
+        !original.contains("-- begin tny") && !original.contains("resume.trust.tny"),
+        "Tiny is already configured · review tny rex before replacing it"
+    );
+    Ok(format!("{original}\n{START}{PLUGIN}{END}"))
+}
 
 pub async fn install(home: &Path) -> Result<()> {
     let path = var("REX_CONFIG").map(PathBuf::from).unwrap_or_else(|| {
@@ -25,11 +46,7 @@ pub async fn install(home: &Path) -> Result<()> {
         println!("Tiny is already installed");
         return Ok(());
     }
-    ensure!(
-        !original.contains("-- begin tny") && !original.contains("resume.trust.tny"),
-        "Tiny is already configured · review tny rex before replacing it"
-    );
-    let combined = format!("{original}\n-- begin tny\ndo\n{PLUGIN}end\n-- end tny\n");
+    let combined = merge(&original)?;
     let stage = path.with_file_name(format!(".tny-{}.lua", tny_kernel::journal::id()?));
     store::publish(&stage, &combined)?;
     let mut cmd = Host::Rex.command();
@@ -48,7 +65,7 @@ pub async fn install(home: &Path) -> Result<()> {
     ensure!(
         report["actions"]
             .as_array()
-            .is_some_and(|list| list.iter().any(|a| a["name"] == "tny_a")),
+            .is_some_and(|list| list.iter().any(|a| a["name"] == "tny_f")),
         "Rex did not load Tiny's actions"
     );
     ensure!(

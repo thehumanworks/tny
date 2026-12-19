@@ -24,8 +24,9 @@ tiny("v", "Paste image", "v")
 tiny("r", "Realtime voice", "r")
 tiny("o", "Model", "o")
 tiny("e", "Effort", "e")
+tiny("f", "Fullscreen", "f")
 
-local flags = {}
+local flags = { ["--fullscreen"] = "keep" }
 for _, name in ipairs({"model", "wire-api", "provider", "base-url", "effort", "max-steps",
                        "permission-mode", "remote", "remote-cwd", "cwd", "context-window", "voice-model"}) do
   flags["--" .. name] = {"keep", values = 1}

@@ -66,6 +66,7 @@ impl Stdin {
 pub struct Input {
     source: Stdin,
     bytes: std::vec::IntoIter<u8>,
+    pending: Option<u8>,
     pub tty: bool,
 }
 
@@ -74,10 +75,14 @@ impl Input {
         Ok(Self {
             source: Stdin::open::<4096>()?,
             bytes: Vec::new().into_iter(),
+            pending: None,
             tty: io::stdin().is_terminal(),
         })
     }
     pub async fn byte(&mut self) -> Option<u8> {
+        if let Some(c) = self.pending.take() {
+            return Some(c);
+        }
         if self.bytes.len() == 0 {
             self.bytes = self.source.chunks.recv().await?.into_iter();
         }
@@ -126,7 +131,7 @@ impl Mode {
         if editor {
             write!(
                 io::stdout(),
-                "\x1b[?2004h\x1b[>1u\x1b[?1004h\x1b[?2031h{}",
+                "\x1b[?1049$p\x1b[?2004h\x1b[>1u\x1b[?1004h\x1b[?2031h{}",
                 tny_ui::palette::QUERY
             )?;
             io::stdout().flush()?;
@@ -165,6 +170,10 @@ pub enum Key {
     BackTab,
     Up,
     Down,
+    PageUp,
+    PageDown,
+    WheelUp,
+    WheelDown,
     Left,
     Right,
     Home,
@@ -174,6 +183,7 @@ pub enum Key {
     Graphics,
     Focus(bool),
     Palette,
+    Alternate(bool),
     Ignore,
 }
 
@@ -190,19 +200,52 @@ fn ascii(n: u8) -> Key {
 }
 
 fn csi(s: &str) -> Key {
+    // tmux forwards both legacy xterm keys and CSI-u extended keys.
+    if let Some(mouse) = s.strip_prefix('<').and_then(|s| s.strip_suffix('M')) {
+        return match mouse
+            .split(';')
+            .next()
+            .and_then(|s| s.parse::<u16>().ok())
+            .map(|n| n & !28)
+        {
+            Some(64) => Key::WheelUp,
+            Some(65) => Key::WheelDown,
+            _ => Key::Ignore,
+        };
+    }
+    if let Some(args) = s.strip_prefix("27;").and_then(|s| s.strip_suffix('~'))
+        && let Some((modifiers, code)) = args.split_once(';')
+    {
+        return csi(&format!("{code};{modifiers}u"));
+    }
+    if let Some(args) = s.strip_suffix('~') {
+        match args.split(';').next() {
+            Some("5") => return Key::PageUp,
+            Some("6") => return Key::PageDown,
+            _ => {}
+        }
+    }
     match s {
         "A" | "1;2A" => Key::Up,
         "B" | "1;2B" => Key::Down,
         "C" => Key::Right,
         "D" => Key::Left,
-        "H" | "1~" => Key::Home,
-        "F" | "4~" => Key::End,
+        "H" | "1~" | "7~" | "1;5H" => Key::Home,
+        "F" | "4~" | "8~" | "1;5F" => Key::End,
         "3~" => Key::Delete,
         "Z" => Key::BackTab,
         "?997;1n" | "?997;2n" => Key::Palette,
+        "?1049;1$y" => Key::Alternate(true),
+        "?1049;2$y" => Key::Alternate(false),
         "I" => Key::Focus(true),
         "O" => Key::Focus(false),
         _ if s.ends_with('u') => {
+            if s.split(';')
+                .nth(1)
+                .is_some_and(|n| n.trim_end_matches('u').ends_with(":3"))
+            {
+                return Key::Ignore; // release, not a second press
+            }
             let mut args = s[..s.len() - 1].split(';').map(|n| {
                 n.split(':')
                     .next()
@@ -214,7 +257,13 @@ fn csi(s: &str) -> Key {
             match code {
                 13 if mods & 7 != 0 => Key::Newline,
                 9 if mods & 1 != 0 => Key::BackTab,
-                97..=122 if mods & 4 != 0 => Key::Ctrl(code as u8 as char),
+                65..=90 | 97..=122 if mods & 4 != 0 => {
+                    Key::Ctrl((code as u8 as char).to_ascii_lowercase())
+                }
+                57354 => Key::PageUp,
+                57355 => Key::PageDown,
+                57356 => Key::Home,
+                57357 => Key::End,
                 0..=127 if mods & 6 == 0 => ascii(code as u8),
                 _ => Key::Ignore,
             }
@@ -226,10 +275,11 @@ fn csi(s: &str) -> Key {
 impl Input {
     pub fn discard(&mut self) {
         self.bytes = Vec::new().into_iter();
+        self.pending = None;
         while self.source.chunks.try_recv().is_ok() {}
     }
     pub fn queued(&self) -> bool {
-        self.bytes.len() != 0 || !self.source.chunks.is_empty()
+        self.pending.is_some() || self.bytes.len() != 0 || !self.source.chunks.is_empty()
     }
     async fn packet(&mut self, end: &[u8], limit: usize) -> Result<Vec<u8>> {
         let mut raw = Vec::new();
@@ -315,7 +365,11 @@ impl Input {
                 }
             }
             b'\r' | b'\n' => Key::Newline,
-            _ => Key::Escape,
+            _ => {
+                // tmux can coalesce a literal Escape and the following keystroke.
+                self.pending = Some(next);
+                Key::Escape
+            }
         })
     }
 }
@@ -325,6 +379,15 @@ fn kitty_modifiers_and_newline() {
     assert_eq!(csi("13;2u"), Key::Newline);
     assert_eq!(csi("118;5u"), Key::Ctrl('v'));
     assert_eq!(csi("9;2u"), Key::BackTab);
+    assert_eq!(csi("5;2~"), Key::PageUp);
+    assert_eq!(csi("6~"), Key::PageDown);
+    assert_eq!(csi("<64;14;3M"), Key::WheelUp);
+    assert_eq!(csi("<65;19;4M"), Key::WheelDown);
+    assert_eq!(csi("<0;19;4m"), Key::Ignore);
+    assert_eq!(csi("27;5;102~"), Key::Ctrl('f'));
+    assert_eq!(csi("102:70;5:1u"), Key::Ctrl('f'));
+    assert_eq!(csi("102:70;5:3u"), Key::Ignore);
+    assert_eq!(csi("27;2;13~"), Key::Newline);
     assert_eq!(csi("97;1u"), Key::Text("a".into()));
     assert_eq!(csi("27u"), Key::Escape);
 }

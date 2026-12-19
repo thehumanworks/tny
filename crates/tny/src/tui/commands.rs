@@ -20,7 +20,7 @@ impl App {
         match key {
             Key::Osc(s) => return self.osc(&s),
             Key::Palette => {
-                self.screen.output.push_str(palette::QUERY);
+                self.screen.controls.push_str(palette::QUERY);
                 return Ok(());
             }
             Key::Graphics => {
@@ -34,8 +34,19 @@ impl App {
                 }
                 return Ok(());
             }
+            Key::Alternate(active) => {
+                self.screen.alternate(active);
+                return Ok(());
+            }
             Key::Ignore => return Ok(()),
             _ => {}
+        }
+        if self
+            .screen
+            .navigation(&key, self.work[self.active].confirm.is_some())
+            .await
+        {
+            return Ok(());
         }
         if self.current().card.focused() {
             let action = match key {
@@ -92,6 +103,7 @@ impl App {
                 let i = (self.active + if key == Key::Ctrl('n') { 1 } else { n - 1 }) % n;
                 self.switch(i)?;
             }
+            Key::Ctrl('f') => self.fullscreen(),
             Key::Ctrl('g') => self.focus_card()?,
             Key::Ctrl('t') => self.shortcut("/agents"),
             Key::Ctrl('o') => self.shortcut("/model"),
@@ -107,6 +119,11 @@ impl App {
             }
         }
         Ok(())
+    }
+
+    fn fullscreen(&mut self) {
+        self.screen.fullscreen = !self.screen.fullscreen;
+        self.resume_record();
     }
 
     fn shortcut(&mut self, name: &str) {
@@ -410,6 +427,7 @@ impl App {
         let i = self.active;
         match cmd {
             "/quit" => self.quit(),
+            "/fullscreen" => self.fullscreen(),
             "/help" => {
                 self.screen.print(format!(
                     " {LILAC}Tiny  {SOFT}enter runs the selection · tab fills it"
@@ -419,6 +437,8 @@ impl App {
                 }
                 self.screen
                     .print(" ! runs in your workspace and attaches output · /clear discards it");
+                self.screen
+                    .print(" ctrl-f fullscreen · pgup/pgdn scroll · end or esc back to live");
                 self.screen.print(
                     " ctrl-t agents · ctrl-n/p switch · ctrl-g card · ctrl-v image · ctrl-r voice",
                 );

@@ -82,7 +82,7 @@ impl Features {
     }
 }
 
-fn resume_args(cfg: &Config, id: &str) -> Vec<String> {
+fn resume_args(cfg: &Config, id: &str, fullscreen: bool) -> Vec<String> {
     let wire = match cfg.wire {
         Wire::Chat => "chat",
         Wire::Responses => "responses",
@@ -106,6 +106,9 @@ fn resume_args(cfg: &Config, id: &str) -> Vec<String> {
             args.push(format!("--{name}={v}"));
         }
     }
+    if fullscreen {
+        args.push("--fullscreen".into());
+    }
     if cfg.confirm {
         args.push("--permission-mode=ask".into());
     }
@@ -113,6 +116,39 @@ fn resume_args(cfg: &Config, id: &str) -> Vec<String> {
         args.push(format!("--max-steps={}", cfg.max_steps));
     }
     args
+}
+
+// With alternate-screen disabled, reflowing a temporary viewer would add its
+// rows to tmux history. Let tmux own scrolling and honor the user's key table.
+// -N forbids starting a server. if-shell -F evaluates only a tmux format.
+pub(super) async fn tmux_history(wheel: bool) -> bool {
+    let Some(id) = var("TMUX_PANE")
+        .filter(|_| var("TMUX").is_some())
+        .and_then(|p| p.strip_prefix('%')?.parse::<u32>().ok())
+    else {
+        return false;
+    };
+    // A wheel event may target a pane other than the focused pane.
+    let pane = format!("%{id}");
+    let scroll = if wheel {
+        format!("copy-mode -e -t {pane} ; send-keys -t {pane} -X -N 3 scroll-up")
+    } else {
+        format!("copy-mode -eu -t {pane}")
+    };
+    let mut cmd = Host::Tmux.command();
+    cmd.kill_on_drop(true).args([
+        "-N",
+        "if-shell",
+        "-F",
+        "-t",
+        &pane,
+        "#{&&:#{history_size},#{==:#{alternate-screen},0}}",
+        &format!("{scroll} ; display-message -p paged"),
+    ]);
+    matches!(
+        tokio::time::timeout(Duration::from_millis(250), cmd.output()).await,
+        Ok(Ok(out)) if out.status.success() && out.stdout == b"paged\n"
+    )
 }
 
 async fn clipboard() -> Result<Media> {
@@ -158,18 +194,18 @@ impl App {
     pub(super) fn resume_record(&mut self) {
         let a = &self.work[self.active];
         if a.cfg.ephemeral || a.id.len() != 16 {
-            self.term.clear_resume(&mut self.screen.output);
+            self.term.clear_resume(&mut self.screen.controls);
         } else {
             self.term.resume(
-                &mut self.screen.output,
-                &resume_args(&a.cfg, &a.id),
+                &mut self.screen.controls,
+                &resume_args(&a.cfg, &a.id, self.screen.fullscreen),
                 &a.cfg.cwd.to_string_lossy(),
             );
         }
     }
     pub(super) fn publish(&mut self, i: usize, state: State, msg: &str) {
         let a = &self.work[i];
-        let out = &mut self.screen.output;
+        let out = &mut self.screen.controls;
         if self.term.rex {
             out.push_str(&rex::status(
                 Some(&format!("job{}", a.key.0)),
@@ -195,10 +231,10 @@ impl App {
         let location = cfg.workspace().label();
         let w = self.screen.dims.0;
         if !self.term.graphics {
-            self.screen.output.push_str(kitty::QUERY);
+            self.screen.controls.push_str(kitty::QUERY);
         }
         if !self.term.rex {
-            self.screen.output.push_str(rex::QUERY);
+            self.screen.controls.push_str(rex::QUERY);
         }
         self.screen.print(format!(
             "\n {mint}▞{sky}▚  {bold}tny{clear} {soft}{}  {faint}╱  {soft}{}",
@@ -235,7 +271,7 @@ impl App {
                 mime: String::new(),
                 text: vec![],
             });
-            self.screen.output.push_str(&kitty::clipboard());
+            self.screen.controls.push_str(&kitty::clipboard());
             self.alert = Some("Requesting clipboard · paste a file path or /attach".into());
         } else {
             let tx = self.tx.clone();

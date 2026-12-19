@@ -1,5 +1,6 @@
 mod commands;
 mod editor;
+mod history;
 mod screen;
 mod terminal;
 
@@ -179,6 +180,7 @@ pub async fn start(cfg: Config, args: &Args) -> Result<()> {
     let mode = Mode::enter(true)?;
     let mut screen = Screen::default();
     screen.dims = screen::size();
+    screen.fullscreen = args.fullscreen;
     if let Some(session) = &worker.session
         && session.turns() > 0
     {
@@ -224,7 +226,7 @@ pub async fn start(cfg: Config, args: &Args) -> Result<()> {
         }
         if app.dirty
             && (!app.input.queued()
-                || !app.screen.output.is_empty()
+                || app.screen.pending()
                 || app.work[app.active].confirm.is_some())
         {
             app.draw()?;
@@ -240,7 +242,7 @@ pub async fn start(cfg: Config, args: &Args) -> Result<()> {
             _=tick.tick()=>{
                 app.frame=app.frame.wrapping_add(1);
                 let a=&app.work[app.active];
-                if a.busy() && (app.frame.is_multiple_of(2) || !a.streaming.is_empty()){
+                if !app.screen.reading() && a.busy() && (app.frame.is_multiple_of(2) || !a.streaming.is_empty()){
                     app.dirty=true;
                 }
             }
@@ -252,7 +254,7 @@ pub async fn start(cfg: Config, args: &Args) -> Result<()> {
             byte=app.input.byte(),if !app.exiting=>{
                 if let Some(c)=byte {
                     let key=app.input.decode(c).await?;
-                    if !matches!(key,Key::Ignore|Key::Osc(_)|Key::Graphics|Key::Palette|Key::Focus(_)){app.alert=None;}
+                    if !matches!(key,Key::Alternate(_)|Key::Ignore|Key::Osc(_)|Key::Graphics|Key::Palette|Key::Focus(_)){app.alert=None;}
                     if let Err(e)=app.key(key).await{app.fail(e);}
                 }else{app.quit();}
                 app.dirty=true;
@@ -262,7 +264,7 @@ pub async fn start(cfg: Config, args: &Args) -> Result<()> {
     for i in 0..app.work.len() {
         app.publish(i, State::Clear, "");
     }
-    app.term.clear_resume(&mut app.screen.output);
+    app.term.clear_resume(&mut app.screen.controls);
     app.screen.suspend()?;
     Ok(())
 }

@@ -1,6 +1,7 @@
 use super::{
-    App,
+    App, Key,
     editor::{Editor, Kind},
+    history::{History, Reader},
 };
 use std::io::{self, Write};
 use tny_ui::*;
@@ -25,16 +26,110 @@ pub fn size() -> (usize, usize) {
 }
 
 #[derive(Default)]
+enum Buffer {
+    #[default]
+    Primary,
+    CanSwitch,
+    Borrowed,
+    Overlay,
+}
+
+#[derive(Default)]
 pub struct Screen {
     height: usize,
     above: Vec<usize>,
     column: usize,
-    pub output: String,
+    history: History,
+    reader: Option<Reader>,
+    mouse: bool,
+    pub fullscreen: bool,
+    buffer: Buffer,
+    output: String,
+    pub controls: String,
+    started: bool,
     pub light: bool,
     pub dims: (usize, usize),
 }
 
 impl Screen {
+    // Live chat always runs on the primary screen. Only isolate a temporary
+    // history view when the terminal confirms we're outside an alternate buffer.
+    pub fn alternate(&mut self, active: bool) {
+        if !active {
+            self.buffer = match self.buffer {
+                Buffer::Overlay => Buffer::Borrowed, // tmux alternate-screen off
+                Buffer::Primary => Buffer::CanSwitch,
+                _ => return,
+            };
+        }
+    }
+
+    pub fn reading(&self) -> bool {
+        self.reader.is_some()
+    }
+
+    pub fn pending(&self) -> bool {
+        !self.controls.is_empty() || self.reader.is_none() && !self.output.is_empty()
+    }
+
+    pub async fn navigation(&mut self, key: &Key, confirming: bool) -> bool {
+        let (width, height) = self.dims;
+        if self.reader.is_none() {
+            if !matches!(key, Key::PageUp | Key::WheelUp) {
+                return matches!(key, Key::PageDown | Key::WheelDown);
+            }
+            if super::terminal::tmux_history(*key == Key::WheelUp).await {
+                return true;
+            }
+            let visible = height.saturating_sub(self.height);
+            let Some(mut reader) = self.history.reader(width, visible) else {
+                return true;
+            };
+            if reader.navigate(key, height) {
+                self.reader = Some(reader);
+            }
+            return true;
+        }
+        if self.reader.as_mut().unwrap().navigate(key, height) {
+            return true;
+        }
+        self.resume();
+        // A request that arrived out of sight must be shown before it can be answered.
+        confirming
+            || matches!(
+                key,
+                Key::PageDown
+                    | Key::Down
+                    | Key::WheelDown
+                    | Key::End
+                    | Key::Escape
+                    | Key::Ctrl('c')
+            )
+    }
+    fn resume(&mut self) {
+        if let Some(reader) = self.reader.take() {
+            match self.buffer {
+                Buffer::Overlay => {
+                    self.controls.push_str("\x1b[?1049l");
+                    self.buffer = Buffer::CanSwitch;
+                    self.height = 0;
+                }
+                Buffer::Borrowed => {
+                    reader.restore(&mut self.output);
+                    self.buffer = Buffer::Primary;
+                }
+                _ => {} // closed before the first draw
+            }
+        }
+    }
+    fn mouse(&mut self, w: &mut impl Write, enable: bool) -> io::Result<()> {
+        if enable != self.mouse {
+            let mode = if enable { 'h' } else { 'l' };
+            write!(w, "\x1b[?1000{mode}\x1b[?1006{mode}")?;
+            self.mouse = enable;
+        }
+        Ok(())
+    }
     fn clear(&self, w: &mut impl Write) -> io::Result<()> {
         if self.height == 0 {
             return Ok(());
@@ -50,10 +145,11 @@ impl Screen {
         if up > 0 {
             write!(w, "\x1b[{}A", up.min(height.saturating_sub(1)))?;
         }
-        // Clear only the transient rows. Avoid ED at 1,1, which can enter tmux history.
+        // Avoid ED at 1,1, which can enter tmux history.
         write!(w, "\r\x1b[2K\x1b[C\x1b[J\r")
     }
     pub fn print(&mut self, s: impl AsRef<str>) {
+        self.history.push(s.as_ref());
         self.output.push_str(s.as_ref());
         if s.as_ref().contains('\x1b') {
             self.output.push_str(CLEAR);
@@ -61,47 +157,115 @@ impl Screen {
         self.output.push('\n');
     }
     pub fn suspend(&mut self) -> io::Result<()> {
+        self.resume();
         let mut w = io::stdout().lock();
+        w.write_all(self.controls.as_bytes())?;
+        self.controls.clear();
+        self.mouse(&mut w, false)?;
         self.clear(&mut w)?;
         write!(w, "\r\x1b[?7h{}{}", CLEAR, self.output)?;
         self.output.clear();
+        self.started = false;
         self.height = 0;
         self.above.clear();
         self.column = 0;
         w.flush()
     }
 
-    pub fn draw(&mut self, mut rows: Vec<String>, cursor: usize, col: usize) -> io::Result<()> {
+    pub fn draw(
+        &mut self,
+        mut rows: Vec<String>,
+        cursor: usize,
+        col: usize,
+        mut flow: usize,
+    ) -> io::Result<()> {
         let (width, height) = self.dims;
+        let mut cursor = cursor;
+        let mut col = col;
+        let reading = self.reader.is_some();
+        if let Some(reader) = &mut self.reader {
+            rows = reader.rows(width, height);
+            // Keep the hidden cursor at the top. On a height reduction tmux can
+            // then discard the bottom of this temporary view without saving it.
+            cursor = 0;
+            col = 0;
+            flow = 0;
+        }
         let cut = rows.len().saturating_sub(height);
         rows.drain(..cut);
         let cursor = cursor.saturating_sub(cut);
+        flow = flow.saturating_sub(cut);
         let mut w = Vec::new();
         write!(w, "\x1b[?2026h\x1b[?25l")?;
-        self.clear(&mut w)?;
-        write!(w, "\r\x1b[?7h{}", self.output)?;
-        self.output.clear();
+        w.write_all(self.controls.as_bytes())?;
+        self.controls.clear();
+        self.mouse(&mut w, self.fullscreen || reading)?;
+        if reading {
+            match self.buffer {
+                Buffer::CanSwitch => {
+                    self.clear(&mut w)?;
+                    write!(w, "\x1b[?1049h\x1b[?1049$p")?;
+                    self.buffer = Buffer::Overlay;
+                }
+                Buffer::Primary => self.buffer = Buffer::Borrowed,
+                _ => {}
+            }
+            write!(w, "\x1b[H")?;
+        } else {
+            self.clear(&mut w)?;
+        }
+        if self.fullscreen && !reading && !self.started {
+            // The entire primary pane is ours. Scroll any old shell text into history.
+            write!(w, "{}\x1b[H", "\r\n".repeat(height - 1))?;
+        }
+        if !reading {
+            write!(w, "\r\x1b[?7h{}", self.output)?;
+            self.output.clear();
+        }
+        self.started = true;
+        let pinned = self.fullscreen && !reading;
+        if pinned {
+            // Reserve the rows needed for controls before pinning them below
+            // the transcript. Keep the real cursor at the end of committed text
+            // between frames so the terminal reflows it together with that text.
+            let n = rows.len().saturating_sub(1);
+            if n > 0 {
+                write!(w, "{}\x1b[{n}A", "\r\n".repeat(n))?;
+            }
+            write!(w, "\r\x1b7")?;
+        }
         write!(w, "\x1b[?7l")?;
         for (i, row) in rows.iter().enumerate() {
-            if i != 0 {
+            if pinned && i == flow {
+                // tmux may resize the pane before updating the PTY's winsize.
+                write!(w, "\x1b[9999d")?;
+                let back = rows.len() - i - 1;
+                if back > 0 {
+                    write!(w, "\x1b[{back}A")?;
+                }
+            } else if i != 0 {
                 write!(w, "\r\n")?;
             }
             write!(w, "\r\x1b[2K{row}{CLEAR}")?;
         }
         self.height = rows.len();
         self.above.clear();
-        self.above
-            .extend(rows.iter().take(cursor).map(|s| cells(s).min(width)));
-        self.column = col.min(width - 1);
-        let back = self.height.saturating_sub(cursor + 1);
-        if back > 0 {
-            write!(w, "\x1b[{back}A")?;
+        self.column = 0;
+        if pinned {
+            write!(w, "\x1b8")?;
+        } else if reading {
+            write!(w, "\x1b[H")?;
+        } else {
+            self.above
+                .extend(rows.iter().take(cursor).map(|s| cells(s).min(width)));
+            self.column = col.min(width - 1);
+            let back = self.height.saturating_sub(cursor + 1);
+            if back > 0 {
+                write!(w, "\x1b[{back}A")?;
+            }
+            write!(w, "\r\x1b[{}G\x1b[?25h", self.column + 1)?;
         }
-        write!(
-            w,
-            "\r\x1b[{}G\x1b[?7h\x1b[?25h\x1b[?2026l",
-            (col + 1).min(width)
-        )?;
+        write!(w, "\x1b[?7h\x1b[?2026l")?;
         let mut out = io::stdout().lock();
         if self.light {
             out.write_all(&palette::on_light(&w))?;
@@ -160,7 +324,7 @@ fn menu(e: &Editor, width: usize, height: usize) -> (Vec<String>, String) {
     (rows, footer)
 }
 
-fn draft(e: &Editor, width: usize) -> (Vec<String>, usize, usize) {
+fn draft(e: &Editor, width: usize, pinned: bool) -> (Vec<String>, usize, usize) {
     use unicode_segmentation::UnicodeSegmentation;
     let limit = width.saturating_sub(5);
     let mut rows = vec![String::new()];
@@ -192,10 +356,20 @@ fn draft(e: &Editor, width: usize) -> (Vec<String>, usize, usize) {
         .take(6)
         .map(|(i, line)| {
             let marker = if i == 0 { "> " } else { "  " };
-            format!(
-                "{PANEL}{MINT} {marker}{INK}{} {CLEAR}",
-                pad(&line, width - 4)
-            )
+            let mut body = pad(&line, width - 4);
+            if pinned && i == y {
+                // Paint a block cursor over the whole displayed grapheme.
+                let mut at = 0;
+                for (byte, g) in body.grapheme_indices(true) {
+                    if at == x {
+                        body.insert_str(byte + g.len(), "\x1b[27m");
+                        body.insert_str(byte, "\x1b[7m");
+                        break;
+                    }
+                    at += g.width();
+                }
+            }
+            format!("{PANEL}{MINT} {marker}{INK}{body} {CLEAR}")
         })
         .collect();
     (visible, y - start, x + 3)
@@ -204,6 +378,9 @@ fn draft(e: &Editor, width: usize) -> (Vec<String>, usize, usize) {
 impl App {
     pub(super) fn draw(&mut self) -> io::Result<()> {
         self.screen.dims = size();
+        if self.screen.reading() {
+            return self.screen.draw(Vec::new(), 0, 0, 0);
+        }
         let (w, h) = self.screen.dims;
         let mut rows = vec![];
         let index = self.active;
@@ -264,7 +441,7 @@ impl App {
             rows.push(tabs);
         }
         let (options, mut footer) = menu(e, w, h);
-        let (draft, dy, dx) = draft(e, w);
+        let (draft, dy, dx) = draft(e, w, self.screen.fullscreen);
         let budget = h.saturating_sub(rows.len() + draft.len() + options.len() + 2);
         if let Some((command, _)) = &agent.confirm
             && agent.draft.is_none()
@@ -280,8 +457,6 @@ impl App {
             footer = "↑↓ choose · ←→ adjust · enter draft · esc close".into();
         } else if agent.busy() && e.menu.kind != Kind::Agent {
             let spinner = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"][self.frame % 10];
-            let start = tail.len().saturating_sub(budget.saturating_sub(1));
-            rows.extend(tail.into_iter().skip(start));
             if budget > 0 {
                 rows.push(format!(
                     " {MINT}{spinner} {SOFT}{}{CLEAR}",
@@ -317,6 +492,10 @@ impl App {
             let rule = "─".repeat(w.saturating_sub(text.width() + 6));
             rows.push(format!(" {FAINT}╭─ {SOFT}{text} {FAINT}{rule}{CLEAR}"));
         }
+        let room = h.saturating_sub(rows.len() + draft.len() + options.len() + 1);
+        let flow = room.min(tail.len());
+        let skip = tail.len() - flow;
+        rows.splice(0..0, tail.into_iter().skip(skip));
         let cursor = rows.len() + dy;
         rows.extend(draft);
         rows.extend(options);
@@ -333,13 +512,18 @@ impl App {
                 } else {
                     "ctrl-r voice"
                 };
-                footer =
-                    format!("@ files  ·  $ skills  ·  / commands  ·  ctrl-t agents  ·  {hint}");
+                footer = if self.screen.fullscreen {
+                    format!(
+                        "@ files · $ skills · / commands · ctrl-f inline · {hint} · pgup history · ctrl-t agents"
+                    )
+                } else {
+                    format!("@ files  ·  $ skills  ·  / commands  ·  ctrl-t agents  ·  {hint}")
+                };
             }
         }
         let style = if self.alert.is_some() { AMBER } else { SOFT };
         let footer = self.alert.as_deref().unwrap_or(&footer);
         rows.push(format!(" {style}{}{CLEAR}", clip(footer, w - 2)));
-        self.screen.draw(rows, cursor, dx)
+        self.screen.draw(rows, cursor, dx, flow)
     }
 }

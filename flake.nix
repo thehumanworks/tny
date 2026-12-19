@@ -16,7 +16,7 @@
           default = packages.tny;
           release-tools = with nixpkgs.legacyPackages.${system}; buildEnv {
             name = "tny-release-tools";
-            paths = [ rustc cargo nodejs python3 gnumake cmake ];
+            paths = [ rustc cargo nodejs python3 gnumake cmake tmux ];
             pathsToLink = [ "/bin" ];
           };
         });

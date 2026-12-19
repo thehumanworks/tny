@@ -38,6 +38,7 @@ def read(fd, token):
         if select.select([fd], [], [], 0.1)[0]:
             data.extend(os.read(fd, 65536))
             if token in data:
+                assert not re.search(rb"\033\[(?:\?(47|1047|1049)[lh]|[23]J)", data)
                 return data
     raise AssertionError((token, data[-250:]))
 
@@ -52,7 +53,7 @@ def packet(status, data=None):
 
 
 with service(fixture) as (root, env), contextlib.ExitStack() as stack:
-    args = []
+    args = ["--fullscreen"]
     cwd = root
     if "--ssh" in sys.argv:
         env, target = stack.enter_context(loopback(env))
@@ -75,7 +76,16 @@ with service(fixture) as (root, env), contextlib.ExitStack() as stack:
         ) as proc:
             try:
                 intro = read(master, b"@ files")
-                assert b"?1049h" not in intro
+                if "--fullscreen" in args:
+                    assert b"\033[?1000h\033[?1006h" in intro
+                    os.write(master, "a界\033[D".encode())
+                    read(master, "\033[7m界\033[27m".encode())
+                    os.write(master, b"\x15\033[102:70;5:1u\033[102:70;5:3u")
+                    inline = read(master, b"@ files")
+                    assert b"\033[?1000l\033[?1006l" in inline
+                    os.write(master, b"\033[27;5;102~")
+                    full = read(master, b"ctrl-f inline")
+                    assert b"\033[?1000h\033[?1006h" in full
                 assert b"\033]11;?" in intro and b"\033[?2031h" in intro
                 os.write(master, b"\033]11;rgb:ffff/ffff/ffff\033\\")
                 read(master, b"38;2;69;88;107m")
@@ -122,9 +132,18 @@ with service(fixture) as (root, env), contextlib.ExitStack() as stack:
                         re.search(rb"\033\]99;[^;]+;([a-zA-Z0-9+/=]+)", ready)[1]
                     ).lower()
                 )
-                os.write(master, b"\033[I\x04")
+                if "--fullscreen" in args:
+                    os.write(master, b"\033[I/help\r")
+                    read(master, b"pgup/pgdn scroll")
+                    os.write(master, b"\033[5~")
+                    read(master, b"scrollback")
+                    proc.terminate()
+                else:
+                    os.write(master, b"\033[I\x04")
                 restored = read(master, b"\033[?2004l")
                 assert b"\033[?1004l" in restored and b"\033[?2031l" in restored
+                if "--fullscreen" in args:
+                    assert b"\033[?1000l\033[?1006l" in restored
                 assert proc.wait(timeout=5) == 0
                 assert mode == termios.tcgetattr(slave)
             finally:

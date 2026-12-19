@@ -24,6 +24,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/close", "close this agent without deleting its session"),
     ("/attach", "attach local images, audio or video"),
     ("/voice", "start realtime voice"),
+    ("/fullscreen", "toggle fullscreen · ctrl-f"),
     ("/view", "interact with the last card"),
     ("/inbox", "read messages from peers"),
     ("/send", "send a message to another session"),

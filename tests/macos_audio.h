@@ -56,7 +56,8 @@ static OSStatus start(Device *d) {
         AudioQueueBufferRef b = d->buffers[0];
         b->mAudioDataByteSize = b->mAudioDataBytesCapacity;
         for (int i = 0; i < 480; i++) ((int16_t *)b->mAudioData)[i] = 0x3412;
-        d->input(d->port, (AudioQueueRef)d, b, NULL, 0, NULL);
+        AudioTimeStamp time = {0};
+        d->input(d->port, (AudioQueueRef)d, b, &time, 0, NULL);
     }
     return 0;
 }

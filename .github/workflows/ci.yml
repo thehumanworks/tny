@@ -33,6 +33,7 @@ jobs:
           make size
           node tests/harness.mjs build
           node tests/signin.mjs build
+          python3 tests/streaming.py build/tny
           if [[ "$RUNNER_OS" == Linux ]]; then
             ldd build/tny > linked
           else
@@ -44,6 +45,12 @@ jobs:
             codesign --verify build/tny
           fi
           if grep -E '/nix/store/|/opt/homebrew/|lib(crypto|ssl)\.' linked; then exit 1; fi
+      - name: Check the macOS Nix package with the same terminal settings
+        if: runner.os == 'macOS'
+        run: |
+          package=$(nix build .#tny --no-update-lock-file --no-link --print-out-paths)
+          test "$("$package/bin/tny" --version)" = "$(build/tny --version)"
+          python3 tests/kitty.py "$package/bin/tny"
       - name: Verify native Mac voice with simulated devices and an empty PATH
         if: runner.os == 'macOS'
         run: |
