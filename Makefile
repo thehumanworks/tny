@@ -58,7 +58,9 @@ MEMCHECK := valgrind --quiet --leak-check=full --errors-for-leak-kinds=definite,
 valgrind: debug
 	TNY_MEMCHECK="$(MEMCHECK)" python3 tests/programmable.py $(BIN) --valgrind
 	@set -eu; dir=$$(mktemp -d); trap 'cat "$$dir"/*.log 2>/dev/null || :; rm -rf "$$dir"' EXIT; \
-		TNY_MEMCHECK="$(MEMCHECK) --log-file=$$dir/%p.log" python3 tests/workspace.py $(BIN)
+		export TNY_MEMCHECK="$(MEMCHECK) --log-file=$$dir/%p.log"; \
+		python3 tests/workspace.py $(BIN); \
+		python3 tests/streaming.py $(BIN)
 
 pre-commit: lint verify-dispatch test
 quality: pre-commit test-ssh

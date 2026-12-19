@@ -71,7 +71,9 @@ with service(fixture) as (root, env), contextlib.ExitStack() as stack:
             stdout=slave,
             stderr=slave,
             cwd=root,
-            start_new_session=True,
+            # Keep the PTY session alive for the final tcgetattr on Darwin.
+            # Isolate signals without making the tested process its session leader.
+            process_group=0,
             env=dict(env, TERM="xterm-kitty", KITTY_WINDOW_ID="1"),
         ) as proc:
             try:
