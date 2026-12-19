@@ -87,6 +87,7 @@ const server = createServer(async (req, res) => {
     assert.equal(form.client_id, client)
     if (req.url === '/api/accounts/oauth/revoke') {
         assert.equal(form.token_type_hint, 'refresh_token')
+        if (fault === 'unavailable') res.statusCode = 503
         revoked = form.token
         return res.end()
     }
@@ -387,6 +388,16 @@ try {
         return error.stderr.includes('tny login')
     })
     assert(!saved().refresh_token)
+    await login({ name: 'default', returning: true })
+    fault = 'unavailable'
+    await assert.rejects(run(['logout'], { SSL_CERT_FILE: home + '/absent' }), error => {
+        noSecrets(error.stderr)
+        return error.stderr.includes('signed out locally. Revocation unconfirmed')
+    })
+    const offline = saved()
+    for (const field of ['refresh_token', 'access_token', 'id_token'])
+        assert(!(field in offline))
+    assert.match((await run(['status'], { SSL_CERT_FILE: home + '/absent' })).stdout, /Continue with ChatGPT/)
     console.log('ChatGPT login, identity, refresh, account isolation, logout and terminal checks passed')
 } finally {
     server.close()

@@ -67,7 +67,7 @@ pub struct Args {
     /// Print the sign-in link without opening a browser
     #[arg(long)]
     pub no_browser: bool,
-    /// Sign in with a device code
+    /// Paste the callback URL from a browser on another device
     #[arg(long)]
     pub device: bool,
     /// Sign in without reusing the saved account identity
