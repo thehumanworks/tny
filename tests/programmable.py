@@ -202,6 +202,58 @@ end"""
     )
 
 
+def test_chat_usage():
+    # Some gateways repeat the final choice alongside usage instead of sending [].
+    extra = {}
+    args = ["--wire-api", "chat", "--model", "fixture", "--ephemeral", "check"]
+
+    def fixture(h):
+        assert h.path == "/v1/chat/completions"
+        request = h.body()
+        after = any(m["role"] == "tool" for m in request["messages"])
+        reason = "stop" if after else "tool_calls"
+        call = {
+            "index": 0,
+            "id": "task",
+            "type": "function",
+            "function": {
+                "name": "terminal",
+                "arguments": json.dumps({"command": "echo ok >> ran"}),
+            },
+        }
+        content = {"content": "finished"} if after else {"tool_calls": [call]}
+        usage = {
+            "prompt_tokens": 12,
+            "completion_tokens": 2,
+            "prompt_tokens_details": {"cached_tokens": 3},
+        }
+        end = {
+            "index": 0,
+            "finish_reason": reason,
+            "delta": {"role": "assistant", "content": ""},
+        }
+        h.events(
+            {"choices": [{"index": 0, "delta": content}]},
+            {"choices": [end]},
+            {"choices": [{**end, **extra}], "usage": usage},
+        )
+
+    with service(fixture) as (root, env):
+        data = ask(root, env, *args)
+        assert data["output"] == "finished"
+        assert data["usage"]["total_tokens"] == 28
+        assert data["usage"]["cache_hit_percent"] == 25
+        for extra in [
+            {"delta": {"content": "late text"}},
+            {"delta": {"tool_calls": [{"index": 0}]}},
+            {"finish_reason": "length"},
+        ]:
+            failed = cli(root, env, "ask", *args, status=1)
+            assert b"after finish" in failed.stderr
+        assert (root / "ran").read_text() == "ok\n"
+    print("ok  duplicate usage markers, strict stream boundaries and single dispatch")
+
+
 def test_catalog():
     models = [
         {"id": "gpt-live-1.2", "created": 31},
@@ -630,6 +682,7 @@ if __name__ == "__main__":
     test_controller()
     if "--controller" in sys.argv:
         sys.exit(0)
+    test_chat_usage()
     test_catalog()
     test_messages()
     test_media()

@@ -18,7 +18,7 @@ struct Stream {
     items: BTreeMap<u64, V>,
     reasoning: String,
     details: Vec<V>,
-    completed: bool,
+    finished: Option<&'static str>,
 }
 
 fn parts(s: &V) -> &[V] {
@@ -26,6 +26,22 @@ fn parts(s: &V) -> &[V] {
 }
 fn string(s: &V) -> &str {
     s.as_str().unwrap_or("")
+}
+
+// OpenRouter can repeat the last finish_reason in a usage-only chunk.
+fn usage_trailer(event: &V, reason: &str) -> bool {
+    let choice = &event["choices"][0];
+    event["usage"].is_object()
+        && parts(&event["choices"]).len() == 1
+        && choice["message"].is_null()
+        && (choice["finish_reason"].is_null() || choice["finish_reason"] == reason)
+        && choice["delta"].as_object().is_some_and(|fields| {
+            fields.iter().all(|(key, value)| {
+                value.is_null()
+                    || (key == "role" && value == "assistant")
+                    || (key == "content" && value == "")
+            })
+        })
 }
 
 impl Stream {
@@ -48,7 +64,13 @@ impl Stream {
             if choice.is_null() {
                 return Ok(());
             }
-            ensure!(!self.completed, "unexpected chat data after finish");
+            if let Some(reason) = self.finished {
+                ensure!(
+                    usage_trailer(v, reason),
+                    "unexpected chat data after finish"
+                );
+                return Ok(());
+            }
             let msg = if choice["delta"].is_null() {
                 &choice["message"]
             } else {
@@ -69,15 +91,18 @@ impl Stream {
                 f.args.push_str(string(&c["function"]["arguments"]));
             }
             if let Some(reason) = choice["finish_reason"].as_str() {
-                ensure!(
-                    matches!(reason, "stop" | "tool_calls"),
-                    "incomplete chat response ({reason})"
-                );
-                self.completed = true;
+                self.finished = Some(match reason {
+                    "stop" => "stop",
+                    "tool_calls" => "tool_calls",
+                    _ => bail!("incomplete chat response ({reason})"),
+                });
             }
             return Ok(());
         }
-        ensure!(!self.completed, "unexpected data after response.completed");
+        ensure!(
+            self.finished.is_none(),
+            "unexpected data after response.completed"
+        );
         let idx = v["output_index"].as_u64().unwrap_or(0);
         match string(&v["type"]) {
             "response.output_text.delta" | "response.refusal.delta" => {
@@ -117,14 +142,17 @@ impl Stream {
                         .map(|(i, x)| (i as u64, x))
                         .collect();
                 }
-                self.completed = true;
+                self.finished = Some("completed");
             }
             _ => {}
         }
         Ok(())
     }
     fn finish(mut self, wire: Wire, delta: &mut dyn FnMut(&str)) -> Result<Reply> {
-        ensure!(self.completed, "provider stream ended before completion");
+        ensure!(
+            self.finished.is_some(),
+            "provider stream ended before completion"
+        );
         if wire == Wire::Chat {
             for (_, f) in self.functions {
                 self.reply.function(&f.id, &f.name, &f.args)?;
