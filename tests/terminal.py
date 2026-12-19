@@ -48,7 +48,18 @@ def terminal(binary, cwd, env, *args, cols=100, rows=22):
     with tempfile.TemporaryDirectory(prefix="tny-pty-", dir="/tmp") as tmp:
         root = pathlib.Path(tmp)
         t = Terminal(root, cwd, env)
-        script = 'trap : INT; before=$(stty -g); "$@"; code=$?; test "$(stty -g)" = "$before" || code=97; echo "$code" > "$0"/status'
+        script = """
+        trap : INT
+        before=$(stty -g)
+        "$@"
+        code=$?
+        after=$(stty -g)
+        if test "$after" != "$before"; then
+            echo "terminal settings changed from $before to $after" > "$0"/status
+        else
+            echo "$code" > "$0"/status
+        fi
+        """
         t.tmux(
             "new-session",
             "-d",

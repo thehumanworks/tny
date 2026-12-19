@@ -33,7 +33,6 @@ jobs:
           make size
           node tests/harness.mjs build
           node tests/signin.mjs build
-          python3 tests/streaming.py build/tny
           if [[ "$RUNNER_OS" == Linux ]]; then
             ldd build/tny > linked
           else
@@ -61,6 +60,8 @@ jobs:
           cargo build --manifest-path "$fixture/Cargo.toml" --locked --offline --release --target-dir target
           cp target/release/tny "$fixture/tny-audio-fixture"
           python3 tests/programmable.py "$fixture/tny-audio-fixture" --mac-fixture
+      - name: Exercise streaming and scrollback in tmux
+        run: python3 tests/streaming.py build/tny
       - name: Package tested CLI and Rex extension
         run: |
           platform="$(uname -s | tr '[:upper:]' '[:lower:]')-$(uname -m)"

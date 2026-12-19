@@ -147,6 +147,14 @@ impl Drop for Mode {
                 break;
             }
         }
+        // On Darwin, switching ICANON back on sets PENDIN until the first
+        // input check. Resolve it before handing back the tty, keeping typeahead.
+        #[cfg(target_os = "macos")]
+        if self.saved.c_lflag & (libc::ICANON | libc::PENDIN) == libc::ICANON {
+            let mut available: libc::c_int = 0;
+            // SAFETY: FIONREAD writes one integer without consuming the input.
+            unsafe { libc::ioctl(0, libc::FIONREAD, &mut available) };
+        }
         if self.editor {
             let mut w = io::stdout().lock();
             let _ = write!(
