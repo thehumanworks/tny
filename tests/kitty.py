@@ -76,6 +76,13 @@ with service(fixture) as (root, env), contextlib.ExitStack() as stack:
             try:
                 intro = read(master, b"@ files")
                 assert b"?1049h" not in intro
+                assert b"\033]11;?" in intro and b"\033[?2031h" in intro
+                os.write(master, b"\033]11;rgb:ffff/ffff/ffff\033\\")
+                read(master, b"38;2;69;88;107m")
+                os.write(master, b"\033[?997;1n")
+                read(master, b"\033]11;?")
+                os.write(master, b"\033]11;rgb:11/17/22\007")
+                read(master, b"38;2;146;161;178m")
                 os.write(master, b"\033[118;5u")
                 request = read(master, b"5522;type=read;")
                 mime = re.search(rb"5522;type=read;([a-zA-Z0-9+/=]+)", request)[1]
@@ -109,6 +116,8 @@ with service(fixture) as (root, env), contextlib.ExitStack() as stack:
                     ).lower()
                 )
                 os.write(master, b"\033[I\x04")
+                restored = read(master, b"\033[?2004l")
+                assert b"\033[?1004l" in restored and b"\033[?2031l" in restored
                 assert proc.wait(timeout=5) == 0
                 assert mode == termios.tcgetattr(slave)
             finally:
@@ -118,5 +127,5 @@ with service(fixture) as (root, env), contextlib.ExitStack() as stack:
         os.close(master)
         os.close(slave)
     print(
-        "ok  Kitty keyboard, OSC 5522 clipboard, rendered PNG, focus notifications and terminal restore"
+        "ok  Kitty keyboard, theme switching, OSC 5522 clipboard, rendered PNG, focus notifications and terminal restore"
     )

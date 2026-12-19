@@ -19,8 +19,8 @@ You can also run `tny login` before starting a session. If you prefer an
 API key, set `OPENAI_API_KEY`. A configured key takes precedence over ChatGPT.
 Use `/help` for commands, `/recall` for earlier chats and `/resume` for saved Rust sessions.
 
-To reconnect, press Enter at the saved account prompt. For another ChatGPT
-workspace, pick a new name, for example `tny login personal` or `/login personal`.
+At the account prompt, press Enter for a fresh sign-in or type a saved name to
+reconnect. Use `tny login --new` to choose a new account or workspace directly.
 See [workspace access errors](docs/README.md#workspace-access-errors).
 
 **Signing in over SSH** — Run `tny login --device` or type `/login --device`

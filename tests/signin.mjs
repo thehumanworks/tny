@@ -21,7 +21,10 @@ const workspaceDenied = '3p_login_workspace_scope_denied'
 const scope = 'openid profile email offline_access resource.invoke chatgpt.tokens.use.direct'
 let pending, fault, host, refreshes = 0, exchanges = 0, revoked, turns = 0, interactive = false
 let client = 'oaiapp_test', expected = 'fixture-access'
-let catalogs = 0
+let catalogs = 0, activeRequests = 0
+const concurrent = process.argv.includes('--rust')
+let releaseTurn
+const switched = new Promise(resolve => { releaseTurn = resolve })
 function jwt() {
     const header = b64({ alg: 'RS256', kid: jwk.kid })
     const payload = b64({
@@ -55,8 +58,13 @@ const server = createServer(async (req, res) => {
         ] }))
     }
     if (req.url === '/v1/responses') {
-        assert.equal(req.headers.authorization, 'Bearer ' + expected)
+        // Hold the first turn open until the account changes. Its tool follow-up
+        // and the already queued turn must use the original registration.
+        if (interactive && concurrent) await switched
+        assert.equal(req.headers.authorization, 'Bearer ' + (interactive ? 'rotated-access' : expected))
         const request = JSON.parse(body)
+        if (interactive && ++activeRequests === 3)
+            assert.equal(request.input.findLast(m => m.role === 'user').content, 'queued turn')
         assert.equal(request.model, interactive ? 'plan-model' : 'gpt-6.2-sol')
         if (interactive) assert.deepEqual(request.reasoning, {effort: 'high'})
         assert.deepEqual(request.tools.map(tool => tool.name), ['terminal'])
@@ -268,7 +276,7 @@ try {
         let screen = ''
         pty.stderr.on('data', chunk => { screen += chunk })
         pty.stdin.write('/help\n/logi\ndefault\n')
-        let attempts = 0, signed = 0, picked = 0, abandoned, finished = false
+        let attempts = 0, signed = 0, picked = 0, abandoned, finished = false, resumed = false
         for await (const chunk of pty.stdout) {
             screen += chunk
             // Do not send commands until sign-in has restored terminal echo.
@@ -279,12 +287,19 @@ try {
                     pty.stdin.write('/status\n/model\n')
                 } else if (signed === 2) {
                     expected = 'fixture-personal'
-                    pty.stdin.write('/model\n')
+                    if (concurrent) releaseTurn()
+                    else pty.stdin.write('/model\n')
                 } else pty.stdin.write('/login default\n')
             }
             if (picked === 0 && screen.includes('Plan pick')) {
                 ++picked
-                pty.stdin.write('\n/effort high\ncheck\n/sessions\n/new\n/resume last\n/login\n\n')
+                pty.stdin.write('\n/effort high\ncheck\n' + (concurrent
+                    ? 'queued turn\n/login\n\n'
+                    : '/sessions\n/new\n/resume last\n/login\n\n'))
+            }
+            if (concurrent && !resumed && screen.split('answer?[2Jok').length === 3) {
+                resumed = true
+                pty.stdin.write('/sessions\n/new\n/resume last\n/model\n')
             }
             if (picked === 1 && screen.includes('Second account pick')) {
                 ++picked
@@ -317,6 +332,7 @@ try {
         assert.equal(attempts, 5)
         assert.equal(signed, 3)
         assert.equal(catalogs, 2)
+        assert.equal(activeRequests, concurrent ? 3 : 2)
         assert.equal(refreshes, 2)
         assert.doesNotMatch(screen, /Internal model|hidden-model|login_hint|id_token_hint/)
         assert.match(screen, /› plan-model  ·  Plan pick/)

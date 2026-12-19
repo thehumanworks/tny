@@ -29,6 +29,7 @@ pub struct Screen {
     height: usize,
     cursor: usize,
     pub output: String,
+    pub light: bool,
     pub dims: (usize, usize),
 }
 
@@ -90,7 +91,11 @@ impl Screen {
             (col + 1).min(width)
         )?;
         let mut out = io::stdout().lock();
-        out.write_all(&w)?;
+        if self.light {
+            out.write_all(&palette::on_light(&w))?;
+        } else {
+            out.write_all(&w)?;
+        }
         out.flush()
     }
 }

@@ -159,9 +159,15 @@ async fn start(args: Args) -> Result<u8> {
                 Notice::Stats(u) if !json => eprintln!(" {}", u.line()),
                 _ => {}
             });
-            let report = agent::turn(&cfg, &mut session, Prompt { text, media }, &notify, async {
-                let _ = tokio::signal::ctrl_c().await;
-            })
+            let report = agent::turn(
+                &cfg,
+                &mut session,
+                Prompt::new(&cfg, text, media),
+                &notify,
+                async {
+                    let _ = tokio::signal::ctrl_c().await;
+                },
+            )
             .await;
             if json {
                 println!("{}", serde_json::to_string(&report)?);

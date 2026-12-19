@@ -193,7 +193,6 @@ impl App {
             .unwrap_or_else(|_| "account unavailable".into());
         let location = cfg.workspace().label();
         let w = self.screen.dims.0;
-        self.screen.output.push_str("\x1b[?1004h");
         if !self.term.graphics {
             self.screen.output.push_str(kitty::QUERY);
         }
@@ -212,10 +211,8 @@ impl App {
             faint = ui::FAINT
         ));
         self.screen.print(format!(
-            "     {}{}  ·  {}{}\n",
-            ui::INK,
-            model,
-            ui::LILAC,
+            "     {model}  ·  {}{}\n",
+            ui::SOFT,
             ui::single(&status)
         ));
         if let Some(remote) = &self.cfg().remote {
@@ -248,6 +245,10 @@ impl App {
     }
 
     pub(super) fn osc(&mut self, s: &str) -> Result<()> {
+        if let Some(light) = ui::palette::light_background(s) {
+            self.screen.light = light;
+            return Ok(());
+        }
         if s.starts_with("7501;?") {
             self.term.rex = true;
             self.publish(self.active, State::Idle, "Ready");

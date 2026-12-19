@@ -79,7 +79,11 @@ impl Mode {
         }
         let mode = Self { saved, editor };
         if editor {
-            write!(io::stdout(), "\x1b[?2004h\x1b[>1u")?;
+            write!(
+                io::stdout(),
+                "\x1b[?2004h\x1b[>1u\x1b[?1004h\x1b[?2031h{}",
+                tny_ui::palette::QUERY
+            )?;
             io::stdout().flush()?;
         }
         Ok(mode)
@@ -95,7 +99,10 @@ impl Drop for Mode {
         }
         if self.editor {
             let mut w = io::stdout().lock();
-            let _ = write!(w, "\x1b[<u\x1b[?2004l\x1b[?7h\x1b[0m\x1b[?25h");
+            let _ = write!(
+                w,
+                "\x1b[?2031l\x1b[?1004l\x1b[<u\x1b[?2004l\x1b[?7h\x1b[0m\x1b[?25h"
+            );
             let _ = w.flush();
         }
     }
@@ -121,6 +128,7 @@ pub enum Key {
     Osc(String),
     Graphics,
     Focus(bool),
+    Palette,
     Ignore,
 }
 
@@ -146,6 +154,7 @@ fn csi(s: &str) -> Key {
         "F" | "4~" => Key::End,
         "3~" => Key::Delete,
         "Z" => Key::BackTab,
+        "?997;1n" | "?997;2n" => Key::Palette,
         "I" => Key::Focus(true),
         "O" => Key::Focus(false),
         _ if s.ends_with('u') => {

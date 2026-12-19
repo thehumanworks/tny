@@ -1,5 +1,5 @@
 use crate::{
-    config::{Config, Wire},
+    config::{Config, Credentials, Wire},
     control::{self, ContextState},
     metrics::{Meter, Usage},
     provider::{Reply, Request, Uploads},
@@ -30,10 +30,21 @@ pub enum Notice {
 
 pub type Notify = Arc<dyn Fn(Notice) + Send + Sync>;
 
-#[derive(Default)]
 pub struct Prompt {
     pub text: String,
-    pub media: Vec<Media>,
+    media: Vec<Media>,
+    auth: Result<Credentials>,
+}
+
+impl Prompt {
+    pub fn new(cfg: &Config, text: String, media: Vec<Media>) -> Self {
+        // Pin the registration before queueing work. Tokens can still refresh.
+        Self {
+            text,
+            media,
+            auth: cfg.credentials(),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -148,14 +159,15 @@ impl Runner<'_> {
 
     async fn run(&mut self, prompt: Prompt) -> Result<String> {
         let cfg = self.cfg;
-        let mut auth = None;
         let mut reply = Reply::default();
         let mut step = 0;
         let mut kind = "start";
         let mut outputs = Vec::new();
         let question = crate::assets::expand(self.cfg, prompt.text)?;
+        // A Lua controller can finish a turn entirely offline.
+        let credentials = || prompt.auth.as_ref().map_err(|e| anyhow::anyhow!("{e:#}"));
         if self.session.source() == controller::DEFAULT {
-            cfg.credentials()?;
+            credentials()?;
         }
         ensure!(question.len() <= 4 << 20, "prompt exceeds 4 MiB");
         self.session.message(Message::User {
@@ -197,18 +209,16 @@ impl Runner<'_> {
                         bail!("step limit reached");
                     }
                     (self.notify)(Notice::Thinking);
-                    if auth.is_none() {
-                        let credential = cfg.credentials()?;
-                        if let Some(Message::User { media, .. }) = self
+                    let auth = credentials()?;
+                    if self.meter.requests() == 0
+                        && let Some(Message::User { media, .. }) = self
                             .session
                             .messages()
                             .iter()
                             .rev()
                             .find(|m| matches!(m, Message::User { .. }))
-                        {
-                            self.uploads.prepare(cfg, &credential, media).await?;
-                        }
-                        auth = Some(credential);
+                    {
+                        self.uploads.prepare(cfg, auth, media).await?;
                     }
                     let hint = self.context.hint(self.session, cfg);
                     let mut system = policy.clone();
@@ -223,7 +233,7 @@ impl Runner<'_> {
                     let history = self.session.history();
                     let req = Request {
                         cfg,
-                        auth: auth.as_ref().unwrap(),
+                        auth,
                         system: &system,
                         hint: &hint,
                         history: &history,

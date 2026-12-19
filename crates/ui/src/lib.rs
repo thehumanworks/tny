@@ -1,5 +1,6 @@
 mod card;
 pub mod kitty;
+pub mod palette;
 pub mod rex;
 
 use unicode_segmentation::UnicodeSegmentation;

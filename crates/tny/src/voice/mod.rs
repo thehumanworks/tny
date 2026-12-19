@@ -304,7 +304,7 @@ pub async fn cli(cfg: Config, args: &crate::config::Args) -> Result<()> {
                 Event::Ask{question,audio,answer}=>{
                     let mut files=std::mem::take(&mut media);
                     files.extend(audio);
-                    let result=agent::turn(&cfg,&mut session,Prompt{text:question,media:files},&notify,async{let _=tokio::signal::ctrl_c().await;}).await;
+                    let result=agent::turn(&cfg,&mut session,Prompt::new(&cfg,question,files),&notify,async{let _=tokio::signal::ctrl_c().await;}).await;
                     let _=answer.send(result.error.unwrap_or(result.output));
                 }
                 Event::Stats(u)=>eprintln!(" voice · {}",u.line()),

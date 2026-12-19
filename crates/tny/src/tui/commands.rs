@@ -19,6 +19,10 @@ impl App {
     pub(super) async fn key(&mut self, key: Key) -> Result<()> {
         match key {
             Key::Osc(s) => return self.osc(&s),
+            Key::Palette => {
+                self.screen.output.push_str(palette::QUERY);
+                return Ok(());
+            }
             Key::Graphics => {
                 self.term.graphics();
                 return Ok(());
@@ -268,10 +272,7 @@ impl App {
                 "\n\n<tny-context>\nShell output\n{output}\n</tny-context>"
             ));
         }
-        let prompt = Prompt {
-            text,
-            media: std::mem::take(&mut a.media),
-        };
+        let prompt = Prompt::new(&a.cfg, text, std::mem::take(&mut a.media));
         self.start_job(i, prompt)
     }
 
@@ -448,13 +449,7 @@ impl App {
                 let n = self.work.len();
                 self.work.push(Worker::new(self.cfg().clone(), None, n + 1));
                 self.line(n, format!(" {MINT}> {}", clean(args)));
-                self.start_job(
-                    n,
-                    Prompt {
-                        text: args.into(),
-                        media: vec![],
-                    },
-                )?;
+                self.start_job(n, Prompt::new(&self.work[n].cfg, args.into(), vec![]))?;
                 self.screen.print(format!(
                     " {LILAC}◌ agent {}  {SOFT}{}  ·  ctrl-t",
                     n + 1,
@@ -665,13 +660,7 @@ impl App {
                 media.extend(audio);
                 a.return_audio = Some(answer);
                 self.line(i, format!(" {LILAC}↳ {}", clean(&question)));
-                if let Err(e) = self.start_job(
-                    i,
-                    Prompt {
-                        text: question,
-                        media,
-                    },
-                ) {
+                if let Err(e) = self.start_job(i, Prompt::new(&self.work[i].cfg, question, media)) {
                     self.work[i].return_audio.take();
                     return Err(e);
                 }

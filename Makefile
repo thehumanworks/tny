@@ -170,7 +170,7 @@ rust-test:
 	cargo test --locked --workspace
 	cargo build --locked -p tny
 	node tests/harness.mjs target/debug --rust
-	SHELL=$(HOST_SHELL) node tests/signin.mjs target/debug
+	SHELL=$(HOST_SHELL) node tests/signin.mjs target/debug --rust
 	python3 tests/programmable.py $(RUST_BIN)
 	python3 tests/kitty.py $(RUST_BIN)
 verify-dispatch:

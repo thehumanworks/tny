@@ -16,8 +16,8 @@
           default = packages.tny;
           release-tools = with nixpkgs.legacyPackages.${system}; buildEnv {
             name = "tny-release-tools";
-            paths = [ rustc cargo pkg-config nodejs python3 ];
-            pathsToLink = [ "/bin" ];
+            paths = [ rustc cargo pkg-config nodejs python3 ] ++ lib.optional stdenv.hostPlatform.isLinux curl.dev;
+            pathsToLink = [ "/bin" "/include/curl" ];
           };
         });
       checks = each (system: {

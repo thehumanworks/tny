@@ -236,7 +236,7 @@ pub async fn start(cfg: Config, args: &Args) -> Result<()> {
             byte=app.input.byte(),if !app.exiting=>{
                 if let Some(c)=byte {
                     let key=app.input.decode(c).await?;
-                    if !matches!(key,Key::Ignore|Key::Osc(_)|Key::Graphics|Key::Focus(_)){app.alert=None;}
+                    if !matches!(key,Key::Ignore|Key::Osc(_)|Key::Graphics|Key::Palette|Key::Focus(_)){app.alert=None;}
                     if let Err(e)=app.key(key).await{app.fail(e);}
                 }else{app.quit();}
                 app.dirty=true;
@@ -247,7 +247,6 @@ pub async fn start(cfg: Config, args: &Args) -> Result<()> {
         app.publish(i, State::Clear, "");
     }
     app.term.clear_resume(&mut app.screen.output);
-    app.screen.output.push_str("\x1b[?1004l");
     app.screen.suspend()?;
     Ok(())
 }
