@@ -157,6 +157,45 @@ async function turnStats(wire) {
     assert.equal(noCache.cache_miss_percent, null)
 }
 
+async function promptCache() {
+    // Exercise the same Responses endpoint as a ChatGPT login, with a fixture key.
+    env.TNY_OPENAI_OAUTH_ISSUER = new URL(base).origin
+    const harness = home + '/per-step.lua'
+    writeFileSync(harness, `return function(e)
+      if #e.commands > 0 then return {run=e.commands} end
+      if e.kind == "reply" then return {answer=e.text} end
+      return {infer=true, context="Current step: " .. e.kind}
+    end`)
+    writeFileSync(cwd + '/AGENTS.md', 'Workspace policy')
+    const first = await ask(['printf receipt'], ['--harness', harness], 0, [2048, 2304])
+    const [start, tool] = requests
+    assert.equal(start.input[0].role, 'developer')
+    assert.match(start.input[0].content, /You are Tiny/)
+    assert.match(start.input[0].content, /Workspace policy/)
+    assert.doesNotMatch(start.instructions, /Workspace policy/)
+    assert.match(start.instructions, /Current step: start/)
+    assert.match(tool.instructions, /Current step: results/)
+    assert.match(tool.instructions, /tny context ~2048\//)
+    assert.deepEqual(tool.input.slice(0, start.input.length), start.input)
+    assert.equal(tool.input.at(-1).type, 'function_call_output')
+    const resume = ['--resume', first.session_id]
+    await ask([], resume)
+    const next = requests[0]
+    assert.deepEqual(next.tools, tool.tools)
+    assert.deepEqual(next.input.slice(0, tool.input.length), tool.input)
+    assert.doesNotMatch(json(next.input), /tny context ~|Current step:/)
+    assert.match(next.instructions, /tny context ~2304\//)
+    writeFileSync(cwd + '/AGENTS.md', 'Updated policy')
+    await ask([], resume)
+    assert.match(requests[0].input[0].content, /Updated policy/)
+    assert.doesNotMatch(json(requests[0]), /Workspace policy/)
+    await ask([], ['--ephemeral', '--model', 'gpt-6.1-sol'])
+    assert.match(requests[0].instructions, /Updated policy/)
+    assert.equal(requests[0].input[0].role, 'user')
+    meter(0)
+    delete env.TNY_OPENAI_OAUTH_ISSUER
+}
+
 async function providers() {
     const flags = ['--provider', 'openrouter']
     // The OpenAI credentials in opts must never be the fallback for another profile.
@@ -412,6 +451,8 @@ async function test() {
     assert.equal(requests.length, 1)
     await isolation()
     await providers()
+    delete env.OPENAI_MODEL
+    await promptCache()
     console.log('CLI, terminal, context, resume, OpenRouter and compatible providers OK')
 }
 try {

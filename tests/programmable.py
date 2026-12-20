@@ -70,7 +70,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 @contextlib.contextmanager
-def service(handler):
+def service(handler, *, openai=False):
     with (
         tempfile.TemporaryDirectory() as path,
         ThreadingHTTPServer(("127.0.0.1", 0), Handler) as srv,
@@ -89,6 +89,8 @@ def service(handler):
             "ANTHROPIC_BASE_URL": base,
             "ANTHROPIC_API_KEY": "test-claude",
         }
+        if openai:
+            env["TNY_OPENAI_OAUTH_ISSUER"] = base
         thread = threading.Thread(
             target=srv.serve_forever, kwargs={"poll_interval": 0.02}
         )
@@ -392,6 +394,8 @@ def test_media():
         elif len(paths) == 2:
             req = h.body()
             assert req["tools"] == [{"type": "video_read", "execution": "server"}]
+            assert "video_read" in req["instructions"]
+            assert "You are Tiny" not in str(req)
             video, audio, question = req["input"][0]["content"]
             assert video == {
                 "type": "input_video_reference",
@@ -404,13 +408,14 @@ def test_media():
         elif len(paths) == 4:
             req = h.body()
             assert [t["name"] for t in req["tools"]] == ["terminal"]
+            assert req["input"][0]["role"] == "developer"
             assert "the number is 42" in str(req["input"]) and "file-42" not in str(req)
             call(h, "echo 42 > report")
         else:
-            assert h.body()["input"][-2]["output"] == "exit: 0\n"
+            assert h.body()["input"][-1]["output"] == "exit: 0\n"
             answer(h, "saved")
 
-    with service(fixture) as (root, env):
+    with service(fixture, openai=True) as (root, env):
         (root / "clip.mp4").write_bytes(b"mock video")
         (root / "clip.wav").write_bytes(b"mock audio")
         r = ask(
@@ -787,8 +792,10 @@ def test_cards():
         requests.append(req)
         if len(requests) == 1:
             assert [t["name"] for t in req["tools"]] == ["terminal"]
-            assert "tny-ui" in req["instructions"] and "roomy" in req["instructions"]
-            img, user = req["input"][0]["content"]
+            assert "Display width 90 columns" in req["instructions"]
+            guide = req["input"][0]["content"]
+            assert "tny-ui" in guide and "roomy" in guide
+            img, user = req["input"][1]["content"]
             assert (
                 img["image_url"].endswith(base64.b64encode(PNG).decode())
                 and user["text"] == "show"
@@ -805,13 +812,15 @@ def test_cards():
             }
             answer(h, "~~~tny-ui\n" + json.dumps(card) + "\n~~~")
         else:
+            assert "Display width 64 columns" in req["instructions"]
+            assert req["input"][:2] == requests[0]["input"]
             assert [m["content"] for m in req["input"] if m.get("role") == "user"][
                 -1
             ] == "!touch forbidden (Count = 3)"
             answer(h, "received as text")
 
     with (
-        service(fixture) as (root, env),
+        service(fixture, openai=True) as (root, env),
         terminal(BIN, root, env, cols=90, rows=24) as t,
     ):
         t.send(
@@ -832,6 +841,8 @@ def test_cards():
         t.send(tap(view, "○ Run"))
         t.expect("> !touch forbidden (Count = 3)")
         assert len(requests) == 1 and not (root / "forbidden").exists()
+        t.size(64, 24)
+        t.expect("tap to draft")
         t.send("\r")
         t.expect("received as text")
         assert not (root / "forbidden").exists()

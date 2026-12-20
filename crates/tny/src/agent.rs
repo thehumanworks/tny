@@ -178,14 +178,16 @@ impl Runner<'_> {
         })?;
         let instructions = cfg.workspace().instructions().await?;
         let place = cfg.workspace().label();
-        let ui = prompt.columns.map_or_else(String::new, |n| {
-            format!("Display width {n} columns. {}", tny_ui::GUIDE)
-        });
+        let append = cfg.appends_instructions();
+        let width = prompt
+            .columns
+            .map_or_else(String::new, |n| format!("Display width {n} columns. "));
+        let ui = prompt.columns.map_or("", |_| tny_ui::GUIDE);
         let policy = format!(
-            "{}\nSession {} · {place}\n{}\n{}",
+            "{}\nSession {} · {place}\n{}{ui}\n{}",
             control::GUIDE,
             self.session.id(),
-            ui,
+            if append { "" } else { &width },
             &instructions[..instructions.floor_char_boundary(32768)]
         );
         loop {
@@ -226,21 +228,28 @@ impl Runner<'_> {
                         self.uploads.prepare(cfg, auth, media).await?;
                     }
                     let hint = self.context.hint(self.session, cfg);
-                    let mut system = policy.clone();
+                    // Keep the replayed input append-only. Resizes, budget updates and
+                    // controller decisions apply only to the current inference.
+                    let (prefix, mut system, hint) = if append && !self.uploads.hosted() {
+                        (Some(policy.as_str()), format!("{width}{hint}"), "")
+                    } else {
+                        (None, policy.clone(), hint.as_str())
+                    };
                     if !extra.is_empty() {
                         system.push('\n');
                         system.push_str(&extra);
                     }
                     if cfg.wire == Wire::Messages {
                         system.push('\n');
-                        system.push_str(&hint);
+                        system.push_str(hint);
                     }
                     let history = self.session.history();
                     let req = Request {
                         cfg,
                         auth,
+                        prefix,
                         system: &system,
-                        hint: &hint,
+                        hint,
                         history: &history,
                         uploads: &self.uploads,
                     };
