@@ -1,4 +1,6 @@
 mod card;
+mod grid;
+mod inline;
 mod stream;
 pub use stream::{Stream, markdown};
 pub mod kitty;
@@ -109,34 +111,6 @@ pub fn wrap(text: &str, width: usize) -> Vec<String> {
         rows.push(row);
     }
     rows
-}
-
-fn inline(text: &str) -> String {
-    let mut s = String::new();
-    for (i, part) in text.split('`').enumerate() {
-        if i % 2 == 1 {
-            s += SKY;
-            s += part;
-            s += CLEAR;
-            continue;
-        }
-        let mut segments = part.split("**").peekable();
-        if let Some(first) = segments.next() {
-            s += first;
-        }
-        while let Some(bold) = segments.next() {
-            if let Some(rest) = segments.next() {
-                s += BOLD;
-                s += bold;
-                s += CLEAR;
-                s += rest;
-            } else {
-                s += "**";
-                s += bold;
-            }
-        }
-    }
-    s
 }
 
 #[cfg(test)]

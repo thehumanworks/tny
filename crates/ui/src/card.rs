@@ -216,23 +216,22 @@ fn render_card(
                 )
             ));
         }
-        let columns = c.table.iter().map(|r| r.len()).max().unwrap_or(0);
-        if let Some(max) = (inner + 2).checked_div(columns) {
-            for (i, row) in c.table.iter().enumerate() {
-                let data: Vec<_> = row.iter().map(|s| s.label(None)).collect();
-                let cells = if max < 6 {
-                    clip(&data.join(" · "), inner)
-                } else {
-                    data.iter()
-                        .map(|s| pad(s, max - 2))
-                        .collect::<Vec<_>>()
-                        .join("  ")
-                };
-                line(format!("{}{cells}", if i == 0 { SKY } else { INK }));
+        if !c.table.is_empty() {
+            let table = c
+                .table
+                .iter()
+                .map(|row| {
+                    row.iter()
+                        .map(|s| inline::Text::parse(&s.label(None)))
+                        .collect()
+                })
+                .collect();
+            for row in grid::Grid::card(table, inner) {
+                line(row);
             }
         }
         if !c.text.is_empty() {
-            for row in wrap(&c.text, inner) {
+            for row in markdown(&c.text, inner) {
                 line(row);
             }
         }

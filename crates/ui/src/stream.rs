@@ -1,16 +1,99 @@
-use super::*;
-use unicode_width::UnicodeWidthStr;
+use super::{grid::Grid, inline::Text, *};
 
 #[derive(Default)]
 struct Markdown {
-    code: Option<String>,
-    continuation: Option<(&'static str, &'static str)>,
+    code: Option<(String, String)>,
+    continuation: Option<Prefix>,
+    table: Option<Grid>,
+}
+
+#[derive(Default)]
+struct Prefix {
+    first: String,
+    rest: String,
+    base: &'static str,
+}
+
+fn block(line: &str, width: usize) -> (Prefix, &str) {
+    let line = line.strip_suffix("  ").unwrap_or(line);
+    let start = line.trim_start_matches(' ');
+    let indent = line.len() - start.len();
+    let indent = " ".repeat(indent.min(width.saturating_sub(6)));
+    let bullet = |marker: &str, color| {
+        let rest = " ".repeat(indent.len() + marker.width() + 1);
+        Prefix {
+            first: format!("{indent}{color}{marker} {CLEAR}"),
+            rest,
+            base: "",
+        }
+    };
+    if let Some(t) = start
+        .strip_prefix("- ")
+        .or_else(|| start.strip_prefix("* "))
+        .or_else(|| start.strip_prefix("+ "))
+    {
+        if let Some(t) = t.strip_prefix("[ ] ") {
+            return (bullet("☐", SKY), t);
+        }
+        if let Some(t) = t.strip_prefix("[x] ").or_else(|| t.strip_prefix("[X] ")) {
+            return (bullet("☑", MINT), t);
+        }
+        return (bullet("•", MINT), t);
+    }
+    let number = start.bytes().take_while(u8::is_ascii_digit).count();
+    if (1..=9).contains(&number)
+        && number + indent.len() + 4 <= width
+        && let Some(t) = start[number..]
+            .strip_prefix(". ")
+            .or_else(|| start[number..].strip_prefix(") "))
+    {
+        return (bullet(&start[..number + 1], MINT), t);
+    }
+    if start.starts_with('>') && (start.len() == 1 || start.starts_with("> ")) {
+        let bar = format!("{indent}{FAINT}▎ {CLEAR}");
+        return (
+            Prefix {
+                first: bar.clone(),
+                rest: bar,
+                base: SOFT,
+            },
+            start[1..].trim_start(),
+        );
+    }
+    let heading = start.trim_start_matches('#');
+    if (1..=6).contains(&(start.len() - heading.len())) && heading.starts_with(' ') {
+        return (
+            Prefix {
+                first: " ".into(),
+                rest: " ".into(),
+                base: LILAC,
+            },
+            heading.trim(),
+        );
+    }
+    (Prefix::default(), line)
+}
+
+fn fence(line: &str) -> Option<(&str, &str)> {
+    let s = line.trim_start();
+    let c = s.chars().next()?;
+    if !matches!(c, '\x60' | '~') {
+        return None;
+    }
+    let rest = s.trim_start_matches(c);
+    let n = s.len() - rest.len();
+    (n >= 3).then(|| (&s[..n], rest.trim()))
+}
+
+fn rule(line: &str) -> bool {
+    let line = line.trim();
+    let Some(c @ ('-' | '*' | '_')) = line.chars().next() else {
+        return false;
+    };
+    line.chars().all(|v| v == c || v == ' ') && line.matches(c).count() >= 3
 }
 
 impl Markdown {
-    // Only the final word and grapheme can still change the preceding wrap.
-    // Keep the last two rows editable. Consume text, not a row number, so the
-    // rest of the line can be laid out at a different width after a resize.
     fn line(
         &mut self,
         line: &str,
@@ -19,80 +102,97 @@ impl Markdown {
         out: &mut Vec<String>,
         live: &mut Vec<String>,
     ) -> String {
-        if self.continuation.is_none()
-            && let Some(lang) = line.trim_start().strip_prefix("```")
-        {
-            let label = clip(lang.trim(), width.saturating_sub(4));
-            let row = if self.code.is_none() {
-                format!("{FAINT}╭─ {SOFT}{label}{CLEAR}")
-            } else {
-                format!("{FAINT}╰──{CLEAR}")
-            };
+        let mut emit = |rows: Vec<String>| {
             if finished {
-                if self.code.take().is_none() {
-                    self.code = Some(label);
-                }
-                out.push(row);
+                out.extend(rows);
+                String::new()
             } else {
-                live.push(row);
+                live.extend(rows);
+                line.into()
             }
-            return if finished { String::new() } else { line.into() };
+        };
+        if self.continuation.is_none() {
+            if let Some((marker, lang)) = fence(line) {
+                if let Some((open, _)) = &self.code {
+                    if marker.starts_with(open) && lang.is_empty() {
+                        if finished {
+                            self.code = None;
+                        }
+                        return emit(vec![format!("{FAINT}╰──{CLEAR}")]);
+                    }
+                } else {
+                    let label = clip(lang, width.saturating_sub(4));
+                    if finished {
+                        self.code = Some((marker.into(), label.clone()));
+                    }
+                    return emit(vec![format!("{FAINT}╭─ {SOFT}{label}{CLEAR}")]);
+                }
+            }
+            if self.code.is_none() && rule(line) {
+                return emit(vec![format!("{FAINT}{}{CLEAR}", "─".repeat(width))]);
+            }
         }
-        let first = self.continuation.is_none();
-        let (prefix, color, content) = if let Some((prefix, color)) = self.continuation {
-            (prefix, color, line)
-        } else if let Some(lang) = &self.code {
-            let color = match (lang.as_str(), line.chars().next()) {
+
+        let continuing = self.continuation.is_some();
+        let (prefix, content) = if let Some(prefix) = self.continuation.take() {
+            (prefix, line)
+        } else if let Some((_, lang)) = &self.code {
+            let base = match (lang.as_str(), line.chars().next()) {
                 ("diff", Some('+')) => MINT,
                 ("diff", Some('-')) => ROSE,
                 _ => INK,
             };
-            ("│ ", color, line)
-        } else if let Some(t) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
-            ("• ", MINT, t)
-        } else if let Some(t) = line.strip_prefix("> ") {
-            ("▎ ", SOFT, t)
-        } else if line.starts_with('#') && line.trim_start_matches('#').starts_with(' ') {
-            (" ", LILAC, line.trim_start_matches('#').trim_start())
+            let marker = format!("{FAINT}│ {CLEAR}");
+            (
+                Prefix {
+                    first: marker.clone(),
+                    rest: marker,
+                    base,
+                },
+                line,
+            )
         } else {
-            ("", "", line)
+            block(line, width)
         };
-        let rows = wrap(content, width.saturating_sub(prefix.width()));
+        let available = width.saturating_sub(cells(&prefix.first));
+        let body = content.replace('\t', "    ");
+        let rich =
+            self.code.is_none() && body.contains(['*', '_', '~', '[', '<', '&', '\x60', '\\']);
+        let text = if rich {
+            Text::parse(&body)
+        } else {
+            Text::literal(&body)
+        };
+        let mut rows = text.rows(available, prefix.base);
+        // A closing delimiter can still change the width of a styled line.
+        // Plain paragraphs and code only need the final word and cluster.
         let stable = if finished {
             rows.len()
+        } else if rich || self.code.is_none() && line.contains('|') {
+            0
         } else {
             rows.len().saturating_sub(2)
         };
         let mut tail = String::new();
-        for (i, row) in rows.into_iter().enumerate() {
-            if i >= stable {
-                tail += &row;
-            }
-            let marker = if (first && i == 0) || self.code.is_some() {
-                prefix.to_string()
-            } else {
-                " ".repeat(prefix.width())
-            };
-            let body = if self.code.is_some() {
-                row
-            } else {
-                inline(&row)
-            };
-            let dest = if i < stable { &mut *out } else { &mut *live };
-            if marker.is_empty() {
-                dest.push(body);
-            } else if color == MINT && self.code.is_none() {
-                dest.push(format!("{MINT}{marker}{CLEAR}{body}"));
-            } else {
-                dest.push(format!("{FAINT}{marker}{color}{body}{CLEAR}"));
-            }
+        if !finished && stable != 0 {
+            tail = wrap(&body, available)[stable..].concat();
         }
-        if finished {
-            self.continuation = None;
-        } else if stable != 0 {
-            self.continuation = Some((prefix, color));
-        } else {
-            return line.into();
+        for (i, row) in rows.iter_mut().enumerate() {
+            row.insert_str(0, if i == 0 { &prefix.first } else { &prefix.rest });
+        }
+        live.extend(rows.drain(stable..));
+        out.extend(rows);
+        if !finished {
+            if stable == 0 {
+                if continuing {
+                    self.continuation = Some(prefix);
+                }
+                return line.to_owned();
+            }
+            self.continuation = Some(Prefix {
+                first: prefix.rest.clone(),
+                ..prefix
+            });
         }
         tail
     }
@@ -100,11 +200,7 @@ impl Markdown {
 
 pub fn markdown(text: &str, width: usize) -> Vec<String> {
     let mut md = Markdown::default();
-    let mut out = vec![];
-    for line in text.lines() {
-        md.line(line, width, true, &mut out, &mut Vec::new());
-    }
-    out
+    md.render(text, width.clamp(8, 4096), true, false).0
 }
 
 #[derive(Default)]
@@ -136,19 +232,32 @@ impl Stream {
             if let Some(suffix) = answer.strip_prefix(&stream.source) {
                 stream.push(suffix);
             } else {
-                let mut canvas = Canvas::default();
-                canvas.update(answer, true);
-                return canvas.render(width);
+                stream = Self::default();
+                stream.push(answer);
             }
         }
         stream.render(width, true).0
     }
 
     fn render(&mut self, width: usize, done: bool) -> (Vec<String>, Vec<String>) {
-        let width = width.clamp(12, 4096);
         self.pending.push_str(&self.source[self.received..]);
         self.received = self.source.len();
-        let mut rest = self.pending.as_str();
+        let (out, live, tail) = self
+            .md
+            .render(&self.pending, width.clamp(12, 4096), done, true);
+        self.pending = tail;
+        (out, live)
+    }
+}
+
+impl Markdown {
+    fn render(
+        &mut self,
+        mut rest: &str,
+        width: usize,
+        done: bool,
+        cards: bool,
+    ) -> (Vec<String>, Vec<String>, String) {
         let mut out = vec![];
         let mut live = vec![];
         let mut tail = String::new();
@@ -156,13 +265,64 @@ impl Stream {
             let (line, after) = rest
                 .split_once('\n')
                 .map_or((rest, None), |(s, r)| (s, Some(r)));
-            if self.md.continuation.is_none() && matches!(line.trim(), "~~~tny-ui" | "```tny-ui") {
-                // Same-id updates inside a live card replace the preceding value.
-                let mut end = line.len() + usize::from(after.is_some());
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            let complete = after.is_some() || done;
+            let plain = self.code.is_none() && self.continuation.is_none();
+            if let Some(grid) = &mut self.table {
+                if line.contains('|') && fence(line).is_none() {
+                    grid.resize(width);
+                    if let Some(next) = after {
+                        out.extend(grid.body(line));
+                        rest = next;
+                        continue;
+                    }
+                    if done {
+                        out.extend(grid.body(line));
+                    } else {
+                        live.extend(grid.body(line));
+                        tail = rest.into();
+                    }
+                    break;
+                }
+                if complete {
+                    self.table = None;
+                }
+            }
+            if plain
+                && line.contains('|')
+                && let Some(next) = after
+            {
+                let (rule, body) = next
+                    .split_once('\n')
+                    .map_or((next, None), |(s, r)| (s, Some(r)));
+                if !done
+                    && body.is_none()
+                    && rule
+                        .chars()
+                        .all(|c| c.is_whitespace() || matches!(c, '-' | ':' | '|'))
+                {
+                    if let Some(grid) = Grid::markdown(line, rule, width) {
+                        live.extend(grid.header());
+                    } else {
+                        self.line(line, width, true, &mut live, &mut vec![]);
+                    }
+                    tail = rest.into();
+                    break;
+                }
+                if let Some(grid) = Grid::markdown(line, rule, width) {
+                    out.extend(grid.header());
+                    self.table = Some(grid);
+                    rest = body.unwrap_or_default();
+                    continue;
+                }
+            }
+            if plain && cards && matches!(line.trim(), "~~~tny-ui" | "\x60\x60\x60tny-ui") {
+                let marker = &line.trim()[..3];
+                let mut end = rest.len() - after.unwrap_or_default().len();
                 let mut closed = false;
                 for row in rest[end..].split_inclusive('\n') {
                     end += row.len();
-                    if matches!(row.trim(), "~~~" | "```") && (done || row.ends_with('\n')) {
+                    if row.trim() == marker && (done || row.ends_with('\n')) {
                         closed = true;
                         break;
                     }
@@ -175,18 +335,10 @@ impl Stream {
                     break;
                 }
                 out.extend(canvas.render(width));
-                self.md = Markdown::default();
                 rest = &rest[end..];
                 continue;
             }
-            let complete = after.is_some() || done;
-            let pending = self.md.line(
-                line.strip_suffix('\r').unwrap_or(line),
-                width,
-                complete,
-                &mut out,
-                &mut live,
-            );
+            let pending = self.line(line, width, complete, &mut out, &mut live);
             let Some(next) = after else {
                 if !complete {
                     tail = pending;
@@ -195,8 +347,7 @@ impl Stream {
             };
             rest = next;
         }
-        self.pending = tail;
-        (out, live)
+        (out, live, tail)
     }
 }
 
