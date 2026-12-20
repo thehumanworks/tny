@@ -32,6 +32,7 @@ pub type Notify = Arc<dyn Fn(Notice) + Send + Sync>;
 
 pub struct Prompt {
     pub text: String,
+    pub columns: Option<usize>,
     media: Vec<Media>,
     auth: Result<Credentials>,
 }
@@ -41,6 +42,7 @@ impl Prompt {
         // Pin the registration before queueing work. Tokens can still refresh.
         Self {
             text,
+            columns: None,
             media,
             auth: cfg.credentials(),
         }
@@ -176,11 +178,14 @@ impl Runner<'_> {
         })?;
         let instructions = cfg.workspace().instructions().await?;
         let place = cfg.workspace().label();
+        let ui = prompt.columns.map_or_else(String::new, |n| {
+            format!("Display width {n} columns. {}", tny_ui::GUIDE)
+        });
         let policy = format!(
             "{}\nSession {} · {place}\n{}\n{}",
             control::GUIDE,
             self.session.id(),
-            tny_ui::GUIDE,
+            ui,
             &instructions[..instructions.floor_char_boundary(32768)]
         );
         loop {

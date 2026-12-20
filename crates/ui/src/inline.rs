@@ -95,6 +95,10 @@ impl Text {
         }
     }
 
+    pub fn plain(&self) -> &str {
+        &self.plain
+    }
+
     pub fn width(&self) -> usize {
         self.plain
             .lines()

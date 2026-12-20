@@ -101,7 +101,19 @@ impl Grid {
         if space < n * 6 {
             return;
         }
-        let natural: Vec<_> = self.headers.iter().map(Text::width).collect();
+        self.fit(&[]);
+    }
+
+    fn fit(&mut self, rows: &[Vec<Text>]) {
+        let n = self.headers.len();
+        let space = self.width - (n - 1) * 3;
+        let mut natural: Vec<_> = self.headers.iter().map(Text::width).collect();
+        for row in rows {
+            for (size, cell) in natural.iter_mut().zip(row) {
+                *size = (*size).max(cell.width());
+            }
+        }
+        self.widths.clear();
         let mut left = space;
         // Start balanced. Let wide headers take spare space from short ones.
         for i in 0..n {
@@ -158,7 +170,31 @@ impl Grid {
             .widths
             .iter()
             .enumerate()
-            .map(|(i, &w)| row.get(i).map_or_else(Vec::new, |cell| cell.rows(w, base)))
+            .map(|(i, &w)| {
+                row.get(i).map_or_else(Vec::new, |cell| {
+                    let mut spans = cell.rows(w, base);
+                    // Percentages already supply a scale. Preserve the exact label
+                    // and never infer a scale for bare numbers, years or identifiers.
+                    if !header
+                        && w >= 14
+                        && spans.len() == 1
+                        && cell.width() <= 7
+                        && let Some(p) = cell
+                            .plain()
+                            .strip_suffix('%')
+                            .and_then(|s| s.trim().parse::<f64>().ok())
+                        && (0.0..=100.0).contains(&p)
+                    {
+                        spans[0] = format!(
+                            "{}{}{}",
+                            card::bar(p / 100., w - 8),
+                            " ".repeat(8 - cell.width()),
+                            spans[0]
+                        );
+                    }
+                    spans
+                })
+            })
             .collect::<Vec<_>>();
         let height = columns.iter().map(Vec::len).max().unwrap_or(0);
         for y in 0..height {
@@ -190,7 +226,10 @@ impl Grid {
         }
         let mut headers = table.remove(0);
         headers.resize_with(n, Text::default);
-        let grid = Self::new(headers, vec![Alignment::None; n], width);
+        let mut grid = Self::new(headers, vec![Alignment::None; n], width);
+        if !grid.widths.is_empty() {
+            grid.fit(&table);
+        }
         let mut rows = grid.header();
         for row in table {
             rows.extend(grid.row(&row, false));
@@ -237,6 +276,19 @@ mod tests {
             assert_eq!(written, markdown(table, width));
             assert!(s.finish(None, width).is_empty());
         }
+    }
+
+    #[test]
+    fn a_long_bare_first_cell_is_never_committed_as_prose() {
+        let table = "Region | Count\n:--- | ---:\nA very long first cell that has no leading pipe and wraps | 42\n";
+        let mut s = Stream::default();
+        let mut rows = Vec::new();
+        for ch in table.chars() {
+            s.push(&ch.to_string());
+            rows.extend(s.frame(16).0);
+        }
+        rows.extend(s.finish(None, 16));
+        assert_eq!(rows, markdown(table, 16));
     }
 
     #[test]

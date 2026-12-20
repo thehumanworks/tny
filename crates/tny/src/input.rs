@@ -165,6 +165,13 @@ impl Drop for Mode {
         }
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Pointer {
+    Down,
+    Drag,
+    Up,
+}
+
 #[derive(Debug, PartialEq)]
 pub enum Key {
     Text(String),
@@ -182,6 +189,8 @@ pub enum Key {
     PageDown,
     WheelUp,
     WheelDown,
+    Pointer(Pointer, usize, usize),
+    Cursor(usize),
     Left,
     Right,
     Home,
@@ -207,19 +216,39 @@ fn ascii(n: u8) -> Key {
     }
 }
 
+fn coordinate(raw: &str) -> Option<usize> {
+    usize::from(raw.parse::<u16>().ok()?).checked_sub(1)
+}
+
+fn pointer(s: &str) -> Option<Key> {
+    let (args, end) = s.split_at_checked(s.len().checked_sub(1)?)?;
+    let mut fields = args.split(';');
+    let button = fields.next()?.parse::<u16>().ok()?;
+    let x = coordinate(fields.next()?)?;
+    let y = coordinate(fields.next()?)?;
+    if fields.next().is_some() {
+        return None;
+    }
+    Some(match (button, end) {
+        (0, "M") => Key::Pointer(Pointer::Down, x, y),
+        (32, "M") => Key::Pointer(Pointer::Drag, x, y),
+        (0, "m") => Key::Pointer(Pointer::Up, x, y),
+        (_, "M") if button & !28 == 64 => Key::WheelUp,
+        (_, "M") if button & !28 == 65 => Key::WheelDown,
+        _ => return None,
+    })
+}
+
 fn csi(s: &str) -> Key {
     // tmux forwards both legacy xterm keys and CSI-u extended keys.
-    if let Some(mouse) = s.strip_prefix('<').and_then(|s| s.strip_suffix('M')) {
-        return match mouse
-            .split(';')
-            .next()
-            .and_then(|s| s.parse::<u16>().ok())
-            .map(|n| n & !28)
-        {
-            Some(64) => Key::WheelUp,
-            Some(65) => Key::WheelDown,
-            _ => Key::Ignore,
-        };
+    if let Some(mouse) = s.strip_prefix('<') {
+        return pointer(mouse).unwrap_or(Key::Ignore);
+    }
+    if let Some((row, col)) = s.strip_suffix('R').and_then(|s| s.split_once(';'))
+        && coordinate(col).is_some()
+        && let Some(y) = coordinate(row)
+    {
+        return Key::Cursor(y);
     }
     if let Some(args) = s.strip_prefix("27;").and_then(|s| s.strip_suffix('~'))
         && let Some((modifiers, code)) = args.split_once(';')
@@ -391,7 +420,24 @@ fn kitty_modifiers_and_newline() {
     assert_eq!(csi("6~"), Key::PageDown);
     assert_eq!(csi("<64;14;3M"), Key::WheelUp);
     assert_eq!(csi("<65;19;4M"), Key::WheelDown);
-    assert_eq!(csi("<0;19;4m"), Key::Ignore);
+    assert_eq!(csi("<0;19;4M"), Key::Pointer(Pointer::Down, 18, 3));
+    assert_eq!(csi("<32;19;4M"), Key::Pointer(Pointer::Drag, 18, 3));
+    assert_eq!(csi("<0;19;4m"), Key::Pointer(Pointer::Up, 18, 3));
+    assert_eq!(csi("15;2R"), Key::Cursor(14));
+    for invalid in [
+        "<0;0;20M",
+        "<0;1;M",
+        "<0;1;2;3M",
+        "<0;1;2x",
+        "<0;65536;3M",
+        "<1;2;3M",
+        "<2;3;4M",
+        "<4;1;2M",
+        "<35;3;2M",
+        "0;3R",
+    ] {
+        assert_eq!(csi(invalid), Key::Ignore);
+    }
     assert_eq!(csi("27;5;102~"), Key::Ctrl('f'));
     assert_eq!(csi("102:70;5:1u"), Key::Ctrl('f'));
     assert_eq!(csi("102:70;5:3u"), Key::Ignore);

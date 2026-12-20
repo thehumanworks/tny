@@ -6,6 +6,7 @@ import re
 import time
 
 from programmable import BIN, service, terminal
+from terminal import point, tap
 
 
 class Stream:
@@ -303,10 +304,111 @@ def test_reader(full):
     print("ok  tmux paging, follow, wheel and native history with fullscreen =", full)
 
 
+def test_mobile(full):
+    reply = Stream()
+    with (
+        service(reply) as (root, env),
+        terminal(
+            BIN, root, env, *(["--fullscreen"] if full else []), cols=48, rows=42
+        ) as t,
+    ):
+        t.send("show the interface\r")
+        reply.data.put("When you're asking about… | I can present…\n:--")
+        t.expect("I can present…")
+        reply.data.put("|---\nLong-running operations | Progress indicators\n")
+        t.expect("Long-running operations   │ Progress indicators")
+        reply.data.put("Ongoing tasks | Updated UI components\n\n~~~tny-ui\n")
+        card = {
+            "id": "test",
+            "title": "Choose a demo",
+            "slider": {"name": "Jobs", "min": 1, "max": 12, "value": 4},
+            "checks": [["Lint", False], ["Build", False]],
+            "choices": [
+                ["📊 Storage analyzer", "!touch forbidden"],
+                ["🧠 Quiz", "Quiz"],
+            ],
+        }
+        extra = {"id": "extras", "checks": [["Watch", False]]}
+        reply.data.put(json.dumps(card) + "\n" + json.dumps(extra) + "\n~~~\n")
+        t.expect("Storage analyzer")
+        reply.data.put(None)
+        t.expect("ctrl-g card")
+        t.send("keep")
+        view = t.expect("> keep")
+        assert "│ components" in view and "---|" not in view and "tny-ui" not in view
+        assert view.count("Choose a demo") == 1
+        modes = t.tmux(
+            "display-message", "-p", "#{mouse_button_flag} #{mouse_sgr_flag}"
+        )
+        assert modes.strip() == "1 1"
+        # A full press and release must toggle only once. Clicking the
+        # right end of the same line also hits the label.
+        t.send(tap(view, "☐ Lint"))
+        view = t.expect("☑ Lint")
+        assert "> keep Jobs = 4 · Lint" in view
+        t.send(tap(view, "☐ Build", 39))
+        view = t.expect("☑ Build")
+        assert "Lint, Build" in view
+        t.send(tap(view, "☑ Lint"))
+        view = t.expect("☐ Lint")
+        t.send(tap(view, "☑ Build"))
+        view = t.expect("☐ Build")
+        t.send(tap(view, "🧠 Quiz", 8))
+        view = t.expect("● 🧠 Quiz")
+        assert "> keep Quiz (Jobs = 4)" in view
+        t.send(tap(view, "Storage analyzer"))
+        view = t.expect("● 📊 Storage analyzer")
+        assert "> keep !touch forbidden (Jobs = 4)" in view
+        assert "○ 🧠 Quiz" in view and not (root / "forbidden").exists()
+        # A drag remains bound to its slider even when the finger crosses a button.
+        y = next(i + 1 for i, line in enumerate(view.splitlines()) if "‹ 4 ›" in line)
+        t.send(point(y, 45))
+        t.expect("‹ 12 ›")
+        t.send(point(y + 2, 1, 32))
+        t.expect("‹ 1 ›")
+        t.send(point(y + 2, 45, 32) + point(y + 2, 45, release=True))
+        view = t.expect("‹ 12 ›")
+        assert "☐ Build" in view and "Jobs = 12" in view
+        t.send(point(y, 1, 32) + point(y, 2, 2) + point(y + 1, 3, release=True))
+        # Simulate the phone keyboard opening and a rotation.
+        t.size(35, 22)
+        view = t.expect("tap · ctrl-g card")
+        assert "‹ 12 ›" in view and "☐ Lint" in view
+        t.send(tap(view, "🧠 Quiz", 13))
+        view = t.expect("● 🧠 Quiz")
+        assert "> keep Quiz (Jobs = 12)" in view
+        # A second card must update the same draft without losing surrounding edits.
+        t.send(" later")
+        t.expect("(Jobs = 12) later")
+        t.send(tap(view, "☐ Watch"))
+        view = t.expect("☑ Watch")
+        assert "> keep Quiz (Jobs = 12) · Watch" in view and "later" in view
+        t.send(tap(view, "☑ Watch"))
+        view = t.expect("> keep Quiz (Jobs = 12) later")
+        # Dismissing a shortcut restores the original draft and hit geometry.
+        t.send("\x05")
+        t.expect("/effort")
+        t.send(tap(view, "☐ Lint") + "\x1b")
+        view = t.expect("> keep Quiz (Jobs = 12)")
+        assert "☐ Lint" in view
+        t.send("\r")
+        reply.data.put("Thanks\n")
+        reply.data.put(None)
+        t.expect("Thanks")
+        t.expect("@ files")
+        assert t.tmux("display-message", "-p", "#{mouse_button_flag}").strip() == "0"
+        assert not (root / "forbidden").exists()
+    print(
+        "ok  phone-width Markdown, taps, slider capture, replacement drafts, resize, fullscreen =",
+        full,
+    )
+
+
 if __name__ == "__main__":
     test_paragraph()
     test_fullscreen()
     for full in (False, True):
+        test_mobile(full)
         test_live(full)
         test_reader(full)
         test_reflow(full, False)

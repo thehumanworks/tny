@@ -38,7 +38,21 @@ impl App {
                 self.screen.alternate(active);
                 return Ok(());
             }
-            Key::Ignore => return Ok(()),
+            Key::Pointer(event, x, y) => {
+                let a = &mut self.work[self.active];
+                if !self.screen.reading()
+                    && a.confirm.is_none()
+                    && a.draft.is_none()
+                    && a.editor.form.is_none()
+                    && a.editor.menu.kind == Kind::None
+                    && let Some((hit, dragged)) = self.screen.pointer(a.key, event, x, y)
+                    && let Some(text) = a.streaming.card.touch(hit, x, dragged)
+                {
+                    a.editor.reply(&text);
+                }
+                return Ok(());
+            }
+            Key::Ignore | Key::Cursor(_) => return Ok(()),
             _ => {}
         }
         if self
@@ -48,7 +62,7 @@ impl App {
         {
             return Ok(());
         }
-        if self.current().card.focused() {
+        if self.current().streaming.card.focused() {
             let action = match key {
                 Key::Tab | Key::Down => Action::Next,
                 Key::Up | Key::BackTab => Action::Previous,
@@ -58,9 +72,8 @@ impl App {
                 Key::Escape | Key::Ctrl('c' | 'g') => Action::Close,
                 _ => return Ok(()),
             };
-            if let Some(text) = self.current().card.action(action) {
-                self.editor().literal = true;
-                self.editor().insert(&text);
+            if let Some(text) = self.current().streaming.card.action(action) {
+                self.editor().reply(&text);
             }
             return Ok(());
         }
@@ -90,6 +103,9 @@ impl App {
             Key::Ctrl('c') => {
                 if !self.editor().text.is_empty() || self.editor().form.is_some() {
                     self.editor().cancel();
+                    if self.editor().text.is_empty() {
+                        self.current().streaming.card.reset_values();
+                    }
                     self.refresh();
                 } else if self.current().busy() {
                     self.current().stop();
@@ -114,6 +130,9 @@ impl App {
             Key::Enter | Key::Tab => self.accept(key == Key::Enter).await?,
             _ => {
                 if self.editor().key(key) {
+                    if self.editor().text.is_empty() {
+                        self.current().streaming.card.reset_values();
+                    }
                     self.refresh();
                 }
             }
@@ -152,10 +171,13 @@ impl App {
     }
     fn focus_card(&mut self) -> Result<()> {
         ensure!(
-            self.current().card.controls() > 0,
+            self.current().streaming.card.controls() > 0,
             "no interactive card in this answer"
         );
-        self.current().card.focus();
+        self.restore_draft();
+        ensure!(self.editor().form.is_none(), "finish the prompt first");
+        self.editor().key(Key::Escape);
+        self.current().streaming.card.focus();
         Ok(())
     }
 
@@ -281,6 +303,7 @@ impl App {
 
     fn send(&mut self, mut text: String) -> Result<()> {
         let i = self.active;
+        self.archive_card(i);
         self.line(i, format!("\n{MINT}> {}{CLEAR}", clean(&text)));
         let a = self.current();
         a.editor.reset();
@@ -325,6 +348,7 @@ impl App {
     fn close(&mut self) -> Result<()> {
         let i = self.active;
         ensure!(!self.work[i].busy(), "agent busy · /stop before closing");
+        self.archive_card(i);
         if self.work.len() == 1 {
             self.replace_worker(None);
         } else {
@@ -379,6 +403,7 @@ impl App {
         let i = self.active;
         let cfg = self.cfg().clone();
         self.publish(i, State::Clear, "");
+        self.archive_card(i);
         self.work[i] = Worker::new(cfg, session, i + 1);
         self.resume_record();
         self.publish(i, State::Idle, "Ready");
@@ -627,6 +652,7 @@ impl App {
                     return Ok(());
                 }
                 self.publish(i, State::Auth, "Continue with ChatGPT");
+                self.archive_card(i);
                 self.screen.suspend()?;
                 self.mode.take();
                 let device = args.split_whitespace().any(|a| a == "--device");

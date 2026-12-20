@@ -52,7 +52,7 @@ struct Worker {
     failed: bool,
     backlog: VecDeque<String>,
     streaming: Stream,
-    card: Canvas,
+    card_stats: Option<String>,
     voice: Option<oneshot::Sender<()>>,
     return_audio: Option<oneshot::Sender<String>>,
 }
@@ -82,7 +82,7 @@ impl Worker {
             failed: false,
             backlog: VecDeque::new(),
             streaming: Stream::default(),
-            card: Canvas::default(),
+            card_stats: None,
             voice: None,
             return_audio: None,
         }
@@ -254,6 +254,10 @@ pub async fn start(cfg: Config, args: &Args) -> Result<()> {
             byte=app.input.byte(),if !app.exiting=>{
                 if let Some(c)=byte {
                     let key=app.input.decode(c).await?;
+                    if let Key::Cursor(row) = key {
+                        app.screen.position(row);
+                        continue;
+                    }
                     if !matches!(key,Key::Alternate(_)|Key::Ignore|Key::Osc(_)|Key::Graphics|Key::Palette|Key::Focus(_)){app.alert=None;}
                     if let Err(e)=app.key(key).await{app.fail(e);}
                 }else{app.quit();}
@@ -264,6 +268,7 @@ pub async fn start(cfg: Config, args: &Args) -> Result<()> {
     for i in 0..app.work.len() {
         app.publish(i, State::Clear, "");
     }
+    app.archive_card(app.active);
     app.term.clear_resume(&mut app.screen.controls);
     app.screen.suspend()?;
     Ok(())
@@ -378,7 +383,25 @@ impl App {
         }
     }
 
+    fn archive_card(&mut self, i: usize) {
+        let w = self.screen.dims.0;
+        let worker = &mut self.work[i];
+        let mut card = std::mem::take(&mut worker.streaming.card);
+        if card.controls() == 0 {
+            return;
+        }
+        card.action(Action::Close);
+        let mut rows = card.render(w - 1);
+        if let Some(stats) = worker.card_stats.take() {
+            rows.extend(screen::stats(&stats, w));
+        }
+        self.line(i, rows.join("\n"));
+    }
+
     fn start_job(&mut self, i: usize, prompt: Prompt) -> Result<()> {
+        if !self.work[i].busy() {
+            self.archive_card(i);
+        }
         let a = &mut self.work[i];
         if a.busy() {
             a.pending.push_back(prompt);
@@ -398,10 +421,13 @@ impl App {
         a.stop = Some(cancel);
         a.failed = false;
         a.status = "Starting".into();
-        a.card = Canvas::default();
         a.streaming = Stream::default();
         let key = a.key;
         let answer = a.return_audio.take();
+        let mut prompt = prompt;
+        if answer.is_none() {
+            prompt.columns = Some(self.screen.dims.0);
+        }
         let cfg = a.cfg.clone();
         let tx = self.tx.clone();
         self.publish(i, State::Working, "Thinking");
@@ -427,6 +453,12 @@ impl App {
     }
 
     fn report(&mut self, i: usize, notice: Notice) {
+        if matches!(
+            notice,
+            Notice::Thinking | Notice::Running(_) | Notice::Confirm(..)
+        ) {
+            self.archive_card(i);
+        }
         let a = &mut self.work[i];
         match notice {
             Notice::Text(s) => {
@@ -434,13 +466,7 @@ impl App {
             }
             Notice::Message(s) => {
                 let w = self.screen.dims.0 - 1;
-                a.card = Canvas::default();
-                a.card.update(&s, true);
-                let rows = if a.streaming.is_empty() {
-                    a.card.render(w)
-                } else {
-                    a.streaming.finish(Some(&s), w)
-                };
+                let rows = a.streaming.finish(Some(&s), w);
                 if !rows.is_empty() {
                     self.line(i, rows.join("\n"));
                 }
@@ -484,14 +510,12 @@ impl App {
                         self.line(i, rows.join("\n"));
                     }
                 }
-                let mut label = u.line();
-                if label.len() >= self.screen.dims.0
-                    && let Some(i) = label.find(" in ").or_else(|| label.find("tokens n/a"))
-                    && let Some(j) = label[..i].rfind(" · ")
-                {
-                    label.replace_range(j..j + " · ".len(), "\n ");
+                let label = u.line();
+                if self.work[i].streaming.card.controls() > 0 {
+                    self.work[i].card_stats = Some(label);
+                } else {
+                    self.line(i, screen::stats(&label, self.screen.dims.0).join("\n"));
                 }
-                self.line(i, format!(" {SOFT}{label}"));
             }
         }
     }
@@ -506,7 +530,6 @@ impl App {
                 a.confirm = None;
                 a.status.clear();
                 a.stop = None;
-                a.streaming = Stream::default();
                 a.failed = error.is_some();
                 if let Some(e) = error {
                     self.line(i, format!(" {ROSE}tny: {}", clean(&e)));

@@ -196,6 +196,48 @@ def compose(binary, local, remote, env, flags, server, model):
     )
 
 
+def choose(binary, cwd, env, key, model):
+    """The request names the decision, never a presentation format or tool."""
+    from terminal import tap, terminal
+
+    with (
+        provider(key, model) as (auth, server),
+        terminal(
+            binary,
+            cwd,
+            {**env, **auth},
+            "--model",
+            model,
+            "--ephemeral",
+            "--permission-mode",
+            "ask",
+            "--max-steps",
+            "1",
+            cols=48,
+            rows=36,
+        ) as t,
+    ):
+        t.send(
+            "We measured build times of 9 seconds for Linux, 6 for Mac and 13 for Windows. Compare them at a glance and let me pick which to investigate. No tools.\r"
+        )
+        view = t.expect("ctrl-g card", 120)
+        assert (
+            server.calls == 1 and "tny-ui" in server.reply and '"bars"' in server.reply
+        )
+        assert "tny-ui" not in view and view.count("━") > 0 and view.count("○") >= 3
+        label = next(
+            line
+            for line in view.splitlines()
+            if "○" in line and "linux" in line.lower()
+        )
+        t.send(tap(view, label))
+        t.expect("●")
+        assert server.calls == 1 and "linux" in t.screen().split("> ")[-1].lower()
+    print(
+        "ok  live model selected a chart and tappable replies for a comparison at phone width"
+    )
+
+
 def adapt(binary, cwd, env, key, model):
     """Ask a live agent to add a new local behavior, then resume without credentials."""
 
@@ -338,6 +380,7 @@ def main(binary):
             assert token in second["output"], "prior exchange was lost on resume"
             print("ok  resumed without tools and matched both turns' usage to OpenAI")
             compose(binary, local, remote, {**client, **auth}, flags[1:], server, model)
+        choose(binary, local, env, key, model)
         adapt(binary, local, env, key, model)
 
 

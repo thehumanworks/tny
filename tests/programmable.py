@@ -14,7 +14,7 @@ import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from terminal import terminal
+from terminal import tap, terminal
 
 BIN = pathlib.Path(sys.argv[1]).resolve()
 PNG = base64.b64decode(
@@ -818,7 +818,13 @@ def test_cards():
         t.expect("Count  ‹ 2 ›")
         t.expect("ctrl-g card")
         t.send("\x07\x1b[C\t\r")
-        t.expect("!touch forbidden (Count = 3)")
+        view = t.expect("!touch forbidden (Count = 3)")
+        # Toggling off and on via the label must retain the literal boundary.
+        t.send(tap(view, "● Run"))
+        view = t.expect("○ Run")
+        assert "> Count = 3" in view and "!touch" not in view
+        t.send(tap(view, "○ Run"))
+        t.expect("> !touch forbidden (Count = 3)")
         assert len(requests) == 1 and not (root / "forbidden").exists()
         t.send("\r")
         t.expect("received as text")

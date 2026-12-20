@@ -1,8 +1,9 @@
 use super::{
-    App, Key,
+    App, Key, WorkerId,
     editor::{Editor, Kind},
     history::{History, Reader},
 };
+use crate::input::Pointer;
 use std::io::{self, Write};
 use tny_ui::*;
 use unicode_width::UnicodeWidthStr;
@@ -35,13 +36,25 @@ enum Buffer {
 }
 
 #[derive(Default)]
+struct Targets {
+    owner: Option<WorkerId>,
+    hits: Vec<Hit>,
+    drag: Option<(Hit, usize)>,
+    dims: (usize, usize),
+    top: Option<usize>,
+    measuring: usize,
+    pinned: bool,
+}
+
+#[derive(Default)]
 pub struct Screen {
     height: usize,
     above: Vec<usize>,
     column: usize,
     history: History,
     reader: Option<Reader>,
-    mouse: bool,
+    mouse: Option<u16>,
+    targets: Targets,
     pub fullscreen: bool,
     buffer: Buffer,
     output: String,
@@ -122,14 +135,60 @@ impl Screen {
             }
         }
     }
-    fn mouse(&mut self, w: &mut impl Write, enable: bool) -> io::Result<()> {
-        if enable != self.mouse {
-            let mode = if enable { 'h' } else { 'l' };
-            write!(w, "\x1b[?1000{mode}\x1b[?1006{mode}")?;
-            self.mouse = enable;
+    fn mouse(&mut self, w: &mut impl Write, mode: Option<u16>) -> io::Result<()> {
+        if mode != self.mouse {
+            if let Some(old) = self.mouse {
+                write!(w, "\x1b[?{old}l\x1b[?1006l")?;
+            }
+            if let Some(new) = mode {
+                write!(w, "\x1b[?{new}h\x1b[?1006h")?;
+            }
+            self.mouse = mode;
         }
         Ok(())
     }
+
+    pub(super) fn position(&mut self, row: usize) {
+        let t = &mut self.targets;
+        if t.measuring > 0 {
+            t.measuring -= 1;
+            if t.measuring == 0 && !t.pinned && row < self.dims.1 {
+                t.top = Some(row);
+            }
+        }
+    }
+
+    pub(super) fn pointer(
+        &mut self,
+        owner: WorkerId,
+        event: Pointer,
+        x: usize,
+        y: usize,
+    ) -> Option<(Hit, bool)> {
+        let t = &mut self.targets;
+        if t.owner != Some(owner) || t.dims != self.dims || self.dims != size() {
+            t.drag = None;
+            return None;
+        }
+        if event != Pointer::Down {
+            let (hit, last) = t.drag.take()?;
+            if event == Pointer::Drag {
+                t.drag = Some((hit, x));
+            }
+            return (x != last).then_some((hit, true));
+        }
+        t.drag = None;
+        let row = y.checked_sub(t.top?)?;
+        if x == 0 || x >= self.dims.0.saturating_sub(2) {
+            return None;
+        }
+        let hit = *t.hits.iter().find(|h| h.row == row)?;
+        if hit.draggable(x) {
+            t.drag = Some((hit, x));
+        }
+        Some((hit, false))
+    }
+
     fn clear(&self, w: &mut impl Write) -> io::Result<()> {
         if self.height == 0 {
             return Ok(());
@@ -161,7 +220,8 @@ impl Screen {
         let mut w = io::stdout().lock();
         w.write_all(self.controls.as_bytes())?;
         self.controls.clear();
-        self.mouse(&mut w, false)?;
+        self.mouse(&mut w, None)?;
+        self.targets = Targets::default();
         self.clear(&mut w)?;
         write!(w, "\r\x1b[?7h{}{}", CLEAR, self.output)?;
         self.output.clear();
@@ -172,12 +232,14 @@ impl Screen {
         w.flush()
     }
 
-    pub fn draw(
+    fn draw(
         &mut self,
         mut rows: Vec<String>,
         cursor: usize,
         col: usize,
         mut flow: usize,
+        owner: WorkerId,
+        mut hits: Vec<Hit>,
     ) -> io::Result<()> {
         let (width, height) = self.dims;
         let mut cursor = cursor;
@@ -199,7 +261,34 @@ impl Screen {
         write!(w, "\x1b[?2026h\x1b[?25l")?;
         w.write_all(self.controls.as_bytes())?;
         self.controls.clear();
-        self.mouse(&mut w, self.fullscreen || reading)?;
+        hits.retain_mut(|h| {
+            if h.row < cut {
+                return false;
+            }
+            h.row -= cut;
+            true
+        });
+        let pointer = !reading && !hits.is_empty();
+        let mode = if pointer {
+            Some(1002)
+        } else if self.fullscreen || reading {
+            Some(1000)
+        } else {
+            None
+        };
+        self.mouse(&mut w, mode)?;
+        let t = &mut self.targets;
+        if !pointer || t.dims != self.dims || t.owner != Some(owner) || self.fullscreen != t.pinned
+        {
+            t.drag = None;
+            t.top = None;
+        } else if self.height != rows.len() || !self.output.is_empty() {
+            t.top = None;
+        }
+        t.hits = hits;
+        t.dims = self.dims;
+        t.pinned = self.fullscreen;
+        t.owner = pointer.then_some(owner);
         if reading {
             match self.buffer {
                 Buffer::CanSwitch => {
@@ -224,7 +313,7 @@ impl Screen {
         }
         self.started = true;
         let pinned = self.fullscreen && !reading;
-        if pinned {
+        if pinned || pointer {
             // Reserve the rows needed for controls before pinning them below
             // the transcript. Keep the real cursor at the end of committed text
             // between frames so the terminal reflows it together with that text.
@@ -251,7 +340,7 @@ impl Screen {
         self.height = rows.len();
         self.above.clear();
         self.column = 0;
-        if pinned {
+        if pinned || pointer {
             write!(w, "\x1b8")?;
         } else if reading {
             write!(w, "\x1b[H")?;
@@ -266,6 +355,17 @@ impl Screen {
             write!(w, "\r\x1b[{}G\x1b[?25h", self.column + 1)?;
         }
         write!(w, "\x1b[?7h\x1b[?2026l")?;
+        // Inline output can start anywhere beneath the shell. Measure the
+        // top of the live rows after the terminal has made room for them.
+        if pointer {
+            let t = &mut self.targets;
+            if pinned {
+                t.top = Some(height - rows.len());
+            } else if t.top.is_none() {
+                t.measuring += 1;
+                write!(w, "\x1b[6n")?;
+            }
+        }
         let mut out = io::stdout().lock();
         if self.light {
             out.write_all(&palette::on_light(&w))?;
@@ -279,6 +379,20 @@ impl Drop for Screen {
     fn drop(&mut self) {
         let _ = self.suspend();
     }
+}
+
+pub(super) fn stats(label: &str, width: usize) -> Vec<String> {
+    let mut label = label.to_owned();
+    if label.len() >= width
+        && let Some(i) = label.find(" in ").or_else(|| label.find("tokens n/a"))
+        && let Some(j) = label[..i].rfind(" · ")
+    {
+        label.replace_range(j..j + " · ".len(), "\n");
+    }
+    wrap(&label, width - 1)
+        .into_iter()
+        .map(|row| format!(" {SOFT}{row}{CLEAR}"))
+        .collect()
 }
 
 fn menu(e: &Editor, width: usize, height: usize) -> (Vec<String>, String) {
@@ -379,7 +493,9 @@ impl App {
     pub(super) fn draw(&mut self) -> io::Result<()> {
         self.screen.dims = size();
         if self.screen.reading() {
-            return self.screen.draw(Vec::new(), 0, 0, 0);
+            return self
+                .screen
+                .draw(Vec::new(), 0, 0, 0, self.work[self.active].key, vec![]);
         }
         let (w, h) = self.screen.dims;
         let mut rows = vec![];
@@ -402,6 +518,9 @@ impl App {
         let cfg = &self.work[index].cfg;
         let agent = &self.work[index];
         let e = &agent.editor;
+        let card = &agent.streaming.card;
+        let interactive = card.controls() > 0;
+        let mut hits = Vec::new();
         if self.work.len() > 1 && h >= 7 {
             let mut tabs = String::new();
             let mut room = w - 1;
@@ -441,7 +560,12 @@ impl App {
             rows.push(tabs);
         }
         let (options, mut footer) = menu(e, w, h);
-        let (draft, dy, dx) = draft(e, w, self.screen.fullscreen);
+        let showing = interactive
+            && agent.confirm.is_none()
+            && agent.draft.is_none()
+            && e.form.is_none()
+            && e.menu.kind == Kind::None;
+        let (draft, dy, dx) = draft(e, w, self.screen.fullscreen || showing);
         let budget = h.saturating_sub(rows.len() + draft.len() + options.len() + 2);
         if let Some((command, _)) = &agent.confirm
             && agent.draft.is_none()
@@ -452,8 +576,7 @@ impl App {
                 CLEAR
             ));
             footer = "y allow · n deny · ctrl-c stop".into();
-        } else if agent.card.focused() {
-            rows.extend(agent.card.viewport(w - 1, budget.max(1)));
+        } else if card.focused() {
             footer = "↑↓ choose · ←→ adjust · enter draft · esc close".into();
         } else if agent.busy() && e.menu.kind != Kind::Agent {
             let spinner = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"][self.frame % 10];
@@ -476,7 +599,7 @@ impl App {
             );
             rows.push(format!(" {LILAC}{}{CLEAR}", clip(&field, w - 2)));
         }
-        if h >= 7 && options.is_empty() && !agent.busy() && !agent.card.focused() {
+        if h >= 7 && options.is_empty() && !agent.busy() && !card.focused() {
             let badge = if agent.media.is_empty() {
                 String::new()
             } else {
@@ -492,10 +615,29 @@ impl App {
             let rule = "─".repeat(w.saturating_sub(text.width() + 6));
             rows.push(format!(" {FAINT}╭─ {SOFT}{text} {FAINT}{rule}{CLEAR}"));
         }
+        if showing {
+            let mut info = agent
+                .card_stats
+                .as_ref()
+                .filter(|_| !card.focused())
+                .map(|s| stats(s, w))
+                .unwrap_or_default();
+            let room = h.saturating_sub(rows.len() + draft.len() + options.len() + 1);
+            if room < info.len() + 3 {
+                info.clear();
+            }
+            let mut view = card.layout(w - 1, room.saturating_sub(info.len()));
+            hits = view.hits;
+            view.rows.append(&mut info);
+            rows.splice(0..0, view.rows);
+        }
         let room = h.saturating_sub(rows.len() + draft.len() + options.len() + 1);
         let flow = room.min(tail.len());
         let skip = tail.len() - flow;
         rows.splice(0..0, tail.into_iter().skip(skip));
+        for hit in &mut hits {
+            hit.row += flow;
+        }
         let cursor = rows.len() + dy;
         rows.extend(draft);
         rows.extend(options);
@@ -507,12 +649,20 @@ impl App {
             } else {
                 let hint = if self.work.iter().any(|w| w.voice.is_some()) {
                     "◉ live mic · ctrl-r stop"
-                } else if agent.card.controls() > 0 {
-                    "ctrl-g card"
                 } else {
                     "ctrl-r voice"
                 };
-                footer = if self.screen.fullscreen {
+                footer = if showing {
+                    if w >= 72 {
+                        format!(
+                            "tap or drag · ctrl-g card · enter send · @ files · / commands · {hint}"
+                        )
+                    } else if w >= 41 {
+                        "tap to draft · enter send · ctrl-g card".into()
+                    } else {
+                        "tap · ctrl-g card · enter send".into()
+                    }
+                } else if self.screen.fullscreen {
                     format!(
                         "@ files · $ skills · / commands · ctrl-f inline · {hint} · pgup history · ctrl-t agents"
                     )
@@ -524,6 +674,6 @@ impl App {
         let style = if self.alert.is_some() { AMBER } else { SOFT };
         let footer = self.alert.as_deref().unwrap_or(&footer);
         rows.push(format!(" {style}{}{CLEAR}", clip(footer, w - 2)));
-        self.screen.draw(rows, cursor, dx, flow)
+        self.screen.draw(rows, cursor, dx, flow, agent.key, hits)
     }
 }

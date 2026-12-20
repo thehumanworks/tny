@@ -9,6 +9,15 @@ import tempfile
 import time
 
 
+def point(row, col, button=0, release=False):
+    return f"\x1b[<{button};{col};{row}{'m' if release else 'M'}"
+
+
+def tap(view, label, col=3):
+    row = next(i + 1 for i, line in enumerate(view.splitlines()) if label in line)
+    return point(row, col) + point(row, col, release=True)
+
+
 class Terminal:
     def __init__(self, root, cwd, env):
         self.options = {"env": env, "cwd": cwd, "timeout": 10, "text": True}

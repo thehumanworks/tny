@@ -2,16 +2,27 @@
 
 import json
 import os
+import re
 import subprocess
 import time
 
 from programmable import BIN, answer, call, cli, service
+from terminal import tap
 
 
 def fixture(h):
     request = h.body()
     assert h.path == "/v1/responses"
-    if any(item.get("type") == "function_call_output" for item in request["input"]):
+    if any(item.get("content") == "Show controls" for item in request["input"]):
+        card = {
+            "id": "settings",
+            "title": "Settings",
+            "checks": [["Lint", False]],
+            "slider": {"name": "Jobs", "min": 1, "max": 10, "value": 2},
+            "choices": [["Inspect", "/inspect"]],
+        }
+        answer(h, "~~~tny-ui\n" + json.dumps(card) + "\n~~~")
+    elif any(item.get("type") == "function_call_output" for item in request["input"]):
         answer(h, "Task finished")
     else:
         call(h, "printf 'verified'")
@@ -173,6 +184,49 @@ with service(fixture) as (root, env):
         screen("> preserve this draft")
         print(
             "ok  Rex extension, scope, draft restoration, permission, activity and trusted resume"
+        )
+
+        # Rex capture trims blank lines. Keep them when calculating touch coordinates.
+        def term(name, *args):
+            return json.loads(do("com.superlogical.terminal." + name, *args))
+
+        def frame():
+            vt = term("format", "format=vt")["content"]
+            return "\n".join(re.sub(r"\x1b\[[0-9;:]*m", "", vt).split("\r\n")[-height:])
+
+        def visible(text):
+            return wait_for(frame, lambda view: text in view)
+
+        def tap_label(label, col=3):
+            term("write", "data=" + tap(visible(label), label, col))
+
+        def modes():
+            return {m["number"] for m in term("modes")["modes"] if m["set"]}
+
+        height = 38
+        term("resize", "columns=48", f"rows={height}")
+        term("write", "data=\x15Show controls\r")
+        visible("ctrl-g card")
+        assert {1002, 1006} <= modes()
+        tap_label("☐ Lint")
+        visible("☑ Lint")
+        tap_label("‹ 2 ›", 45)
+        visible("> Jobs = 10 · Lint")
+        do("tny_f")
+        height = 20
+        term("resize", "columns=35", f"rows={height}")
+        visible("tap · ctrl-g card")
+        tap_label("○ Inspect", 12)
+        visible("> /inspect (Jobs = 10 · Lint)")
+        do("tny_g")
+        visible("↑↓ choose")
+        send("up", "up", "left", "enter")
+        visible("‹ 9 ›")
+        term("write", "data=\x15/new\r")
+        visible("New conversation")
+        assert not modes().intersection({1000, 1002, 1006})
+        print(
+            "ok  Rex button events, phone resize, live controls, keyboard and pointer release"
         )
     finally:
         rex("server", "stop")

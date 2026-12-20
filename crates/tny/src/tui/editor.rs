@@ -4,6 +4,7 @@ use crate::{
     input::Key,
     provider::Model,
 };
+use std::ops::Range;
 use tny_kernel::journal::Info;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -75,6 +76,7 @@ pub struct Editor {
     pub menu: Menu,
     pub queued: Option<bool>,
     pub hidden: bool,
+    card_reply: Option<(Range<usize>, bool)>,
     history: Vec<String>,
     position: Option<usize>,
     draft: String,
@@ -82,6 +84,7 @@ pub struct Editor {
 
 impl Editor {
     pub fn set(&mut self, text: impl Into<String>) {
+        self.card_reply = None;
         self.text = text.into();
         self.at = self.text.len();
         self.hidden = false;
@@ -113,18 +116,66 @@ impl Editor {
             self.history.push(self.text.clone());
         }
     }
+    // Keep a mark on the generated portion. Edits on either side move the
+    // mark, while editing the generated text makes it the user's own.
+    fn replace(&mut self, range: Range<usize>, text: &str) {
+        if let Some((mark, _)) = &mut self.card_reply {
+            if range.end <= mark.start {
+                mark.start = mark.start - range.len() + text.len();
+                mark.end = mark.end - range.len() + text.len();
+            } else if range.start < mark.end {
+                self.card_reply = None;
+            }
+        }
+        self.at = range.start + text.len();
+        self.text.replace_range(range, text);
+    }
+
+    pub fn reply(&mut self, value: &str) {
+        let (old, literal) = self
+            .card_reply
+            .clone()
+            .unwrap_or((self.at..self.at, self.literal));
+        let start = old.start;
+        let cursor = self.at;
+        let before = &self.text[..start];
+        let after = &self.text[old.end..];
+        let mut text = String::new();
+        if !value.is_empty() {
+            if !before.is_empty() && !before.ends_with(char::is_whitespace) {
+                text.push(' ');
+            }
+            text.push_str(value);
+            if !after.is_empty() && !after.starts_with(char::is_whitespace) {
+                text.push(' ');
+            }
+        }
+        if self.text.len() - old.len() + text.len() > 4 << 20 {
+            return;
+        }
+        self.replace(old.clone(), &text);
+        self.card_reply = (!text.is_empty()).then_some((start..self.at, literal));
+        if cursor > old.end {
+            self.at += cursor - old.end;
+        } else if cursor < start {
+            self.at = cursor;
+        }
+        self.literal = literal || !text.is_empty();
+        self.menu = Menu::default();
+        self.hidden = true;
+        self.queued = None;
+    }
+
     pub fn insert(&mut self, s: &str) {
         if self.text.len() + s.len() > 4 << 20 {
             return;
         }
-        self.text.insert_str(self.at, s);
-        self.at += s.len();
+        self.replace(self.at..self.at, s);
         self.hidden = false;
         self.queued = None;
     }
     pub fn replace_token(&mut self, s: &str) {
-        self.text.replace_range(self.menu.begin..self.at, s);
-        self.at = self.menu.begin + s.len();
+        self.replace(self.menu.begin..self.at, s);
         self.hidden = true;
         self.menu = Menu::default();
         self.queued = None;
@@ -152,12 +203,10 @@ impl Editor {
             Key::Left => self.at = prev(),
             Key::Right => self.at = next(),
             Key::Delete => {
-                self.text.replace_range(self.at..next(), "");
+                self.replace(self.at..next(), "");
             }
             Key::Backspace => {
-                let i = prev();
-                self.text.replace_range(i..self.at, "");
-                self.at = i;
+                self.replace(prev()..self.at, "");
             }
             Key::Home | Key::Ctrl('a') => self.at = 0,
             Key::End => self.at = self.text.len(),
@@ -166,10 +215,9 @@ impl Editor {
                     .trim_end()
                     .rfind(char::is_whitespace)
                     .map_or(0, |i| i + self.text[i..].chars().next().unwrap().len_utf8());
-                self.text.replace_range(start..self.at, "");
-                self.at = start;
+                self.replace(start..self.at, "");
             }
-            Key::Ctrl('k') => self.text.truncate(self.at),
+            Key::Ctrl('k') => self.replace(self.at..self.text.len(), ""),
             Key::Ctrl('u') => self.reset(),
             Key::Up | Key::Down | Key::BackTab => {
                 let back = k != Key::Down;

@@ -5,6 +5,7 @@ struct Markdown {
     code: Option<(String, String)>,
     continuation: Option<Prefix>,
     table: Option<Grid>,
+    tasks: bool,
 }
 
 #[derive(Default)]
@@ -12,6 +13,21 @@ struct Prefix {
     first: String,
     rest: String,
     base: &'static str,
+}
+
+fn item(line: &str) -> Option<&str> {
+    line.strip_prefix("- ")
+        .or_else(|| line.strip_prefix("* "))
+        .or_else(|| line.strip_prefix("+ "))
+}
+
+fn task(line: &str) -> Option<(&str, bool)> {
+    if let Some(rest) = line.strip_prefix("[ ] ") {
+        return Some((rest, false));
+    }
+    line.strip_prefix("[x] ")
+        .or_else(|| line.strip_prefix("[X] "))
+        .map(|s| (s, true))
 }
 
 fn block(line: &str, width: usize) -> (Prefix, &str) {
@@ -27,16 +43,16 @@ fn block(line: &str, width: usize) -> (Prefix, &str) {
             base: "",
         }
     };
-    if let Some(t) = start
-        .strip_prefix("- ")
-        .or_else(|| start.strip_prefix("* "))
-        .or_else(|| start.strip_prefix("+ "))
-    {
-        if let Some(t) = t.strip_prefix("[ ] ") {
-            return (bullet("☐", SKY), t);
-        }
-        if let Some(t) = t.strip_prefix("[x] ").or_else(|| t.strip_prefix("[X] ")) {
-            return (bullet("☑", MINT), t);
+    if let Some(t) = item(start) {
+        if let Some((label, checked)) = task(t) {
+            return (
+                if checked {
+                    bullet("☑", MINT)
+                } else {
+                    bullet("☐", SKY)
+                },
+                label,
+            );
         }
         return (bullet("•", MINT), t);
     }
@@ -74,7 +90,7 @@ fn block(line: &str, width: usize) -> (Prefix, &str) {
     (Prefix::default(), line)
 }
 
-fn fence(line: &str) -> Option<(&str, &str)> {
+pub(crate) fn fence(line: &str) -> Option<(&str, &str)> {
     let s = line.trim_start();
     let c = s.chars().next()?;
     if !matches!(c, '\x60' | '~') {
@@ -156,26 +172,30 @@ impl Markdown {
         };
         let available = width.saturating_sub(cells(&prefix.first));
         let body = content.replace('\t', "    ");
-        let rich =
-            self.code.is_none() && body.contains(['*', '_', '~', '[', '<', '&', '\x60', '\\']);
-        let text = if rich {
+        let text = if self.code.is_none() {
             Text::parse(&body)
         } else {
             Text::literal(&body)
         };
         let mut rows = text.rows(available, prefix.base);
-        // A closing delimiter can still change the width of a styled line.
-        // Plain paragraphs and code only need the final word and cluster.
-        let stable = if finished {
-            rows.len()
-        } else if rich || self.code.is_none() && line.contains('|') {
-            0
-        } else {
-            rows.len().saturating_sub(2)
-        };
+        let mut stable = rows.len();
         let mut tail = String::new();
-        if !finished && stable != 0 {
-            tail = wrap(&body, available)[stable..].concat();
+        if !finished {
+            // The last word or grapheme can still move by one line. Split a
+            // styled paragraph only where the suffix is still source text.
+            stable = rows.len().saturating_sub(2);
+            if stable != 0 {
+                tail = wrap(text.plain(), available)[stable..].concat();
+                if self.code.is_none()
+                    && (item(line.trim_start()).and_then(task).is_some()
+                        || !body.ends_with(&tail)
+                        || text.plain().contains(['*', '~', '[', '\x60', '|'])
+                        || text.plain().contains(" _")
+                        || text.plain().starts_with('_'))
+                {
+                    stable = 0;
+                }
+            }
         }
         for (i, row) in rows.iter_mut().enumerate() {
             row.insert_str(0, if i == 0 { &prefix.first } else { &prefix.rest });
@@ -200,11 +220,12 @@ impl Markdown {
 
 pub fn markdown(text: &str, width: usize) -> Vec<String> {
     let mut md = Markdown::default();
-    md.render(text, width.clamp(8, 4096), true, false).0
+    md.render(text, width.clamp(8, 4096), true, None).0
 }
 
 #[derive(Default)]
 pub struct Stream {
+    pub card: Canvas,
     md: Markdown,
     pending: String,
     source: String,
@@ -236,15 +257,20 @@ impl Stream {
                 stream.push(answer);
             }
         }
-        stream.render(width, true).0
+        let rows = stream.render(width, true).0;
+        self.card = stream.card;
+        rows
     }
 
     fn render(&mut self, width: usize, done: bool) -> (Vec<String>, Vec<String>) {
         self.pending.push_str(&self.source[self.received..]);
         self.received = self.source.len();
-        let (out, live, tail) = self
-            .md
-            .render(&self.pending, width.clamp(12, 4096), done, true);
+        let (out, live, tail) = self.md.render(
+            &self.pending,
+            width.clamp(12, 4096),
+            done,
+            Some(&mut self.card),
+        );
         self.pending = tail;
         (out, live)
     }
@@ -256,7 +282,7 @@ impl Markdown {
         mut rest: &str,
         width: usize,
         done: bool,
-        cards: bool,
+        mut cards: Option<&mut Canvas>,
     ) -> (Vec<String>, Vec<String>, String) {
         let mut out = vec![];
         let mut live = vec![];
@@ -269,7 +295,9 @@ impl Markdown {
             let complete = after.is_some() || done;
             let plain = self.code.is_none() && self.continuation.is_none();
             if let Some(grid) = &mut self.table {
-                if line.contains('|') && fence(line).is_none() {
+                // A bare first column may span many lines before its first
+                // delimiter arrives. Keep it in the grid until the row ends.
+                if (line.contains('|') || !complete) && fence(line).is_none() {
                     grid.resize(width);
                     if let Some(next) = after {
                         out.extend(grid.body(line));
@@ -316,19 +344,37 @@ impl Markdown {
                     continue;
                 }
             }
-            if plain && cards && matches!(line.trim(), "~~~tny-ui" | "\x60\x60\x60tny-ui") {
-                let marker = &line.trim()[..3];
+            if complete {
+                let append = std::mem::take(&mut self.tasks);
+                if plain
+                    && let Some(active) = cards.as_deref_mut()
+                    && let Some((label, checked)) = item(line.trim_start()).and_then(task)
+                    && active.task(label, checked, append)
+                {
+                    self.tasks = true;
+                    rest = after.unwrap_or_default();
+                    continue;
+                }
+            }
+            if plain
+                && let Some(active) = cards.as_deref_mut()
+                && let Some((marker, "tny-ui")) = fence(line)
+            {
                 let mut end = rest.len() - after.unwrap_or_default().len();
                 let mut closed = false;
                 for row in rest[end..].split_inclusive('\n') {
                     end += row.len();
-                    if row.trim() == marker && (done || row.ends_with('\n')) {
+                    if let Some((close, "")) = fence(row)
+                        && close.starts_with(marker)
+                        && (done || row.ends_with('\n'))
+                    {
                         closed = true;
                         break;
                     }
                 }
                 let mut canvas = Canvas::default();
                 canvas.update(&rest[..end], done || closed);
+                canvas.take_controls(active);
                 if !done && !closed {
                     live = canvas.render(width);
                     tail = rest.into();
@@ -401,4 +447,73 @@ mod tests {
         stream.push("temporary");
         assert_eq!(stream.finish(Some("replaced"), 80), ["replaced"]);
     }
+}
+
+#[test]
+fn markdown_can_supply_controls_without_a_card_and_never_from_code() {
+    let source = "Coverage | Tests\n:---|---:\nunit | 62.5%\nuntouched | 2026\n\n- [ ] **Lint**\n- [x] Build\n\n\x60\x60\x60\x60md\n~~~tny-ui\n{\"id\":\"bad\",\"choices\":[[\"wrong\",\"do not draft\"]]}\n~~~\n- [ ] Example\n\x60\x60\x60\x60\n";
+    let mut stream = Stream::default();
+    let mut rows = vec![];
+    for c in source.chars() {
+        stream.push(&c.to_string());
+        rows.extend(stream.frame(47).0);
+    }
+    rows.extend(stream.finish(Some(source), 47));
+    assert!(
+        rows.iter()
+            .any(|row| row.contains("62.5%") && row.contains("━"))
+    );
+    assert!(
+        rows.iter()
+            .any(|row| row.contains("2026") && !row.contains('━'))
+    );
+    assert!(rows.iter().any(|row| row.contains("- [ ] Example")));
+    assert_eq!(stream.card.controls(), 2);
+    let live = stream.card.layout(47, 12);
+    assert!(live.rows[1].contains("☐ Lint"));
+    assert_eq!(
+        stream.card.touch(live.hits[0], 5, false).as_deref(),
+        Some("Lint, Build")
+    );
+    assert!(stream.card.render(47)[1].contains("☑ Lint"));
+}
+
+#[test]
+fn interactive_stream_replaces_live_controls_and_preserves_edits() {
+    let mut stream = Stream::default();
+    let start = "~~~tny-ui\n{\"id\":\"work\",\"title\":\"Initial\",\"slider\":{\"name\":\"Work\",\"min\":1,\"max\":8,\"value\":2}}\n";
+    stream.push(start);
+    let (stable, live) = stream.frame(48);
+    assert!(stable.is_empty() && live.is_empty());
+    let hit = stream.card.layout(48, 10).hits[0];
+    assert_eq!(
+        stream.card.touch(hit, 45, false).as_deref(),
+        Some("Work = 8")
+    );
+    stream.push(&format!(
+        "{}~~~\n",
+        start
+            .lines()
+            .nth(1)
+            .unwrap()
+            .replace("Initial", "Updated")
+            .replace("\"max\":8", "\"max\":6")
+            + "\n"
+    ));
+    assert!(stream.finish(None, 48).is_empty());
+    let view = stream.card.render(48).join("\n");
+    assert!(view.contains("Updated") && !view.contains("Initial") && view.contains("‹ 6 ›"));
+}
+
+#[test]
+fn finished_progress_retires_the_live_controls_for_the_same_id() {
+    let mut s = Stream::default();
+    s.push("~~~tny-ui\n{\"id\":\"batch\",\"choices\":[[\"Stop\",\"Interrupt\"]]}\n");
+    s.frame(42);
+    s.card.focus();
+    assert!(s.card.focused());
+    s.push("{\"id\":\"batch\",\"progress\":100}\n~~~\n");
+    assert!(s.finish(None, 42).join("").contains("100%"));
+    assert_eq!(s.card.controls(), 0);
+    assert!(!s.card.focused());
 }

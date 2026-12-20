@@ -10,7 +10,7 @@ pub mod rex;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-pub use card::{Action, Canvas, GUIDE};
+pub use card::{Action, Canvas, GUIDE, Hit, Layout};
 
 pub const CLEAR: &str = "\x1b[0m";
 pub const INK: &str = "\x1b[38;2;221;228;233m";
