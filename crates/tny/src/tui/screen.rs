@@ -421,6 +421,26 @@ pub(super) fn stats(label: &str, width: usize) -> Vec<String> {
         .collect()
 }
 
+fn card_space(
+    (width, height): (usize, usize),
+    room: usize,
+    busy: bool,
+    usage: Option<&str>,
+) -> (usize, Vec<String>) {
+    // Stats can arrive one frame before Finish. Showing them alongside the
+    // live transcript would briefly shorten the page between two keystrokes.
+    if busy {
+        // Leave at least a header, two content rows and a page control.
+        let context = (height / 5).clamp(1, 6).min(room.saturating_sub(4));
+        return (room - context, Vec::new());
+    }
+    let mut info = usage.map(|label| stats(label, width)).unwrap_or_default();
+    if room < info.len() + 3 {
+        info.clear();
+    }
+    (room - info.len(), info)
+}
+
 fn menu(e: &Editor, width: usize, height: usize) -> (Vec<String>, String) {
     let m = &e.menu;
     let mut rows = Vec::new();
@@ -655,25 +675,10 @@ impl App {
             rows.push(format!(" {FAINT}╭─ {SOFT}{text} {FAINT}{rule}{CLEAR}"));
         }
         if showing {
-            let mut info = agent
-                .card_stats
-                .as_ref()
-                .filter(|_| !card.focused())
-                .map(|s| stats(s, w))
-                .unwrap_or_default();
             let room = h.saturating_sub(rows.len() + draft.len() + options.len() + 1);
-            // A tall form must leave some of the live transcript in view.
-            // Keep at least a header, two content rows and a page control.
-            let context = if agent.busy() {
-                (h / 5).clamp(1, 6).min(room.saturating_sub(4))
-            } else {
-                0
-            };
-            let room = room - context;
-            if room < info.len() + 3 {
-                info.clear();
-            }
-            let mut view = card.layout(w - 1, room.saturating_sub(info.len()));
+            let usage = agent.card_stats.as_deref().filter(|_| !card.focused());
+            let (height, mut info) = card_space((w, h), room, agent.busy(), usage);
+            let mut view = card.layout(w - 1, height);
             hits = view.hits;
             // Add usage away from the anchor. Inline forms start below the
             // transcript, while fullscreen forms sit above the composer.
@@ -755,6 +760,25 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn page_up_undoes_page_down_when_stats_arrive_before_finish() {
+        let mut card = Canvas::default();
+        let checks: Vec<_> = (0..12).map(|i| (format!("Task {i}"), false)).collect();
+        let form = serde_json::json!({"id":"tasks","density":"roomy","checks":checks});
+        card.update(&format!("~~~tny-ui\n{form}\n~~~"), true);
+        let usage = Some("n/a tok/s · first 2098ms · total 2.42s · tokens n/a · cache n/a");
+        let space = |busy, stats| card_space((35, 16), 13, busy, stats);
+        let (live, _) = space(true, None);
+        assert!(card.page(&card.layout(34, live).hits, true));
+        let (pending, pending_info) = space(true, usage);
+        assert!(card.page(&card.layout(34, pending).hits, false));
+        let (finished, info) = space(false, usage);
+        assert_eq!(info.len(), 3);
+        assert!(card.layout(34, finished).rows[1].contains("☐ Task 0"));
+        assert_eq!(pending, live);
+        assert!(pending_info.is_empty());
+    }
 
     #[test]
     fn a_slow_cursor_reply_survives_idle_redraws_but_not_new_output() {
