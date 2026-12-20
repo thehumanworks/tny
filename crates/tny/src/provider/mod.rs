@@ -229,6 +229,7 @@ async fn anthropic(
 pub struct Request<'a> {
     pub cfg: &'a Config,
     pub auth: &'a Credentials,
+    pub prefix: Option<&'a str>,
     pub system: &'a str,
     pub history: &'a [&'a Message],
     pub hint: &'a str,
@@ -242,7 +243,7 @@ impl Request<'_> {
         mut update: impl FnMut(&str) + Send,
     ) -> Result<Reply> {
         let cfg = self.cfg;
-        let body = encode::body(cfg, self.system, self.history, self.uploads, self.hint)?;
+        let body = encode::body(self)?;
         let token = self.auth.token().await?;
         let start = Instant::now();
         let mut delta = |text: &str| {

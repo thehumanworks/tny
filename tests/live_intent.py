@@ -115,6 +115,7 @@ def provider(key, model):
             yield (
                 {
                     "OPENAI_BASE_URL": f"http://127.0.0.1:{server.server_port}/v1",
+                    "TNY_OPENAI_OAUTH_ISSUER": f"http://127.0.0.1:{server.server_port}",
                     "OPENAI_API_KEY": ticket,
                 },
                 server,

@@ -36,6 +36,8 @@ tny --provider local --base-url http://localhost:8000/v1 --model my-model
 
 `OPENAI_API_KEY` takes precedence over ChatGPT. Realtime voice and Astra video uploads require an API key. Use `ANTHROPIC_API_KEY` or `OPENROUTER_API_KEY` for those providers. Compatible endpoints support `--wire-api responses` and `--wire-api chat`.
 
+The cache hit rate is the share of input tokens the provider reused across all model calls in one turn. A first request can show 0% while it writes a [reusable prefix](docs/adr/0229-openai-prompt-prefix.md). If any call lacks cache data, Tiny shows `cache n/a`. Use `tny ask --json` for the token counts.
+
 ```sh
 nix flake check
 nix develop -c make quality

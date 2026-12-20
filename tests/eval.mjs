@@ -61,8 +61,9 @@ async function evaluate(task, profile) {
     await run('git', ['-c', 'user.name=Benchmark', '-c', 'user.email=bench@example.invalid',
         'commit', '--allow-empty', '-qm', 'initial fixture'], options)
     if (existsSync(task + '/setup.sh')) await run('bash', [task + '/setup.sh'], options)
+    const issuer = 'http://127.0.0.1:' + relay.address().port
     const agent = { ...env, OPENAI_API_KEY: 'fixture',
-        OPENAI_BASE_URL: 'http://127.0.0.1:' + relay.address().port + '/v1' }
+        OPENAI_BASE_URL: issuer + '/v1', TNY_OPENAI_OAUTH_ISSUER: issuer }
     if (profile !== 'final') agent.TNY_TOOLS = profile
     const { prompt } = JSON.parse(readFileSync(task + '/task.json'))
     calls = 0

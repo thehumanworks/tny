@@ -21,7 +21,7 @@ const workspaceDenied = '3p_login_workspace_scope_denied'
 const scope = 'openid profile email offline_access resource.invoke chatgpt.tokens.use.direct'
 let pending, fault, host, refreshes = 0, exchanges = 0, revoked, turns = 0, interactive = false
 let client = 'oaiapp_test', expected = 'fixture-access'
-let catalogs = 0, activeRequests = 0
+let catalogs = 0, activeRequests = 0, previousInput = []
 let releaseTurn
 const switched = new Promise(resolve => { releaseTurn = resolve })
 function jwt() {
@@ -50,7 +50,7 @@ const server = createServer(async (req, res) => {
         const personal = client === 'oaiapp_personal'
         return res.end(json({ models: [
             { slug: 'hidden-model', display_name: 'Internal model', visibility: 'hide' },
-            { slug: personal ? 'second-model' : 'plan-model', visibility: 'list',
+            { slug: personal ? 'second-model' : 'gpt-6.3-astra', visibility: 'list',
                 display_name: personal ? 'Second account pick' : 'Plan pick',
                 supported_reasoning_levels: [{effort: 'low'}, {effort: 'high'}] },
             { slug: 'newer-but-second', visibility: 'list', created: 1000 },
@@ -64,8 +64,15 @@ const server = createServer(async (req, res) => {
         const request = JSON.parse(body)
         if (interactive && ++activeRequests === 3)
             assert.equal(request.input.findLast(m => m.role === 'user').content, 'queued turn')
-        assert.equal(request.model, interactive ? 'plan-model' : 'gpt-6.2-sol')
-        if (interactive) assert.deepEqual(request.reasoning, {effort: 'high'})
+        assert.equal(request.model, interactive ? 'gpt-6.3-astra' : 'gpt-6.2-sol')
+        assert.equal(request.input[0].role, 'developer')
+        assert.match(request.input[0].content, /You are Tiny/)
+        assert.match(request.instructions, /tny context ~/)
+        if (interactive) {
+            assert.deepEqual(request.reasoning, {effort: 'high'})
+            assert.deepEqual(request.input.slice(0, previousInput.length), previousInput)
+            previousInput = request.input
+        }
         assert.deepEqual(request.tools.map(tool => tool.name), ['terminal'])
         assert.equal(request.store, false)
         ++turns
@@ -76,6 +83,14 @@ const server = createServer(async (req, res) => {
             } }
             : { type: 'response.output_text.delta', delta: interactive ? 'answer\u001b[2Jok' : 'done' }
         const done = { type: 'response.completed', response: { status: 'completed' } }
+        if (interactive) {
+            // The tool turn spans two requests. A cache write is only a hit on a later read.
+            const [input_tokens, output_tokens, cached_tokens, cache_write_tokens] = [
+                [7100, 200, 0, 7000], [7321, 459, 7000, 250], [7730, 50, 7250, 350],
+            ][activeRequests - 1]
+            done.response.usage = { input_tokens, output_tokens,
+                input_tokens_details: { cached_tokens, cache_write_tokens } }
+        }
         res.writeHead(200, { 'Content-Type': 'text/event-stream' })
         return res.end([event, done].map(e => 'data: ' + json(e) + '\n\n').join(''))
     }
@@ -334,9 +349,11 @@ try {
         assert.equal(signed, 3)
         assert.equal(catalogs, 2)
         assert.equal(activeRequests, 3)
+        assert.match(screen, /14421 in 659 out · cache 48\.5% hit 51\.5% miss/)
+        assert.match(screen, /7730 in 50 out · cache 93\.8% hit 6\.2% miss/)
         assert.equal(refreshes, 2)
         assert.doesNotMatch(screen, /Internal model|hidden-model|login_hint|id_token_hint/)
-        assert.match(screen, /› plan-model  ·  Plan pick/)
+        assert.match(screen, /› gpt-6\.3-astra  ·  Plan pick/)
         assert.match(screen, /› second-model  ·  Second account pick/)
         assert.match(screen, /Enter for a new ChatGPT account or workspace/)
         assert.match(screen, /Type \+ here/)

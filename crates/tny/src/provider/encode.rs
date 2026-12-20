@@ -1,5 +1,5 @@
-use super::Uploads;
-use crate::config::{Config, Wire};
+use super::Request;
+use crate::config::Wire;
 use anyhow::{Result, bail, ensure};
 use serde_json::{Value as V, json};
 use tny_kernel::journal::{Media, Message};
@@ -41,18 +41,19 @@ fn append(messages: &mut Vec<V>, role: &str, parts: Vec<V>) {
     }
 }
 
-pub fn body(
-    cfg: &Config,
-    system: &str,
-    history: &[&Message],
-    uploads: &Uploads,
-    hint: &str,
-) -> Result<V> {
+pub fn body(request: &Request<'_>) -> Result<V> {
+    let cfg = request.cfg;
+    let history = request.history;
+    let uploads = request.uploads;
+    let system = request.system;
+    let hint = request.hint;
     let wire = cfg.wire;
     ensure!(!cfg.model.trim().is_empty(), "select a model");
     let mut messages = vec![];
     if wire == Wire::Chat {
         messages.push(json!({"role":"system","content":system}));
+    } else if let Some(prefix) = request.prefix {
+        messages.push(json!({"role":"developer","content":prefix}));
     }
     let current = history
         .iter()

@@ -273,6 +273,20 @@ impl Config {
     pub fn plan_eligible(&self) -> bool {
         self.provider == "openai" && self.base == self.auth.endpoint && self.wire == Wire::Responses
     }
+    // Starting with GPT-6.2, Responses places top-level instructions after input,
+    // outside the cacheable prefix. Other endpoints may still prepend them.
+    pub fn appends_instructions(&self) -> bool {
+        self.plan_eligible()
+            && self
+                .model
+                .strip_prefix("gpt-")
+                .and_then(|name| {
+                    let version = name.split('-').next()?;
+                    let (major, minor) = version.split_once('.').unwrap_or((version, "0"));
+                    Some((major.parse::<u16>().ok()?, minor.parse::<u16>().ok()?))
+                })
+                .is_some_and(|v| v >= (6, 2))
+    }
     pub fn credentials(&self) -> Result<Credentials> {
         if let Some(k) = &self.key {
             return Ok(Credentials::Key(k.clone()));
