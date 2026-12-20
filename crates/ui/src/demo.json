@@ -1,0 +1,16 @@
+{
+  "cards": [
+    {
+      "id": "journey", "title": "Night train", "badge": "SAMPLE", "accent": "lilac",
+      "metrics": [["Route", "Paris → Vienna"], ["Depart", "19:12"], ["Arrive", "09:16"]],
+      "text": "The **couchette** includes a pillow, blanket and breakfast."
+    },
+    {
+      "id": "cabin", "title": "Fare per person · EUR", "accent": "mint",
+      "bars": [["Seat", 49], ["Couchette", 89], ["Sleeper", 139]],
+      "slider": {"name": "Travelers", "min": 1, "max": 6, "value": 2},
+      "checks": [["Direct trains only", true], ["Bicycle space", false]],
+      "choices": [["Seat", "Seat"], ["Couchette", "Couchette"], ["Sleeper", "Sleeper"]]
+    }
+  ]
+}

@@ -62,3 +62,15 @@ fn background_precision_and_graphics() {
         format!("\x1b[38;2;7;89;157mhi{CLEAR}{png}").as_bytes()
     );
 }
+
+/// Strip our own SGR styles from a rendered text row.
+pub fn plain(row: &str) -> String {
+    let mut segments = row.split('\x1b');
+    let mut text = String::from(segments.next().unwrap_or_default());
+    for segment in segments {
+        if let Some((_, rest)) = segment.split_once('m') {
+            text.push_str(rest);
+        }
+    }
+    text
+}

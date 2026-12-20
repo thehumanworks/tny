@@ -4,6 +4,7 @@ mod history;
 mod screen;
 mod terminal;
 
+use crate::rex::State;
 use crate::{
     agent::{self, Notice, Notify, Prompt},
     assets::{Assets, FileIndex, Files},
@@ -24,7 +25,7 @@ use std::{
     time::Duration,
 };
 use tny_kernel::journal::{Info, Media, Session};
-use tny_ui::{rex::State, *};
+use tny_ui::*;
 use tokio::sync::{
     mpsc::{self, UnboundedSender},
     oneshot,
@@ -87,6 +88,14 @@ impl Worker {
             return_audio: None,
         }
     }
+    fn sync_card(&mut self) {
+        let change = self.streaming.card.take_change();
+        self.draft
+            .as_mut()
+            .unwrap_or(&mut self.editor)
+            .reconcile(change);
+    }
+
     fn summary(&self) -> String {
         let status = if self.confirm.is_some() {
             "! approval"
@@ -386,7 +395,7 @@ impl App {
     fn archive_card(&mut self, i: usize) {
         let w = self.screen.dims.0;
         let worker = &mut self.work[i];
-        let mut card = std::mem::take(&mut worker.streaming.card);
+        let mut card = worker.streaming.take_card();
         if card.controls() == 0 {
             return;
         }
@@ -405,7 +414,6 @@ impl App {
         let a = &mut self.work[i];
         if a.busy() {
             a.pending.push_back(prompt);
-            self.alert = Some("queued · ctrl-c stops and clears queue".into());
             return Ok(());
         }
         let mut session = if let Some(s) = a.session.take() {
@@ -467,6 +475,7 @@ impl App {
             Notice::Message(s) => {
                 let w = self.screen.dims.0 - 1;
                 let rows = a.streaming.finish(Some(&s), w);
+                a.sync_card();
                 if !rows.is_empty() {
                     self.line(i, rows.join("\n"));
                 }
@@ -506,6 +515,7 @@ impl App {
                 // Retain visible partial text if the request was interrupted.
                 if !a.streaming.is_empty() {
                     let rows = a.streaming.finish(None, self.screen.dims.0 - 1);
+                    a.sync_card();
                     if !rows.is_empty() {
                         self.line(i, rows.join("\n"));
                     }

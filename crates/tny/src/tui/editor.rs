@@ -67,6 +67,16 @@ impl Menu {
     }
 }
 
+#[derive(Clone)]
+struct CardReply {
+    span: Range<usize>,
+    literal: bool,
+    // Remember the separators we inserted. Text later typed against either
+    // end of the draft (such as punctuation) must stay exactly there.
+    leading: bool,
+    trailing: bool,
+}
+
 #[derive(Default)]
 pub struct Editor {
     pub text: String,
@@ -76,7 +86,8 @@ pub struct Editor {
     pub menu: Menu,
     pub queued: Option<bool>,
     pub hidden: bool,
-    card_reply: Option<(Range<usize>, bool)>,
+    pub review: Option<&'static str>,
+    card_reply: Option<CardReply>,
     history: Vec<String>,
     position: Option<usize>,
     draft: String,
@@ -84,6 +95,7 @@ pub struct Editor {
 
 impl Editor {
     pub fn set(&mut self, text: impl Into<String>) {
+        self.review = None;
         self.card_reply = None;
         self.text = text.into();
         self.at = self.text.len();
@@ -119,7 +131,7 @@ impl Editor {
     // Keep a mark on the generated portion. Edits on either side move the
     // mark, while editing the generated text makes it the user's own.
     fn replace(&mut self, range: Range<usize>, text: &str) {
-        if let Some((mark, _)) = &mut self.card_reply {
+        if let Some(CardReply { span: mark, .. }) = &mut self.card_reply {
             if range.end <= mark.start {
                 mark.start = mark.start - range.len() + text.len();
                 mark.end = mark.end - range.len() + text.len();
@@ -131,36 +143,62 @@ impl Editor {
         self.text.replace_range(range, text);
     }
 
+    // A stream may change only the range we still own. Editing inside that
+    // range detaches it, including while the editor is behind a shortcut.
+    pub(super) fn reconcile(&mut self, change: tny_ui::CardChange) {
+        if let Some(text) = change.draft {
+            if self.card_reply.is_some() {
+                let literal = self.literal;
+                self.reply(&text);
+                self.literal |= literal && !self.text.is_empty();
+            } else if !self.text.is_empty() {
+                self.review = Some("Card changed · your edits kept");
+                return;
+            }
+        }
+        if let Some(notice) = change.notice {
+            self.review = Some(notice);
+        }
+    }
+
     pub fn reply(&mut self, value: &str) {
-        let (old, literal) = self
-            .card_reply
-            .clone()
-            .unwrap_or((self.at..self.at, self.literal));
+        let mut mark = self.card_reply.clone().unwrap_or_else(|| CardReply {
+            span: self.at..self.at,
+            literal: self.literal,
+            leading: self.at > 0 && !self.text[..self.at].ends_with(char::is_whitespace),
+            trailing: self.at < self.text.len()
+                && !self.text[self.at..].starts_with(char::is_whitespace),
+        });
+        let old = mark.span;
         let start = old.start;
         let cursor = self.at;
         let before = &self.text[..start];
         let after = &self.text[old.end..];
         let mut text = String::new();
         if !value.is_empty() {
-            if !before.is_empty() && !before.ends_with(char::is_whitespace) {
+            if mark.leading && !before.is_empty() && !before.ends_with(char::is_whitespace) {
                 text.push(' ');
             }
             text.push_str(value);
-            if !after.is_empty() && !after.starts_with(char::is_whitespace) {
+            if mark.trailing && !after.is_empty() && !after.starts_with(char::is_whitespace) {
                 text.push(' ');
             }
         }
         if self.text.len() - old.len() + text.len() > 4 << 20 {
             return;
         }
+        self.review = None;
         self.replace(old.clone(), &text);
-        self.card_reply = (!text.is_empty()).then_some((start..self.at, literal));
+        // Keep the insertion point even if the last check was just cleared.
+        // The cursor may have moved on to a user-written suffix.
+        mark.span = start..self.at;
+        self.literal = mark.literal || !text.is_empty();
+        self.card_reply = Some(mark);
         if cursor > old.end {
             self.at += cursor - old.end;
         } else if cursor < start {
             self.at = cursor;
         }
-        self.literal = literal || !text.is_empty();
         self.menu = Menu::default();
         self.hidden = true;
         self.queued = None;

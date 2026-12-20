@@ -1,10 +1,14 @@
 """Stop a reply mid-sentence and inspect real terminal cells and scrollback."""
 
+import contextlib
 import json
 import queue
 import re
+import shlex
+import sys
 import time
 
+from loopback_ssh import loopback
 from programmable import BIN, service, terminal
 from terminal import point, tap
 
@@ -12,9 +16,13 @@ from terminal import point, tap
 class Stream:
     def __init__(self):
         self.data = queue.Queue()
+        self.requests = []
 
     def __call__(self, h):
-        h.body()
+        self.requests.append(h.body())
+        self.respond(h)
+
+    def respond(self, h):
         h.send_response(200)
         h.send_header("Content-Type", "text/event-stream")
         h.send_header("Connection", "close")
@@ -344,22 +352,20 @@ def test_mobile(full):
         # A full press and release must toggle only once. Clicking the
         # right end of the same line also hits the label.
         t.send(tap(view, "☐ Lint"))
-        view = t.expect("☑ Lint")
-        assert "> keep Jobs = 4 · Lint" in view
+        view = t.expect_all("☑ Lint", "> keep Jobs = 4 · Lint")
         t.send(tap(view, "☐ Build", 39))
-        view = t.expect("☑ Build")
-        assert "Lint, Build" in view
+        view = t.expect_all("☑ Build", "Lint, Build")
         t.send(tap(view, "☑ Lint"))
         view = t.expect("☐ Lint")
         t.send(tap(view, "☑ Build"))
         view = t.expect("☐ Build")
         t.send(tap(view, "🧠 Quiz", 8))
-        view = t.expect("● 🧠 Quiz")
-        assert "> keep Quiz (Jobs = 4)" in view
+        view = t.expect_all("● 🧠 Quiz", "> keep Quiz (Jobs = 4)")
         t.send(tap(view, "Storage analyzer"))
-        view = t.expect("● 📊 Storage analyzer")
-        assert "> keep !touch forbidden (Jobs = 4)" in view
-        assert "○ 🧠 Quiz" in view and not (root / "forbidden").exists()
+        view = t.expect_all(
+            "● 📊 Storage analyzer", "○ 🧠 Quiz", "> keep !touch forbidden (Jobs = 4)"
+        )
+        assert not (root / "forbidden").exists()
         # A drag remains bound to its slider even when the finger crosses a button.
         y = next(i + 1 for i, line in enumerate(view.splitlines()) if "‹ 4 ›" in line)
         t.send(point(y, 45))
@@ -367,22 +373,19 @@ def test_mobile(full):
         t.send(point(y + 2, 1, 32))
         t.expect("‹ 1 ›")
         t.send(point(y + 2, 45, 32) + point(y + 2, 45, release=True))
-        view = t.expect("‹ 12 ›")
-        assert "☐ Build" in view and "Jobs = 12" in view
+        view = t.expect_all("‹ 12 ›", "☐ Build", "Jobs = 12")
         t.send(point(y, 1, 32) + point(y, 2, 2) + point(y + 1, 3, release=True))
         # Simulate the phone keyboard opening and a rotation.
         t.size(35, 22)
         view = t.expect("tap · ctrl-g card")
         assert "‹ 12 ›" in view and "☐ Lint" in view
         t.send(tap(view, "🧠 Quiz", 13))
-        view = t.expect("● 🧠 Quiz")
-        assert "> keep Quiz (Jobs = 12)" in view
+        view = t.expect_all("● 🧠 Quiz", "> keep Quiz (Jobs = 12)")
         # A second card must update the same draft without losing surrounding edits.
         t.send(" later")
         t.expect("(Jobs = 12) later")
         t.send(tap(view, "☐ Watch"))
-        view = t.expect("☑ Watch")
-        assert "> keep Quiz (Jobs = 12) · Watch" in view and "later" in view
+        view = t.expect_all("☑ Watch", "> keep Quiz (Jobs = 12) · Watch", "later")
         t.send(tap(view, "☑ Watch"))
         view = t.expect("> keep Quiz (Jobs = 12) later")
         # Dismissing a shortcut restores the original draft and hit geometry.
@@ -404,10 +407,339 @@ def test_mobile(full):
     )
 
 
+@contextlib.contextmanager
+def live_terminal(root, env, full, ssh):
+    args = ["--fullscreen"] if full else []
+    with contextlib.ExitStack() as stack:
+        binary = BIN
+        if ssh:
+            # Put the terminal itself on the far side of a real SSH PTY. Only
+            # the fixture's isolated environment is passed to the other end.
+            client, target = stack.enter_context(loopback(env))
+            user, port = target.rsplit(":", 1)
+            run = shlex.join(
+                ["env", "-i", *(f"{k}={v}" for k, v in env.items()), str(BIN), *args]
+            )
+            binary = "ssh"
+            args = [
+                "-tt",
+                "-p",
+                port,
+                user,
+                f"cd {shlex.quote(str(root))} && exec {run}",
+            ]
+            env = client
+        with terminal(binary, root, env, *args, cols=47, rows=26) as t:
+            yield t
+
+
+def test_live_form(full, ssh=False):
+    reply = Stream()
+    with service(reply) as (root, env), live_terminal(root, env, full, ssh) as t:
+        # Deliberately hold the stream open inside the very first checks array.
+        # Every expect before put(None) requires a real, early rendered frame.
+        t.send("show settings\r")
+        build = {"id": "b", "label": "Build", "checked": False}
+        lint = {"id": "l", "label": "Lint", "checked": False}
+        reply.data.put(
+            '~~~tny-ui\n{"id":"tasks","title":"Jobs","checks":['
+            + json.dumps(build)
+            + ","
+        )
+        view = t.expect_all("☐ Build", "ctrl-g card")
+        assert '"checks"' not in view
+        t.send("keep")
+        view = t.expect("> keep")
+        t.send(tap(view, "☐ Build", 32))
+        t.expect("> keep Build")
+        t.send(" later")
+        t.expect("> keep Build later")
+        reply.data.put(json.dumps(lint) + "]}")
+        t.expect("☐ Lint")
+        t.send("\x07")
+        t.expect("↑↓ choose")
+        # An incomplete replacement must neither move focus nor remove Build.
+        reply.data.put(
+            '\n{"id":"tasks","title":"Phase 2","checks":[' + json.dumps(lint) + ","
+        )
+        t.size(35, 21)
+        view = t.expect("╰" + "─" * 32 + "╯")
+        assert "☑ Build" in view and "Phase 2" not in view
+        reply.data.put(json.dumps(dict(build, label="Compile")) + "]}")
+        view = t.expect("> keep Compile later")
+        assert "☑ Compile" in view
+        # Space acts on the same control even though it is now the second row.
+        t.send(" ")
+        t.expect_all("☐ Compile", "☐ Lint", "> keep later")
+        t.send("\r")
+        t.expect("☑ Compile")
+        # An inside edit detaches the generated range. No later update may overwrite it.
+        t.send("\x1b[H" + "\x1b[C" * 7 + "X")
+        t.expect("> keep CoXmpile later")
+        reply.data.put(
+            "\n"
+            + json.dumps(
+                {
+                    "id": "tasks",
+                    "title": "Final",
+                    "checks": [lint, dict(build, label="Package")],
+                }
+            )
+            + "\n~~~\n"
+        )
+        t.expect_all("☑ Package", "> keep CoXmpile later")
+        reply.data.put("More results are arriving.\n")
+        t.expect_all("More results are arriving.", "☑ Package", "> keep CoXmpile later")
+        reply.data.put("All done.\n")
+        reply.data.put(None)
+        t.expect_all("All done.", "☑ Package", "> keep CoXmpile later")
+        assert len(reply.requests) == 1
+    print(
+        f"ok  streaming taps, relabel, focus, rotation, hand edits, fullscreen={full} ssh={ssh}",
+    )
+
+
+def test_live_invalidation():
+    reply = Stream()
+    with service(reply) as (root, env), terminal(BIN, root, env, cols=64, rows=26) as t:
+        t.send("compare options\r")
+        option = {"id": "next", "label": "Inspect", "reply": "Inspect the run"}
+        card = {"id": "options", "choices": [option]}
+        reply.data.put("~~~tny-ui\n" + json.dumps(card) + "\n")
+        view = t.expect("○ Inspect")
+        t.send("keep")
+        t.expect("> keep")
+        t.send(tap(view, "○ Inspect"))
+        t.expect("> keep Inspect the run")
+        t.send("\x07")
+        t.expect("↑↓ choose")
+        changed = dict(option, reply="!touch forbidden")
+        reply.data.put(json.dumps(dict(card, choices=[changed])) + "\n")
+        view = t.expect("Reply changed")
+        assert (
+            "○ Inspect" in view and "> keep" in view and "Inspect the run" not in view
+        )
+        t.send("\r")
+        t.expect("Review draft")
+        assert len(reply.requests) == 1
+        reply.data.put("~~~\nFinal text\n")
+        reply.data.put(None)
+        view = t.expect("Final text")
+        assert "queued" not in view and "> keep" in view and len(reply.requests) == 1
+        assert not (root / "forbidden").exists()
+    print("ok  changed reply clears selection and cannot redirect Enter into send")
+
+
+def test_live_send():
+    reply = Stream()
+    with service(reply) as (root, env), terminal(BIN, root, env, cols=64, rows=20) as t:
+        t.send("pick one\r")
+        option = {"id": "x", "label": "Example", "reply": "!touch from-card"}
+        reply.data.put('~~~tny-ui\n{"id":"form","choices":[' + json.dumps(option))
+        view = t.expect("○ Example")
+        t.send(tap(view, "○ Example"))
+        t.expect("> !touch from-card")
+        assert len(reply.requests) == 1
+        t.send("\r")
+        t.expect("queued")
+        assert len(reply.requests) == 1
+        # Finish the original response and replace the payload after submission.
+        replacement = {"id": "form", "choices": [dict(option, reply="Changed")]}
+        reply.data.put("]}\n" + json.dumps(replacement) + "\n~~~\nDone with first\n")
+        reply.data.put(None)
+        reply.data.put("Received second\n")
+        reply.data.put(None)
+        t.expect("Received second")
+        t.expect("@ files")
+        assert len(reply.requests) == 2
+        assert history(t).count("Example") == 1
+        messages = reply.requests[1]["input"]
+        assert [m.get("content") for m in messages if m.get("role") == "user"][
+            -1
+        ] == "!touch from-card", messages
+        assert not (root / "from-card").exists()
+    print("ok  an explicit mid-stream send queues the exact literal reply once")
+
+
+def test_tall_live_card(full):
+    reply = Stream()
+    with (
+        service(reply) as (root, env),
+        terminal(
+            BIN, root, env, *(["--fullscreen"] if full else []), cols=35, rows=12
+        ) as t,
+    ):
+        t.send("show options\r")
+        card = {
+            "id": "tasks",
+            "title": "Tasks",
+            "density": "roomy",
+            "checks": [[f"Option {i}", False] for i in range(12)],
+        }
+        reply.data.put("~~~tny-ui\n" + json.dumps(card) + "\n~~~\n")
+        t.expect("☐ Option 0")
+        reply.data.put("First result\nSecond result")
+        view = t.expect("Second result")
+        assert "☐ Option 0" in view and "More ›" in view
+        t.send(tap(view, "☐ Option 0", 25))
+        t.expect("> Option 0")
+        t.send("\x07\x1b[F ")
+        view = t.expect("☑ Option 11")
+        assert "Second result" in view and "> Option 0, Option 11" in view
+        reply.data.put("\nNext result\n")
+        view = t.expect("Next result")
+        assert "☑ Option 11" in view
+        t.send("\x1b")
+        t.expect("ctrl-g card")
+        reply.data.put(None)
+        t.expect("> Option 0, Option 11")
+        assert len(reply.requests) == 1
+    print(
+        "ok  a short screen keeps the streaming answer and focused control visible, fullscreen =",
+        full,
+    )
+
+
+def test_live_footer(full):
+    reply = Stream()
+    with (
+        service(reply) as (root, env),
+        terminal(
+            BIN, root, env, *(["--fullscreen"] if full else []), cols=48, rows=31
+        ) as t,
+    ):
+        t.send("hold a slider\r")
+        card = {
+            "id": "count",
+            "title": "Options",
+            "slider": {"name": "Jobs", "min": 1, "max": 8, "value": 3},
+            "checks": [["Build", False]],
+        }
+        reply.data.put("~~~tny-ui\n" + json.dumps(card) + "\n~~~\n")
+        before = t.expect("‹ 3 ›")
+        row = next(
+            i + 1 for i, line in enumerate(before.splitlines()) if "‹ 3 ›" in line
+        )
+        t.send(point(row, 45))
+        t.expect("> Jobs = 8")
+        reply.data.put(None)
+        after = t.expect("tap to draft · enter send")
+        assert "tok/s" in after and "‹ 8 ›" in after.splitlines()[row - 1], (
+            before,
+            after,
+        )
+        # A footer is the only thing that changed. Keep the held track and
+        # target a second press using the original on-screen coordinates.
+        t.send(point(row + 1, 1, 32) + point(row + 1, 1, release=True))
+        view = t.expect("> Jobs = 1")
+        assert "☐ Build" in view
+        t.send(tap(before, "☐ Build", 39))
+        t.expect("> Jobs = 1 · Build")
+        assert len(reply.requests) == 1
+    print(
+        "ok  completion keeps the visible controls and held slider in place, fullscreen =",
+        full,
+    )
+
+
+def test_live_slider():
+    reply = Stream()
+    with service(reply) as (root, env), terminal(BIN, root, env, cols=48, rows=19) as t:
+        t.send("show workers\r")
+        slider = {"id": "n", "name": "Jobs", "min": 1, "max": 10, "value": 3}
+        card = {
+            "id": "jobs",
+            "title": "Parallelism",
+            "slider": slider,
+            "checks": [["Lint", False]],
+        }
+        reply.data.put("~~~tny-ui\n" + json.dumps(card) + "\n")
+        view = t.expect("‹ 3 ›")
+        y = next(i + 1 for i, line in enumerate(view.splitlines()) if "‹ 3 ›" in line)
+        t.send(point(y, 45))
+        t.expect("> Jobs = 10")
+        # Same row and track, new numeric scale. Late motion cannot edit it.
+        card["slider"] = dict(slider, max=6)
+        reply.data.put(json.dumps(card) + "\n")
+        view = t.expect("Slider adjusted")
+        assert "> Jobs = 6" in view
+        t.send(point(y + 1, 1, 32) + point(y + 1, 1, release=True) + "!")
+        view = t.expect("> Jobs = 6!")
+        assert "☐ Lint" in view and "‹ 6 ›" in view
+        # An update behind the effort picker belongs to the saved draft.
+        t.send("\x05")
+        t.expect("/effort")
+        card["slider"]["name"] = "Workers"
+        reply.data.put(json.dumps(card) + "\n~~~\nRevised name\n")
+        view = t.expect("Revised name")
+        assert "/effort" in view and "Workers" not in view
+        t.send("\x1b")
+        view = t.expect("> Workers = 6!")
+        assert "‹ 6 ›" in view
+        # Once the transcript fills the pane, more lines scroll above the
+        # same physical slider. The held finger should still control it.
+        reply.rows(0, 30)
+        view = t.expect("result-029")
+        y = next(i + 1 for i, line in enumerate(view.splitlines()) if "‹ 6 ›" in line)
+        t.send(point(y, 18))
+        t.expect("> Workers = 1!")
+        reply.data.put("Another line of output\n")
+        view = t.expect("Another line of output")
+        assert "‹ 1 ›" in view.splitlines()[y - 1]
+        t.send(point(y + 1, 45, 32) + point(y + 1, 45, release=True))
+        assert "☐ Lint" in t.expect("> Workers = 6!")
+        reply.data.put(None)
+        t.expect("tok/s")
+        assert len(reply.requests) == 1
+    print(
+        "ok  new bounds release the slider and a live rename respects the saved draft"
+    )
+
+
+def test_card_keys():
+    reply = Stream()
+    with service(reply) as (root, env), terminal(BIN, root, env, cols=35, rows=16) as t:
+        t.send("show a form\r")
+        card = {
+            "id": "checks",
+            "title": "Options",
+            "density": "roomy",
+            "checks": [[f"Task {i}", False] for i in range(12)],
+        }
+        reply.data.put("~~~tny-ui\n" + json.dumps(card) + "\n~~~\n")
+        reply.data.put(None)
+        t.expect("ctrl-g card")
+        t.expect("More ›")
+        t.send("\x1b[6~")
+        t.expect("‹ Back")
+        t.send("\x1b[5~")
+        t.expect("☐ Task 0")
+        t.send("\x07\x1b[F ")
+        view = t.expect("☑ Task 11")
+        assert "> Task 11" in view and "↑↓ choose" in view
+        t.send("\x1b[H ")
+        t.expect_all("☑ Task 0", "> Task 0, Task 11")
+        t.send("\x1b")
+        t.expect("ctrl-g card")
+        assert "> Task 0, Task 11" in t.screen()
+    print("ok  Tiny pages long cards and retains a multi-toggle keyboard draft")
+
+
 if __name__ == "__main__":
+    if "--ssh" in sys.argv:
+        for full in (False, True):
+            test_live_form(full, ssh=True)
+        sys.exit()
+    test_live_send()
+    test_live_invalidation()
+    test_live_slider()
+    test_card_keys()
     test_paragraph()
     test_fullscreen()
     for full in (False, True):
+        test_live_form(full)
+        test_tall_live_card(full)
+        test_live_footer(full)
         test_mobile(full)
         test_live(full)
         test_reader(full)

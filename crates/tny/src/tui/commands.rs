@@ -2,6 +2,7 @@ use super::{
     App, Event, Key, Kind, Update, Worker,
     editor::{COMMANDS, efforts},
 };
+use crate::rex::State;
 use crate::{
     agent::Prompt,
     assets::{self, Form},
@@ -12,7 +13,7 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use std::{path::Path, time::Duration};
 use tny_kernel::journal;
-use tny_ui::{rex::State, *};
+use tny_ui::*;
 use tokio::sync::oneshot;
 
 impl App {
@@ -29,6 +30,9 @@ impl App {
             }
             Key::Focus(focused) => {
                 self.term.focused = focused;
+                if !focused {
+                    self.screen.cancel_drag();
+                }
                 if focused && !self.current().busy() {
                     self.publish(self.active, State::Idle, "Ready");
                 }
@@ -52,6 +56,16 @@ impl App {
                 }
                 return Ok(());
             }
+            Key::PageDown | Key::PageUp if !self.screen.reading() => {
+                let a = &mut self.work[self.active];
+                if a.confirm.is_none()
+                    && self
+                        .screen
+                        .page_card(a.key, &mut a.streaming.card, key == Key::PageDown)
+                {
+                    return Ok(());
+                }
+            }
             Key::Ignore | Key::Cursor(_) => return Ok(()),
             _ => {}
         }
@@ -63,17 +77,21 @@ impl App {
             return Ok(());
         }
         if self.current().streaming.card.focused() {
-            let action = match key {
-                Key::Tab | Key::Down => Action::Next,
-                Key::Up | Key::BackTab => Action::Previous,
-                Key::Left => Action::Left,
-                Key::Right => Action::Right,
-                Key::Enter => Action::Accept,
-                Key::Escape | Key::Ctrl('c' | 'g') => Action::Close,
-                _ => return Ok(()),
-            };
-            if let Some(text) = self.current().streaming.card.action(action) {
+            if let Some(action) = key.card_action()
+                && let Some(text) = self.current().streaming.card.action(action)
+            {
                 self.editor().reply(&text);
+            }
+            return Ok(());
+        }
+        // An Enter aimed at a vanished control must never submit the composer.
+        if matches!(key, Key::Enter | Key::Escape)
+            && self.current().confirm.is_none()
+            && self.editor().menu.kind == Kind::None
+            && self.editor().review.take().is_some()
+        {
+            if key == Key::Enter {
+                self.alert = Some("Review draft · Enter to send".into());
             }
             return Ok(());
         }

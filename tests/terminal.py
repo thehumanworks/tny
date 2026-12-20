@@ -39,13 +39,18 @@ class Terminal:
         return self.tmux("capture-pane", "-p")
 
     def expect(self, text, timeout=6):
+        return self.expect_all(text, timeout=timeout)
+
+    def expect_all(self, *texts, timeout=6):
+        """Require every expected row in a single capture, even during a redraw."""
         limit = time.monotonic() + timeout
         while time.monotonic() < limit:
             screen = self.screen()
-            if text in screen:
+            missing = [text for text in texts if text not in screen]
+            if not missing:
                 return screen
             time.sleep(0.02)
-        raise AssertionError(f"missing {text!r}\n{screen}")
+        raise AssertionError(f"missing {missing!r}\n{screen}")
 
     def finished(self, number):
         self.expect(f"FINISHED-{number}", 20)
@@ -53,7 +58,9 @@ class Terminal:
 
 
 @contextlib.contextmanager
-def terminal(binary, cwd, env, *args, cols=100, rows=22):
+def terminal(
+    binary, cwd, env, *args, cols=100, rows=22, ready="@ files", quit_keys="\x03/quit\r"
+):
     with tempfile.TemporaryDirectory(prefix="tny-pty-", dir="/tmp") as tmp:
         root = pathlib.Path(tmp)
         t = Terminal(root, cwd, env)
@@ -85,9 +92,9 @@ def terminal(binary, cwd, env, *args, cols=100, rows=22):
             *map(str, args),
         )
         try:
-            t.expect("@ files", 12)
+            t.expect(ready, 12)
             yield t
-            t.send("\x03/quit\r")
+            t.send(quit_keys)
             limit = time.monotonic() + 10
             status = root / "status"
             while time.monotonic() < limit and not status.exists():

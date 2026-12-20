@@ -8,7 +8,8 @@ use std::{
     path::{Path, PathBuf},
 };
 use tny_kernel::store;
-use tny_ui::rex::PLUGIN;
+mod protocol;
+pub use protocol::*;
 
 const START: &str = "-- begin tny\ndo\n";
 const END: &str = "end\n-- end tny\n";

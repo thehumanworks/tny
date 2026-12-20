@@ -4,7 +4,7 @@ mod auth;
 mod config;
 mod control;
 mod host;
-mod input;
+use tny_ui::input;
 mod media;
 mod metrics;
 mod provider;
@@ -183,7 +183,7 @@ async fn start(args: Args) -> Result<u8> {
         Some("voice") => voice::cli(cfg, &args).await?,
         Some("rex") => match args.words.get(1).map(String::as_str) {
             Some("install") => rex::install(&cfg.home).await?,
-            None => print!("{}", tny_ui::rex::PLUGIN),
+            None => print!("{}", rex::PLUGIN),
             _ => bail!("use tny rex [install]"),
         },
         None => tui::start(cfg, &args).await?,

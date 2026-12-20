@@ -1,20 +1,76 @@
+mod identity;
 mod layout;
+use identity::{Control, Item, Key, valid_id};
+mod navigation;
+mod reconcile;
+mod records;
+pub use reconcile::CardChange;
+use reconcile::{Revision, Update};
+pub(crate) use records::LiveFence;
+pub mod tool;
 
 use super::*;
 pub(crate) use layout::bar;
 pub use layout::{Hit, Layout};
 use serde::Deserialize;
-use std::{borrow::Cow, collections::BTreeMap};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+};
 
-pub const GUIDE: &str = r#"This chat renders interactive tny-ui cards. Choose them proactively whenever they make a result easier to see or act on. Keep simple answers in prose. Honor explicit format requests.
-Prefer cards over Markdown tables and lists for structured results. Compare quantities with bars in the same units, sequences with trend, key results with metrics, completion with progress (0–100), and text or mixed columns with table (header first). Keep real values and units. Never invent data or rescale numbers.
-Use choices for a single decision, checks for independent options, a slider for an integer range. Never duplicate checks as choices. Each tap prepares an editable reply. Only the user sends it. Put controls last and present each result once. On phones aim for two short columns.
-Use a fenced tny-ui block with one JSON object per line. Give each card an id, reuse it for updates. Use short labels and only the relevant fields shown.
+const MAX_CARDS: usize = 12;
+
+pub const GUIDE: &str = concat!(
+    "This chat renders interactive tny-ui cards. ",
+    include_str!("card/guide.txt"),
+    r#"Each tap prepares an editable draft. Only the user sends it. Use a fenced tny-ui block with one JSON object per line. Put the card id first, then the title and actionable controls early so people can interact as you continue. For a live update repeat the complete card with the same id and stable control ids. Omit only fields you intend to remove. Include only relevant fields.
 ~~~tny-ui
 {"id":"time","title":"Build time · seconds","bars":[["Linux",9],["Mac",6]],"choices":[["Linux","Use Linux"],["Mac","Use Mac"]]}
-{"id":"checks","title":"Build","metrics":[["Tests","41/42"]],"trend":[3,2,7],"progress":75,"table":[["Name","Time"],["check","2s"]],"text":"One failing test"}
-{"id":"setup","title":"Options","checks":[["Lint",true],["Tests",false]],"slider":{"name":"Workers","min":1,"max":8,"value":3}}
-~~~"#;
+{"id":"checks","title":"Build","accent":"mint","badge":"CI","metrics":[["Tests","41/42"]],"trend":[3,2,7],"progress":75,"steps":[["Compile","done"],["Test","active"],["Ship","pending"]],"text":"One failing test"}
+{"id":"runs","title":"Recent runs","table":[["Name","Time"],["Test","2s"]]}
+{"id":"setup","title":"Options","checks":[{"id":"lint","label":"Lint","checked":true},{"id":"test","label":"Tests","checked":false}],"slider":{"id":"jobs","name":"Workers","min":1,"max":8,"value":3},"choices":[{"id":"apply","label":"Use settings","reply":"Use these settings"}]}
+~~~"#
+);
+
+#[derive(Debug, Deserialize, Default, Copy, Clone)]
+#[serde(rename_all = "lowercase")]
+enum Accent {
+    #[default]
+    Sky,
+    Mint,
+    Lilac,
+    Amber,
+    Rose,
+}
+
+impl Accent {
+    fn color(self) -> &'static str {
+        match self {
+            Self::Sky => SKY,
+            Self::Mint => MINT,
+            Self::Lilac => LILAC,
+            Self::Amber => AMBER,
+            Self::Rose => ROSE,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+enum Density {
+    #[default]
+    Compact,
+    Roomy,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Stage {
+    Pending,
+    Active,
+    Done,
+    Blocked,
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
@@ -62,6 +118,10 @@ impl TryFrom<Cell> for Measure {
 struct Card {
     id: String,
     title: String,
+    badge: String,
+    accent: Accent,
+    density: Density,
+    steps: Vec<(String, Stage)>,
     text: String,
     metrics: Vec<(String, Cell)>,
     units: BTreeMap<String, String>,
@@ -71,13 +131,17 @@ struct Card {
     table: Vec<Vec<Cell>>,
     slider: Option<Slider>,
     #[serde(alias = "checkboxes")]
-    checks: Vec<(String, bool)>,
-    choices: Vec<(String, String)>,
+    checks: Vec<Item<bool>>,
+    choices: Vec<Item<String>>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Slider {
+    #[serde(skip)]
+    track: Revision,
+    #[serde(default, deserialize_with = "identity::explicit_id")]
+    id: Option<String>,
     name: String,
     min: i32,
     max: i32,
@@ -86,10 +150,14 @@ struct Slider {
 
 impl Card {
     fn valid(&self) -> bool {
-        !self.id.is_empty()
-            && !self.id.contains(char::is_control)
-            && self.id.len() <= 64
+        valid_id(&self.id)
             && self.title.len() <= 512
+            && self.badge.len() <= 64
+            && self.steps.len() <= 16
+            && self
+                .steps
+                .iter()
+                .all(|(s, _)| !s.trim().is_empty() && s.len() <= 512)
             && self.text.len() <= 2048
             && self.metrics.len() <= 8
             && self.units.len() <= 8
@@ -98,17 +166,19 @@ impl Card {
             && self.bars.len() <= 16
             && self.choices.len() <= 9
             && self.checks.len() <= 16
+            && self.unique()
             && self
-                .checks
+                .choices
                 .iter()
-                .all(|(s, _)| !s.trim().is_empty() && s.len() <= 512)
-            && self.choices.iter().all(|(s, _)| s.len() <= 512)
+                .all(|x| !x.value.trim().is_empty() && x.value.len() <= 512)
             && self.table.len() <= 24
             && self.table.iter().all(|r| r.len() <= 8)
-            && self
-                .slider
-                .as_ref()
-                .is_none_or(|s| s.min < s.max && (s.min..=s.max).contains(&s.value))
+            && self.slider.as_ref().is_none_or(|s| {
+                !s.name.trim().is_empty()
+                    && s.name.len() <= 512
+                    && s.min < s.max
+                    && (s.min..=s.max).contains(&s.value)
+            })
     }
 }
 
@@ -119,10 +189,13 @@ enum Block {
 
 #[derive(Default)]
 struct Values {
+    // Keyboard arrows may preview a value before Enter puts it in the draft.
     slider: Option<i32>,
-    checks: BTreeMap<String, bool>,
-    choice: Option<(String, String)>,
-    drafted: bool,
+    draft_slider: Option<i32>,
+    // Checks and choices commit on activation. An absent key is still a
+    // model default and must never silently expand a human draft.
+    checks: BTreeMap<Key, bool>,
+    choice: Option<Key>,
 }
 
 impl Card {
@@ -132,27 +205,27 @@ impl Card {
 
     fn reply(&self, values: &Values) -> String {
         let mut parts = Vec::new();
-        if let Some(slider) = &self.slider {
-            parts.push(format!(
-                "{} = {}",
-                single(&slider.name),
-                values.slider.unwrap_or(slider.value)
-            ));
+        if let Some((slider, value)) = self.slider.as_ref().zip(values.draft_slider) {
+            parts.push(format!("{} = {}", single(&slider.name), value));
         }
         if !self.checks.is_empty() {
             let labels = self
                 .checks
                 .iter()
-                .filter(|(label, initial)| *values.checks.get(label).unwrap_or(initial))
-                .map(|(label, _)| single(label))
+                .filter(|x| values.checks.get(&x.key) == Some(&true))
+                .map(|x| single(&x.label))
                 .collect::<Vec<_>>();
             if !labels.is_empty() {
                 parts.push(labels.join(", "));
             }
         }
         let detail = parts.join(" · ");
-        if let Some((_, text)) = &values.choice {
-            let mut reply = single(text);
+        if let Some(x) = self
+            .choices
+            .iter()
+            .find(|x| values.choice.as_ref() == Some(&x.key))
+        {
+            let mut reply = single(&x.value);
             if !detail.is_empty() {
                 reply.push_str(&format!(" ({detail})"));
             }
@@ -163,47 +236,52 @@ impl Card {
     }
 }
 
+// A tap or Enter remembers the target without capturing keyboard input.
+// Lost is distinct from a fresh form: activation stays disarmed until the
+// user explicitly navigates or taps a fresh target.
+#[derive(Default, PartialEq, Eq)]
+enum Focus {
+    #[default]
+    Initial,
+    Active,
+    Remembered,
+    Lost,
+}
+
 #[derive(Default)]
 pub struct Canvas {
     blocks: Vec<Block>,
     values: BTreeMap<String, Values>,
     selected: usize,
-    focused: bool,
+    focus: Focus,
     page: usize,
+    revision: Revision,
+    change: CardChange,
+    provisional: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     Next,
     Previous,
+    First,
+    Last,
     Left,
     Right,
     Accept,
+    Toggle,
     Close,
 }
 
-impl Values {
-    fn reconcile(&mut self, c: &Card) {
-        self.slider = self
-            .slider
-            .zip(c.slider.as_ref())
-            .map(|(v, s)| v.clamp(s.min, s.max));
-        self.checks
-            .retain(|label, _| c.checks.iter().any(|(key, _)| key == label));
-        if self
-            .choice
-            .as_ref()
-            .is_some_and(|pair| !c.choices.contains(pair))
-        {
-            self.choice = None;
-        }
-    }
-}
-
 impl Canvas {
+    /// Install a full Markdown snapshot. While the source is incomplete, do
+    /// not infer a deletion from a card which has yet to arrive. For append-only
+    /// deltas use Stream instead, so previously parsed records are not replayed.
     pub fn update(&mut self, source: &str, complete: bool) {
         let mut blocks = Vec::new();
         let mut ids = BTreeMap::new();
         let mut prose = String::new();
+        let mut provisional = None;
         let mut open: Option<(&str, bool)> = None;
         let mut object = String::new();
         let flush = |text: &mut String, blocks: &mut Vec<Block>| {
@@ -211,7 +289,8 @@ impl Canvas {
                 blocks.push(Block::Prose(std::mem::take(text)));
             }
         };
-        for raw in source.split_inclusive('\n') {
+        let mut lines = source.split_inclusive('\n').peekable();
+        while let Some(raw) = lines.next() {
             if let Some((marker, lang)) = stream::fence(raw) {
                 if let Some((start, is_ui)) = open {
                     if marker.starts_with(start) && lang.is_empty() {
@@ -235,42 +314,55 @@ impl Canvas {
                 prose.push_str(raw);
                 continue;
             }
-            if !complete && !raw.ends_with('\n') || raw.trim().is_empty() {
+            if raw.trim().is_empty() {
                 continue;
             }
             object.push_str(raw);
-            // Accept a formatted JSON object as well as a single line. Never
-            // expose an unfinished object's fragments to the terminal.
-            if object.len() <= 32768 {
-                match serde_json::from_str::<Card>(&object) {
-                    Err(e) if e.is_eof() => continue,
-                    Ok(mut c) if c.valid() && (ids.len() < 12 || ids.contains_key(&c.id)) => {
-                        // Some models repeat each checkbox as a single-choice reply.
-                        if !c.checks.is_empty()
-                            && c.choices.len() == c.checks.len()
-                            && c.choices
-                                .iter()
-                                .zip(&c.checks)
-                                .all(|((a, _), (b, _))| a == b)
-                        {
-                            c.choices.clear();
-                        }
-                        if let Some(values) = self.values.get_mut(&c.id) {
-                            values.reconcile(&c);
-                        }
-                        flush(&mut prose, &mut blocks);
-                        let i = *ids.entry(c.id.clone()).or_insert(blocks.len());
-                        let block = Block::Card(Box::new(c));
-                        if i == blocks.len() {
-                            blocks.push(block);
-                        } else {
-                            blocks[i] = block;
-                        }
-                        object.clear();
-                        continue;
+            if object.len() <= records::LIMIT {
+                let candidate = match Card::decode(&object) {
+                    Ok(c) if c.valid() => Some(c),
+                    Ok(c)
+                        if self.slot(&c.id).is_some()
+                            && self.provisional.as_ref() != Some(&c.id) =>
+                    {
+                        self.change.notice = Some("Invalid card update ignored");
+                        return;
                     }
-                    _ => {}
+                    Err(e) if e.is_eof() => {
+                        if !complete && lines.peek().is_none() {
+                            records::prefix(&object, 0).filter(|c| {
+                                if ids.contains_key(&c.id)
+                                    || self.slot(&c.id).is_some()
+                                        && self.provisional.as_ref() != Some(&c.id)
+                                {
+                                    return false;
+                                }
+                                provisional = Some(c.id.clone());
+                                true
+                            })
+                        } else {
+                            continue;
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(c) = candidate
+                    && (ids.len() < MAX_CARDS || ids.contains_key(&c.id))
+                {
+                    flush(&mut prose, &mut blocks);
+                    let i = *ids.entry(c.id.clone()).or_insert(blocks.len());
+                    let block = Block::Card(Box::new(c));
+                    if i == blocks.len() {
+                        blocks.push(block);
+                    } else {
+                        blocks[i] = block;
+                    }
+                    object.clear();
+                    continue;
                 }
+            }
+            if !complete && !raw.ends_with('\n') {
+                break;
             }
             prose.push_str(&object);
             object.clear();
@@ -279,8 +371,25 @@ impl Canvas {
             prose.push_str(&object);
         }
         flush(&mut prose, &mut blocks);
-        self.blocks = blocks;
-        self.selected = self.selected.min(self.controls().saturating_sub(1));
+        self.revise(
+            blocks,
+            if complete {
+                Update::Snapshot
+            } else {
+                Update::Partial
+            },
+        );
+        self.provisional = provisional;
+    }
+
+    fn retire(&mut self, id: &str) {
+        self.revise(
+            vec![Block::Card(Box::new(Card {
+                id: id.into(),
+                ..Card::default()
+            }))],
+            Update::Records,
+        );
     }
 
     pub(crate) fn task(&mut self, label: &str, checked: bool, append: bool) -> bool {
@@ -290,55 +399,38 @@ impl Canvas {
         }
         if append
             && let Some(Block::Card(c)) = self.blocks.last_mut()
+            && c.id.starts_with('\0')
             && c.checks.len() < 16
-            && !c.checks.iter().any(|(name, _)| *name == label)
+            && !c.checks.iter().any(|x| x.label == label)
         {
-            c.checks.push((label, checked));
+            c.checks.push(Item::compact(label, checked));
             return true;
         }
-        if self.blocks.len() >= 12 {
+        if self.blocks.len() >= MAX_CARDS {
             return false;
         }
+        // Earlier interactive cards may have retired. A vector index is no
+        // longer guaranteed to be unique among the remaining task lists.
+        let Some(id) = (0..MAX_CARDS)
+            .map(|i| format!("\0{i}"))
+            .find(|id| self.slot(id).is_none())
+        else {
+            return false;
+        };
         self.blocks.push(Block::Card(Box::new(Card {
-            id: format!("\0{}", self.blocks.len()),
+            id,
             title: "Checklist".into(),
-            checks: vec![(label, checked)],
+            checks: vec![Item::compact(label, checked)],
             ..Card::default()
         })));
         true
     }
 
-    // Interactive cards stay live beside the draft until the next prompt.
-    // A replacement with the same id keeps its slot and the user's choices.
-    pub(crate) fn take_controls(&mut self, active: &mut Self) {
-        for block in std::mem::take(&mut self.blocks) {
-            let Block::Card(card) = block else {
-                self.blocks.push(block);
-                continue;
-            };
-            let slot = active
-                .blocks
-                .iter()
-                .position(|b| matches!(b, Block::Card(c) if c.id == card.id));
-            if card.controls() == 0 {
-                if let Some(i) = slot {
-                    active.blocks.remove(i);
-                    active.values.remove(&card.id);
-                }
-                self.blocks.push(Block::Card(card));
-            } else if let Some(i) = slot {
-                if let Some(values) = active.values.get_mut(&card.id) {
-                    values.reconcile(&card);
-                }
-                active.blocks[i] = Block::Card(card);
-            } else if active.blocks.len() < 12 {
-                active.blocks.push(Block::Card(card));
-            } else {
-                self.blocks.push(Block::Card(card));
-            }
-        }
-        active.selected = active.selected.min(active.controls().saturating_sub(1));
-        active.focused = active.focused();
+    pub(crate) fn control_ids(&self) -> impl Iterator<Item = &str> {
+        self.blocks.iter().filter_map(|b| match b {
+            Block::Card(c) if c.controls() > 0 => Some(c.id.as_str()),
+            _ => None,
+        })
     }
 
     pub fn controls(&self) -> usize {
@@ -355,10 +447,23 @@ impl Canvas {
     }
 
     pub fn focused(&self) -> bool {
-        self.focused && self.controls() > 0
+        self.focus == Focus::Active && self.controls() > 0
     }
+    /// A removed control cannot pass its next keystroke to its successor.
+    pub fn focus_lost(&self) -> bool {
+        self.focus == Focus::Lost
+    }
+
     pub fn focus(&mut self) {
-        self.focused = self.controls() > 0;
+        if self.controls() > 0 {
+            self.focus = Focus::Active;
+        }
+    }
+
+    fn blur(&mut self) {
+        if self.focus == Focus::Active {
+            self.focus = Focus::Remembered;
+        }
     }
 
     // A response can contain several independent cards. Keep the draft in
@@ -368,8 +473,7 @@ impl Canvas {
             .iter()
             .filter_map(|block| {
                 let Block::Card(c) = block else { return None };
-                let values = self.values.get(&c.id)?;
-                values.drafted.then(|| c.reply(values))
+                self.values.get(&c.id).map(|values| c.reply(values))
             })
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>()

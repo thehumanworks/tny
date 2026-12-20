@@ -1,23 +1,12 @@
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
-use image::{ImageFormat, ImageReader, Limits};
-use std::{
-    io::{Cursor, Read},
-    path::Path,
-};
+use image::ImageFormat;
+use std::{io::Read, path::Path};
 use tny_kernel::journal::Media;
+pub use tny_ui::kitty::Preview;
+use tny_ui::kitty::image_reader;
 
 const MAX: usize = 64 << 20;
-
-fn image_reader(raw: &[u8]) -> Result<ImageReader<Cursor<&[u8]>>> {
-    let mut reader = ImageReader::new(Cursor::new(raw)).with_guessed_format()?;
-    let mut limits = Limits::default();
-    limits.max_image_width = Some(16384);
-    limits.max_image_height = Some(16384);
-    limits.max_alloc = Some(128 << 20);
-    reader.limits(limits);
-    Ok(reader)
-}
 
 pub fn image(name: String, raw: &[u8]) -> Result<Media> {
     ensure!(raw.len() <= 20 << 20, "image exceeds 20 MiB");
@@ -82,36 +71,10 @@ pub fn read(path: &Path) -> Result<Media> {
     })
 }
 
-pub struct Preview {
-    png: Vec<u8>,
-    width: usize,
-    height: usize,
-}
-
-impl Preview {
-    pub fn render(&self, max_cols: usize, max_rows: usize) -> String {
-        let rows = (self.height * max_cols / (self.width * 2)).clamp(1, max_rows.max(1));
-        let cols = max_cols.min((self.width * rows * 2 / self.height).max(1));
-        tny_ui::kitty::png(&self.png, cols, rows)
-    }
-}
-
 pub fn thumbnail(item: &Media) -> Result<Preview> {
-    let raw = B64.decode(&item.data)?;
-    let image = image_reader(&raw)?.decode()?;
-    let image = if image.width() > 880 || image.height() > 440 {
-        image.thumbnail(880, 440)
-    } else {
-        image
-    };
-    let mut png = Cursor::new(Vec::new());
-    image.write_to(&mut png, ImageFormat::Png)?;
-    Ok(Preview {
-        png: png.into_inner(),
-        width: image.width() as usize,
-        height: image.height() as usize,
-    })
+    tny_ui::kitty::thumbnail(&B64.decode(&item.data)?)
 }
+
 pub async fn display(ws: &tny_kernel::terminal::Workspace, cmd: String) -> Result<Preview> {
     let words = shlex::split(&cmd).context("invalid quoting")?;
     ensure!(words.len() == 3, "use tny display 'image path'");

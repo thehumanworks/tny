@@ -132,7 +132,7 @@ impl Mode {
             write!(
                 io::stdout(),
                 "\x1b[?1049$p\x1b[?2004h\x1b[>1u\x1b[?1004h\x1b[?2031h{}",
-                tny_ui::palette::QUERY
+                crate::palette::QUERY
             )?;
             io::stdout().flush()?;
         }
@@ -444,4 +444,78 @@ fn kitty_modifiers_and_newline() {
     assert_eq!(csi("27;2;13~"), Key::Newline);
     assert_eq!(csi("97;1u"), Key::Text("a".into()));
     assert_eq!(csi("27u"), Key::Escape);
+}
+
+pub fn size() -> (usize, usize) {
+    // SAFETY: ioctl writes a winsize into a valid, initialized structure.
+    let mut ws = libc::winsize {
+        ws_col: 0,
+        ws_row: 0,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    if unsafe { libc::ioctl(1, libc::TIOCGWINSZ, &mut ws) } == 0 && ws.ws_col > 0 && ws.ws_row > 0 {
+        (
+            (ws.ws_col as usize).clamp(12, 4096),
+            (ws.ws_row as usize).clamp(3, 1024),
+        )
+    } else {
+        (96, 24)
+    }
+}
+
+impl Key {
+    pub fn card_action(&self) -> Option<crate::Action> {
+        use crate::Action;
+        Some(match self {
+            Self::Tab | Self::Down => Action::Next,
+            Self::BackTab | Self::Up => Action::Previous,
+            Self::Home => Action::First,
+            Self::End => Action::Last,
+            Self::Left => Action::Left,
+            Self::Right => Action::Right,
+            Self::Text(s) if s == " " => Action::Toggle,
+            Self::Enter => Action::Accept,
+            Self::Escape | Self::Ctrl('c' | 'g') => Action::Close,
+            _ => return None,
+        })
+    }
+}
+
+/// Capture only slider tracks. A release never activates the button under it.
+#[derive(Default)]
+pub struct Capture(Option<(crate::Hit, usize)>);
+
+impl Capture {
+    pub fn active(&self) -> bool {
+        self.0.is_some()
+    }
+    pub fn clear(&mut self) {
+        self.0 = None;
+    }
+
+    /// A live update can move a track without resizing the terminal. Captured
+    /// drags only survive while the same track occupies the same cells.
+    pub fn reconcile(&mut self, hits: &[crate::Hit]) {
+        if let Some((old, x)) = self.0 {
+            self.0 = hits.iter().find(|h| old.same_track(**h)).map(|h| (*h, x));
+        }
+    }
+
+    pub fn pointer(
+        &mut self,
+        event: Pointer,
+        x: usize,
+        target: Option<crate::Hit>,
+    ) -> Option<(crate::Hit, bool)> {
+        if event == Pointer::Down {
+            self.0 = target.filter(|hit| hit.draggable(x)).map(|hit| (hit, x));
+            return target.map(|hit| (hit, false));
+        }
+        let (hit, last) = self.0.take()?;
+        if event == Pointer::Drag {
+            self.0 = Some((hit, x));
+        }
+        (x != last).then_some((hit, true))
+    }
 }

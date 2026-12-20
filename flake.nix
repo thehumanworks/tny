@@ -22,6 +22,7 @@
         });
       checks = each (system: {
         kernel = self.packages.${system}.tny;
+        ui = self.packages.${system}.tny-ui;
         harness = nixpkgs.legacyPackages.${system}.callPackage ./nix/tests.nix {
           inherit (self.packages.${system}) tny;
         };

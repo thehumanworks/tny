@@ -1,5 +1,5 @@
-use super::single;
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
+use tny_ui::single;
 
 pub const QUERY: &str = "\x1b]7501;?\x1b\\";
 pub const PLUGIN: &str = include_str!("tny.lua");
@@ -10,7 +10,6 @@ pub enum State {
     Working,
     Permission,
     Auth,
-    Question,
     Done,
     Error,
     Clear,
@@ -23,7 +22,6 @@ pub fn status(id: Option<&str>, state: State, title: &str, message: &str) -> Str
         Working => "working",
         Permission => "blocked:kind=permission",
         Auth => "blocked:kind=auth",
-        Question => "blocked:kind=question",
         Done => "done",
         Error => "error",
         Clear => "clear",
