@@ -172,3 +172,142 @@ fn reordering_options_preserves_the_chosen_reply_and_removing_it_clears_the_mark
     assert!(view.rows[1].contains("○ B"));
     assert_eq!(c.touch(view.hits[1], 4, false).as_deref(), Some(""));
 }
+
+#[test]
+fn tool_and_fenced_cards_share_the_same_layout_and_semantics() {
+    use serde_json::{Value, json};
+    let sample: Value = serde_json::from_str(include_str!("../demo.json")).unwrap();
+    let doc = tool::Document::parse(sample.clone()).unwrap();
+    let mut stream = Stream::default();
+    for card in sample["cards"].as_array().unwrap() {
+        stream.push(&format!("~~~tny-ui\n{card}\n~~~\n"));
+    }
+    let mut chat = stream.finish(None, 36);
+    chat.extend(stream.card.render(36));
+    assert_eq!(chat, doc.canvas.render(36));
+    assert_eq!(doc.canvas.answers(), stream.card.answers());
+    let preview = doc.plain(32);
+    assert!(!preview.contains('\x1b'));
+    assert!(preview.contains("Night train"));
+    let phone = doc.plain(34);
+    assert!(
+        phone
+            .lines()
+            .any(|line| ["Paris → Vienna", "19:12", "09:16"]
+                .iter()
+                .all(|v| line.contains(v))),
+        "{phone}"
+    );
+    assert_eq!(tool::definition(false)["name"], "tiny_ui");
+    for example in GUIDE.lines().filter(|s| s.starts_with('{')) {
+        let card: Value = serde_json::from_str(example).unwrap();
+        tool::Document::parse(json!({"cards":[card]})).unwrap();
+    }
+}
+
+#[test]
+fn rich_cards_fit_every_phone_width_and_keep_signed_values_and_units() {
+    use serde_json::json;
+    let doc = tool::Document::parse(json!({"cards":[{
+        "id":"diff", "accent":"rose", "badge":"本日", "title":"Costs 👩‍💻",
+        "bars":[["North", -42.5],["West",0],["South",42.5]],
+        "metrics":[["💡 Total","123456.78"],["Jobs",12]],"units":{"💡 Total":"EUR"},
+        "steps":[["Start","done"],["A long running stage","active"],["Review","blocked"],["Ship","pending"]],
+        "trend":[1.0,1.5,2.2], "progress":99.9,
+        "table":[["Number","City"],[22,"São Paulo"],[1,"東京"]],
+        "text":"**Today** · prices in euros",
+        "slider":{"name":"Budget","min":i32::MIN,"max":i32::MAX,"value":42},
+        "checks":[["Include meals",false]],"density":"roomy",
+        "choices":[["Plan 1","Select the first plan"]]
+    }]})).unwrap();
+    for w in 12..=128 {
+        let layout = doc.canvas.panel(w, usize::MAX);
+        assert!(
+            layout.rows.iter().all(|s| cells(s) == w),
+            "{w} {:?}",
+            layout.rows
+        );
+        for h in [0, 1, 2, 3, 6, 11] {
+            let layout = doc.canvas.panel(w, h);
+            assert!(layout.rows.len() <= h && layout.hits.iter().all(|hit| hit.row < h));
+        }
+    }
+    let plain = doc.plain(50);
+    for v in [
+        "123456.78 EUR",
+        "99.9%",
+        "本日",
+        "✓ Start",
+        "! Review",
+        "Select the first plan",
+    ] {
+        assert!(plain.contains(v), "{plain}");
+    }
+    let first = plain.lines().find(|s| s.contains("North")).unwrap();
+    let last = plain.lines().find(|s| s.contains("South")).unwrap();
+    assert!(first.contains("━│") && last.contains("│━"));
+}
+
+#[test]
+fn roomy_continuations_and_keyboard_toggles_draft_only() {
+    use serde_json::json;
+    let mut canvas = tool::Document::parse(json!({"cards":[{
+        "id":"tap","title":"Options","checks":[["Lint",false],["Build",false]],"density":"roomy"
+    }]}))
+    .unwrap()
+    .canvas;
+    let view = canvas.layout(35, 20);
+    assert_eq!(view.hits.len(), 4);
+    assert_eq!(
+        canvas.touch(view.hits[1], 30, false).as_deref(),
+        Some("Lint")
+    );
+    canvas.focus();
+    canvas.action(Action::Last);
+    assert_eq!(
+        canvas.action(Action::Toggle).as_deref(),
+        Some("Lint, Build")
+    );
+    assert!(canvas.focused());
+    canvas.action(Action::First);
+    assert_eq!(canvas.action(Action::Toggle).as_deref(), Some("Build"));
+    canvas.action(Action::Close);
+    assert_eq!(
+        canvas.answers()[0]["checks"],
+        json!([["Lint", false], ["Build", true]])
+    );
+}
+
+#[test]
+fn tool_reports_errors_instead_of_silently_rendering_broken_forms() {
+    use serde_json::json;
+    for card in [
+        json!({"id":"x","progress":111}),
+        json!({"id":"x","run":"bad"}),
+        json!({"id":"x","slider":{"name":"N","min":0,"max":0,"value":0}}),
+        json!({"id":"x","checks":[["X",false],["X",true]]}),
+        json!({"id":"x","choices":[["A",""]]}),
+        json!({"id":"x","steps":[["Ship","other"]]}),
+        json!({"id":"x","text":"x".repeat(2049)}),
+    ] {
+        assert!(
+            tool::Document::parse(json!({"cards":[card]})).is_err(),
+            "{card}"
+        );
+    }
+}
+
+#[test]
+fn drag_interpolation_covers_the_full_integer_interval() {
+    for (lo, hi) in [(i32::MIN, i32::MAX), (-10, 0), (1, 9)] {
+        for span in [1, 7, 31, 100, 4095, u16::MAX] {
+            let mut last = lo;
+            for x in 0..=span {
+                let v = navigation::interpolate(lo, hi, x, span);
+                assert!((last..=hi).contains(&v));
+                last = v;
+            }
+            assert_eq!(last, hi);
+        }
+    }
+}

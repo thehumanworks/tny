@@ -8,23 +8,7 @@ use std::io::{self, Write};
 use tny_ui::*;
 use unicode_width::UnicodeWidthStr;
 
-pub fn size() -> (usize, usize) {
-    // SAFETY: ioctl writes a winsize into a valid, initialized structure.
-    let mut ws = libc::winsize {
-        ws_col: 0,
-        ws_row: 0,
-        ws_xpixel: 0,
-        ws_ypixel: 0,
-    };
-    if unsafe { libc::ioctl(1, libc::TIOCGWINSZ, &mut ws) } == 0 && ws.ws_col > 0 && ws.ws_row > 0 {
-        (
-            (ws.ws_col as usize).clamp(12, 4096),
-            (ws.ws_row as usize).clamp(3, 1024),
-        )
-    } else {
-        (96, 24)
-    }
-}
+pub use input::size;
 
 #[derive(Default)]
 enum Buffer {
@@ -39,11 +23,49 @@ enum Buffer {
 struct Targets {
     owner: Option<WorkerId>,
     hits: Vec<Hit>,
-    drag: Option<(Hit, usize)>,
+    drag: input::Capture,
     dims: (usize, usize),
     top: Option<usize>,
     measuring: usize,
     pinned: bool,
+}
+
+impl Targets {
+    fn position(&mut self, row: usize) {
+        if self.measuring > 0 {
+            self.measuring -= 1;
+            if self.measuring == 0 && !self.pinned && row < self.dims.1 {
+                self.top = Some(row);
+            }
+        }
+    }
+
+    // Between frames the terminal cursor rests at the inline origin. Reserving
+    // extra rows can only move it up to the last start that fits. A change
+    // below the controls therefore needs no terminal round trip.
+    fn inline_origin(&mut self, last: usize, advanced: bool, grew: bool) -> bool {
+        // Committed lines advance the cursor until the live rows reach the
+        // bottom. From there only the transcript scrolls, even over SSH.
+        if let Some(top) = self.top
+            && (!advanced || top >= last)
+        {
+            if top > last {
+                self.drag.clear();
+                self.top = Some(last);
+            }
+            return false;
+        }
+        self.top = None;
+        self.drag.clear();
+        // An idle repaint must not outrun cursor reports on a slow connection.
+        // A new placement supersedes any replies still in flight.
+        if self.measuring == 0 || advanced || grew {
+            self.measuring += 1;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 #[derive(Default)]
@@ -149,13 +171,20 @@ impl Screen {
     }
 
     pub(super) fn position(&mut self, row: usize) {
+        self.targets.position(row);
+    }
+
+    pub(super) fn cancel_drag(&mut self) {
+        self.targets.drag.clear();
+    }
+
+    pub(super) fn page_card(&mut self, owner: WorkerId, card: &mut Canvas, forward: bool) -> bool {
         let t = &mut self.targets;
-        if t.measuring > 0 {
-            t.measuring -= 1;
-            if t.measuring == 0 && !t.pinned && row < self.dims.1 {
-                t.top = Some(row);
-            }
+        if t.owner == Some(owner) && t.dims == self.dims && card.page(&t.hits, forward) {
+            t.drag.clear();
+            return true;
         }
+        false
     }
 
     pub(super) fn pointer(
@@ -167,26 +196,15 @@ impl Screen {
     ) -> Option<(Hit, bool)> {
         let t = &mut self.targets;
         if t.owner != Some(owner) || t.dims != self.dims || self.dims != size() {
-            t.drag = None;
+            t.drag.clear();
             return None;
         }
-        if event != Pointer::Down {
-            let (hit, last) = t.drag.take()?;
-            if event == Pointer::Drag {
-                t.drag = Some((hit, x));
-            }
-            return (x != last).then_some((hit, true));
-        }
-        t.drag = None;
-        let row = y.checked_sub(t.top?)?;
-        if x == 0 || x >= self.dims.0.saturating_sub(2) {
-            return None;
-        }
-        let hit = *t.hits.iter().find(|h| h.row == row)?;
-        if hit.draggable(x) {
-            t.drag = Some((hit, x));
-        }
-        Some((hit, false))
+        let target = t
+            .top
+            .and_then(|top| y.checked_sub(top))
+            .filter(|_| x > 0 && x < self.dims.0.saturating_sub(2))
+            .and_then(|row| t.hits.iter().find(|h| h.row == row).copied());
+        t.drag.pointer(event, x, target)
     }
 
     fn clear(&self, w: &mut impl Write) -> io::Result<()> {
@@ -278,13 +296,29 @@ impl Screen {
         };
         self.mouse(&mut w, mode)?;
         let t = &mut self.targets;
-        if !pointer || t.dims != self.dims || t.owner != Some(owner) || self.fullscreen != t.pinned
-        {
-            t.drag = None;
-            t.top = None;
-        } else if self.height != rows.len() || !self.output.is_empty() {
+        let changed = t.dims != self.dims || t.owner != Some(owner) || self.fullscreen != t.pinned;
+        if !pointer || changed {
+            t.drag.clear();
             t.top = None;
         }
+        let last = height - rows.len();
+        let measure = if pointer && self.fullscreen {
+            // Compare pinned tracks in terminal coordinates. New transcript
+            // rows above an unmoved slider must not cancel its drag.
+            for hit in &mut hits {
+                hit.row += last;
+            }
+            t.top = Some(0);
+            false
+        } else {
+            pointer
+                && t.inline_origin(
+                    last,
+                    changed || !self.output.is_empty(),
+                    rows.len() > self.height,
+                )
+        };
+        t.drag.reconcile(&hits);
         t.hits = hits;
         t.dims = self.dims;
         t.pinned = self.fullscreen;
@@ -355,16 +389,8 @@ impl Screen {
             write!(w, "\r\x1b[{}G\x1b[?25h", self.column + 1)?;
         }
         write!(w, "\x1b[?7h\x1b[?2026l")?;
-        // Inline output can start anywhere beneath the shell. Measure the
-        // top of the live rows after the terminal has made room for them.
-        if pointer {
-            let t = &mut self.targets;
-            if pinned {
-                t.top = Some(height - rows.len());
-            } else if t.top.is_none() {
-                t.measuring += 1;
-                write!(w, "\x1b[6n")?;
-            }
+        if measure {
+            write!(w, "\x1b[6n")?;
         }
         let mut out = io::stdout().lock();
         if self.light {
@@ -513,6 +539,7 @@ impl App {
             for row in rows {
                 self.screen.print(row);
             }
+            agent.sync_card();
             tail = editable;
         }
         let cfg = &self.work[index].cfg;
@@ -577,7 +604,12 @@ impl App {
             ));
             footer = "y allow · n deny · ctrl-c stop".into();
         } else if card.focused() {
-            footer = "↑↓ choose · ←→ adjust · enter draft · esc close".into();
+            footer = if w >= 64 {
+                "↑↓ choose · ←→ adjust · space toggle · enter draft · esc close"
+            } else {
+                "↑↓ choose · ←→ · space · enter"
+            }
+            .into();
         } else if agent.busy() && e.menu.kind != Kind::Agent {
             let spinner = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"][self.frame % 10];
             if budget > 0 {
@@ -587,7 +619,14 @@ impl App {
                 ));
             }
             if footer.is_empty() {
-                footer = "ctrl-c interrupt · ctrl-t agents · /spawn in parallel".into();
+                footer = if showing && w < 54 {
+                    "tap · ctrl-g card · ctrl-c stop"
+                } else if showing {
+                    "tap to draft · ctrl-g card · ctrl-c interrupt"
+                } else {
+                    "ctrl-c interrupt · ctrl-t agents · /spawn in parallel"
+                }
+                .into();
             }
         }
         if let Some(form) = &e.form {
@@ -623,12 +662,29 @@ impl App {
                 .map(|s| stats(s, w))
                 .unwrap_or_default();
             let room = h.saturating_sub(rows.len() + draft.len() + options.len() + 1);
+            // A tall form must leave some of the live transcript in view.
+            // Keep at least a header, two content rows and a page control.
+            let context = if agent.busy() {
+                (h / 5).clamp(1, 6).min(room.saturating_sub(4))
+            } else {
+                0
+            };
+            let room = room - context;
             if room < info.len() + 3 {
                 info.clear();
             }
             let mut view = card.layout(w - 1, room.saturating_sub(info.len()));
             hits = view.hits;
-            view.rows.append(&mut info);
+            // Add usage away from the anchor. Inline forms start below the
+            // transcript, while fullscreen forms sit above the composer.
+            if self.screen.fullscreen {
+                for hit in &mut hits {
+                    hit.row += info.len();
+                }
+                view.rows.splice(0..0, info);
+            } else {
+                view.rows.append(&mut info);
+            }
             rows.splice(0..0, view.rows);
         }
         let room = h.saturating_sub(rows.len() + draft.len() + options.len() + 1);
@@ -671,9 +727,60 @@ impl App {
                 };
             }
         }
-        let style = if self.alert.is_some() { AMBER } else { SOFT };
-        let footer = self.alert.as_deref().unwrap_or(&footer);
+        let review = e
+            .review
+            .filter(|_| agent.confirm.is_none() && e.menu.kind == Kind::None);
+        let queued = (!agent.pending.is_empty()
+            && e.text.is_empty()
+            && !card.focused()
+            && agent.confirm.is_none()
+            && e.menu.kind == Kind::None)
+            .then_some("queued · ctrl-c stops and clears queue");
+        let style = if self.alert.is_some() || review.is_some() || queued.is_some() {
+            AMBER
+        } else {
+            SOFT
+        };
+        let footer = self
+            .alert
+            .as_deref()
+            .or(review)
+            .or(queued)
+            .unwrap_or(&footer);
         rows.push(format!(" {style}{}{CLEAR}", clip(footer, w - 2)));
         self.screen.draw(rows, cursor, dx, flow, agent.key, hits)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_slow_cursor_reply_survives_idle_redraws_but_not_new_output() {
+        let mut targets = Targets {
+            dims: (48, 25),
+            ..Targets::default()
+        };
+        assert!(targets.inline_origin(12, true, false));
+        for _ in 0..100 {
+            assert!(!targets.inline_origin(12, false, false));
+        }
+        assert_eq!(targets.measuring, 1);
+        assert!(targets.inline_origin(12, true, false));
+        targets.position(3);
+        assert_eq!(targets.top, None);
+        targets.position(7);
+        assert_eq!(targets.top, Some(7));
+        // A larger footer fits first, then pushes the whole card up.
+        assert!(!targets.inline_origin(10, false, true));
+        assert_eq!(targets.top, Some(7));
+        assert!(!targets.inline_origin(5, false, true));
+        assert_eq!(targets.top, Some(5));
+        assert!(!targets.inline_origin(5, true, false));
+        assert!(!targets.inline_origin(12, false, false));
+        assert_eq!(targets.top, Some(5));
+        assert!(targets.inline_origin(12, true, false));
+        assert_eq!(targets.top, None);
     }
 }

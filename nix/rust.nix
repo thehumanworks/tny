@@ -1,36 +1,38 @@
-{ lib, stdenv, cacert, rustPlatform, cmake, makeWrapper, python3, openssh, sox, wl-clipboard, xclip }:
+{ lib, stdenv, cacert, rustPlatform, cmake, makeWrapper, python3, openssh, sox, wl-clipboard, xclip, uiOnly ? false }:
 let
+  pname = if uiOnly then "tny-ui" else "tny";
+  flags = if uiOnly then [ "-p" "tny-ui" ] else [ "--workspace" ];
   manifest = builtins.fromTOML (builtins.readFile ../Cargo.toml);
   tools = [ openssh ] ++ lib.optionals stdenv.hostPlatform.isLinux [ sox wl-clipboard xclip ];
   version = (builtins.fromJSON (builtins.readFile ../release.json)).version;
 in assert manifest.workspace.package.version == version;
 rustPlatform.buildRustPackage {
-  pname = "tny";
-  inherit version;
+  inherit pname version;
   src = lib.fileset.toSource {
     root = ../.;
     fileset = lib.fileset.unions [ ../Cargo.toml ../Cargo.lock ../LICENSE ../crates ];
   };
   cargoLock.lockFile = ../Cargo.lock;
-  nativeBuildInputs = [ makeWrapper cmake python3 ];
+  nativeBuildInputs = [ python3 ] ++ lib.optionals (!uiOnly) [ makeWrapper cmake ];
   dontUseCmakeConfigure = true;
   preBuild = ''
     export HOME="$TMPDIR"
   '';
-  cargoBuildFlags = [ "--workspace" ];
-  cargoTestFlags = [ "--workspace" ];
+  cargoBuildFlags = flags;
+  cargoTestFlags = flags;
   stripAllList = lib.optional stdenv.hostPlatform.isLinux "bin";
   postInstall = ''
-    install -Dm644 crates/ui/src/tny.lua "$out/share/tny/tny.lua"
-    install -Dm644 LICENSE "$out/share/doc/tny/LICENSE"
+    install -Dm644 LICENSE "$out/share/doc/${pname}/LICENSE"
     cargo metadata --offline --locked --format-version 1 --filter-platform "${stdenv.hostPlatform.rust.rustcTarget}" \
-      | python3 ${./notices.py} > "$out/share/doc/tny/NOTICES"
+      | python3 ${./notices.py} > "$out/share/doc/${pname}/NOTICES"
+  '' + lib.optionalString (!uiOnly) ''
+    install -Dm644 crates/tny/src/rex/tny.lua "$out/share/tny/tny.lua"
     wrapProgram "$out/bin/tny" --suffix PATH : ${lib.makeBinPath tools} \
       --set-default SSL_CERT_FILE ${cacert}/etc/ssl/certs/ca-bundle.crt
   '';
   meta = {
-    description = "Programmable terminal agent";
-    mainProgram = "tny";
+    description = if uiOnly then "Interactive terminal cards and MCP tool" else "Programmable terminal agent";
+    mainProgram = pname;
     license = lib.licenses.mit;
     platforms = lib.platforms.linux ++ lib.platforms.darwin;
   };

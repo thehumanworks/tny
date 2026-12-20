@@ -1,5 +1,6 @@
 use super::{App, Event, Update, WorkerId};
 use crate::host::Host;
+use crate::rex::{self, State};
 use crate::{
     config::{Config, Wire, var},
     media,
@@ -13,10 +14,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tny_kernel::journal::Media;
-use tny_ui::{
-    self as ui, kitty,
-    rex::{self, State},
-};
+use tny_ui::{self as ui, kitty};
 
 struct Clipboard {
     worker: WorkerId,

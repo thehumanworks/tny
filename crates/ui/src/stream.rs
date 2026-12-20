@@ -6,6 +6,8 @@ struct Markdown {
     continuation: Option<Prefix>,
     table: Option<Grid>,
     tasks: bool,
+    ui: Option<card::LiveFence>,
+    archived: std::collections::BTreeSet<String>,
 }
 
 #[derive(Default)]
@@ -241,6 +243,19 @@ impl Stream {
         self.source.push_str(delta);
     }
 
+    /// Move the current controls into history after a human sends their draft.
+    /// A late continuation cannot reopen them in the same response. Unrelated
+    /// cards and subsequent responses can still present new controls.
+    pub fn take_card(&mut self) -> Canvas {
+        let card = std::mem::take(&mut self.card);
+        if !self.is_empty() {
+            self.md
+                .archived
+                .extend(card.control_ids().map(str::to_owned));
+        }
+        card
+    }
+
     /// Newly permanent rows and the editable tail for this frame.
     pub fn frame(&mut self, width: usize) -> (Vec<String>, Vec<String>) {
         self.render(width, false)
@@ -253,8 +268,13 @@ impl Stream {
             if let Some(suffix) = answer.strip_prefix(&stream.source) {
                 stream.push(suffix);
             } else {
-                stream = Self::default();
-                stream.push(answer);
+                let mut replacement = Self::default();
+                replacement.md.archived = stream.md.archived;
+                replacement.push(answer);
+                let rows = replacement.render(width, true).0;
+                stream.card.replace_from(replacement.card);
+                self.card = stream.card;
+                return rows;
             }
         }
         let rows = stream.render(width, true).0;
@@ -293,6 +313,25 @@ impl Markdown {
                 .map_or((rest, None), |(s, r)| (s, Some(r)));
             let line = line.strip_suffix('\r').unwrap_or(line);
             let complete = after.is_some() || done;
+            if let (Some(ui), Some(active)) = (&mut self.ui, cards.as_deref_mut()) {
+                if complete
+                    && fence(line).is_some_and(|(close, lang)| {
+                        close.starts_with(&ui.marker) && lang.is_empty()
+                    })
+                {
+                    ui.reject(active);
+                    out.extend(ui.rows(width));
+                    self.ui = None;
+                } else {
+                    ui.line(line, complete, active, &self.archived);
+                }
+                if !complete {
+                    tail = rest.into();
+                    break;
+                }
+                rest = after.unwrap_or_default();
+                continue;
+            }
             let plain = self.code.is_none() && self.continuation.is_none();
             if let Some(grid) = &mut self.table {
                 // A bare first column may span many lines before its first
@@ -357,31 +396,15 @@ impl Markdown {
                 }
             }
             if plain
-                && let Some(active) = cards.as_deref_mut()
+                && cards.is_some()
                 && let Some((marker, "tny-ui")) = fence(line)
             {
-                let mut end = rest.len() - after.unwrap_or_default().len();
-                let mut closed = false;
-                for row in rest[end..].split_inclusive('\n') {
-                    end += row.len();
-                    if let Some((close, "")) = fence(row)
-                        && close.starts_with(marker)
-                        && (done || row.ends_with('\n'))
-                    {
-                        closed = true;
-                        break;
-                    }
-                }
-                let mut canvas = Canvas::default();
-                canvas.update(&rest[..end], done || closed);
-                canvas.take_controls(active);
-                if !done && !closed {
-                    live = canvas.render(width);
+                if !complete {
                     tail = rest.into();
                     break;
                 }
-                out.extend(canvas.render(width));
-                rest = &rest[end..];
+                self.ui = Some(card::LiveFence::new(marker));
+                rest = after.unwrap_or_default();
                 continue;
             }
             let pending = self.line(line, width, complete, &mut out, &mut live);
@@ -392,6 +415,13 @@ impl Markdown {
                 break;
             };
             rest = next;
+        }
+        if let Some(ui) = &self.ui {
+            if done {
+                out.extend(ui.rows(width));
+            } else {
+                live.extend(ui.rows(width));
+            }
         }
         (out, live, tail)
     }

@@ -1,16 +1,21 @@
+#![doc = include_str!("../README.md")]
+
 mod card;
 mod grid;
 mod inline;
 mod stream;
 pub use stream::{Stream, markdown};
+#[cfg(feature = "terminal")]
+pub mod input;
 pub mod kitty;
 pub mod palette;
-pub mod rex;
+#[cfg(feature = "terminal")]
+pub mod panel;
 
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-pub use card::{Action, Canvas, GUIDE, Hit, Layout};
+pub use card::{Action, Canvas, CardChange, GUIDE, Hit, Layout, tool};
 
 pub const CLEAR: &str = "\x1b[0m";
 pub const INK: &str = "\x1b[38;2;221;228;233m";

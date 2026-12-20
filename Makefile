@@ -2,22 +2,25 @@ PREFIX ?= /usr/local
 BUILD ?= build
 CARGO_TARGET_DIR ?= target
 BIN = $(CARGO_TARGET_DIR)/debug/tny
+UI = $(CARGO_TARGET_DIR)/debug/tny-ui
 
 .PHONY: all debug size install format lint test verify-dispatch test-ssh quality pre-commit hooks
-.PHONY: test-rex test-intent test-media valgrind bench-composer
+.PHONY: verify-panel verify-verus test-ssh-pty test-rex test-intent test-media valgrind bench-composer
 
 all:
-	cargo build --locked --release -p tny
+	cargo build --locked --release -p tny -p tny-ui --bins
 	install -d $(BUILD)
 	install -m755 $(CARGO_TARGET_DIR)/release/tny $(BUILD)/tny
+	install -m755 $(CARGO_TARGET_DIR)/release/tny-ui $(BUILD)/tny-ui
 size: all
-	wc -c $(BUILD)/tny
+	wc -c $(BUILD)/tny $(BUILD)/tny-ui
 install: all
 	install -d $(DESTDIR)$(PREFIX)/bin
 	install -m755 $(BUILD)/tny $(DESTDIR)$(PREFIX)/bin/tny
+	install -m755 $(BUILD)/tny-ui $(DESTDIR)$(PREFIX)/bin/tny-ui
 
 debug:
-	cargo build --locked -p tny
+	cargo build --locked -p tny -p tny-ui --bins
 format:
 	cargo fmt --all
 	ruff format tests nix
@@ -28,13 +31,20 @@ lint:
 	ast-grep scan crates
 	ruff check tests nix
 	ruff format --check tests nix
-	shellcheck .githooks/pre-commit tests/formal/dispatch.sh
+	shellcheck .githooks/pre-commit tests/formal/*.sh
 	actionlint
 verify-dispatch:
 	sh tests/formal/dispatch.sh
 
+verify-panel:
+	sh tests/formal/panel.sh
+verify-verus:
+	verus --crate-type lib crates/ui/src/card/navigation.rs
+
 test: debug
 	cargo test --locked --workspace
+	cargo test --locked -p tny-ui --no-default-features
+	python3 tests/ui.py $(UI)
 	node tests/harness.mjs $(dir $(BIN))
 	node tests/signin.mjs $(dir $(BIN))
 	python3 tests/programmable.py $(BIN)
@@ -44,6 +54,10 @@ test: debug
 test-ssh: debug
 	python3 tests/workspace.py $(BIN) --ssh
 	python3 tests/kitty.py $(BIN) --ssh
+# This exercises the whole TUI through ssh -tt. It requires sshd to be able
+# to allocate a PTY, unlike the remote-workspace tests above.
+test-ssh-pty: debug
+	python3 tests/streaming.py $(BIN) --ssh
 test-rex: debug
 	python3 tests/rex.py $(BIN)
 
@@ -62,7 +76,7 @@ valgrind: debug
 		python3 tests/workspace.py $(BIN); \
 		python3 tests/streaming.py $(BIN)
 
-pre-commit: lint verify-dispatch test
+pre-commit: lint verify-dispatch verify-panel test
 quality: pre-commit test-ssh
 hooks:
 	@path=$$(git config --get core.hooksPath || true); \

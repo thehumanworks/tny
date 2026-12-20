@@ -9,6 +9,7 @@ runCommand "tny-tested-${tny.version}" {
   cp -R ${../crates} crates
   ast-grep test --skip-snapshot-tests
   ast-grep scan crates
+  ${tny}/bin/tny-ui render < crates/ui/src/demo.json | grep -q "Night train"
   node ${../tests/harness.mjs} ${tny}/bin
   node ${../tests/signin.mjs} ${tny}/bin
   export SSL_CERT_FILE="$PWD/missing-ca-bundle"

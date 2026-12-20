@@ -23,7 +23,10 @@ pub fn notify(id: &str, text: &str) -> String {
 }
 
 pub fn png(bytes: &[u8], cols: usize, rows: usize) -> String {
-    let data = B64.encode(bytes);
+    encoded(&B64.encode(bytes), cols, rows)
+}
+
+fn encoded(data: &str, cols: usize, rows: usize) -> String {
     let mut chunks = data.as_bytes().chunks(4096).peekable();
     let mut options = format!("a=T,t=d,f=100,q=2,c={},r={},", cols.max(1), rows.max(1));
     let mut out = String::new();
@@ -55,4 +58,64 @@ fn large_png_reassembles_from_kitty_chunks() {
     }
     assert_eq!(s.matches("m=0").count(), 1);
     assert_eq!(B64.decode(encoded).unwrap(), raw);
+}
+
+#[cfg(feature = "terminal")]
+pub use preview::{Preview, image_reader, thumbnail};
+
+#[cfg(feature = "terminal")]
+mod preview {
+    use super::{B64, Engine, encoded};
+    use anyhow::Result;
+    use image::{ImageFormat, ImageReader, Limits};
+    use std::io::Cursor;
+    pub fn image_reader(raw: &[u8]) -> Result<ImageReader<Cursor<&[u8]>>> {
+        let mut reader = ImageReader::new(Cursor::new(raw)).with_guessed_format()?;
+        let mut limits = Limits::default();
+        limits.max_image_width = Some(16384);
+        limits.max_image_height = Some(16384);
+        limits.max_alloc = Some(128 << 20);
+        reader.limits(limits);
+        Ok(reader)
+    }
+
+    pub struct Preview {
+        data: String,
+        width: usize,
+        height: usize,
+    }
+
+    impl Preview {
+        pub fn base64(&self) -> &str {
+            &self.data
+        }
+
+        pub fn fit(&self, max_cols: usize, max_rows: usize) -> (usize, usize) {
+            let max_cols = max_cols.clamp(1, 4096);
+            let rows = (self.height * max_cols / (self.width * 2)).clamp(1, max_rows.max(1));
+            let cols = max_cols.min((self.width * rows * 2 / self.height).max(1));
+            (cols, rows)
+        }
+
+        pub fn render(&self, max_cols: usize, max_rows: usize) -> String {
+            let (cols, rows) = self.fit(max_cols, max_rows);
+            encoded(&self.data, cols, rows)
+        }
+    }
+
+    pub fn thumbnail(raw: &[u8]) -> Result<Preview> {
+        let image = image_reader(raw)?.decode()?;
+        let image = if image.width() > 880 || image.height() > 440 {
+            image.thumbnail(880, 440)
+        } else {
+            image
+        };
+        let mut png = Cursor::new(Vec::new());
+        image.write_to(&mut png, ImageFormat::Png)?;
+        Ok(Preview {
+            data: B64.encode(png.into_inner()),
+            width: image.width() as usize,
+            height: image.height() as usize,
+        })
+    }
 }

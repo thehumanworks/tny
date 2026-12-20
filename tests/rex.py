@@ -7,21 +7,23 @@ import subprocess
 import time
 
 from programmable import BIN, answer, call, cli, service
+from streaming import Stream
 from terminal import tap
+
+form = Stream()
 
 
 def fixture(h):
     request = h.body()
     assert h.path == "/v1/responses"
     if any(item.get("content") == "Show controls" for item in request["input"]):
-        card = {
-            "id": "settings",
-            "title": "Settings",
-            "checks": [["Lint", False]],
-            "slider": {"name": "Jobs", "min": 1, "max": 10, "value": 2},
-            "choices": [["Inspect", "/inspect"]],
-        }
-        answer(h, "~~~tny-ui\n" + json.dumps(card) + "\n~~~")
+        # The first controls must work over Rex before the record closes.
+        form.data.put(
+            '~~~tny-ui\n{"id":"settings","title":"Settings",'
+            '"slider":{"name":"Jobs","min":1,"max":10,"value":2},'
+            '"checks":[{"id":"lint","label":"Lint","checked":false}'
+        )
+        form.respond(h)
     elif any(item.get("type") == "function_call_output" for item in request["input"]):
         answer(h, "Task finished")
     else:
@@ -212,6 +214,11 @@ with service(fixture) as (root, env):
         visible("☑ Lint")
         tap_label("‹ 2 ›", 45)
         visible("> Jobs = 10 · Lint")
+        form.data.put('],"choices":[["Inspect","/inspect"]]}\n~~~\nSettings ready\n')
+        view = visible("Settings ready")
+        assert "> Jobs = 10 · Lint" in view and "○ Inspect" in view
+        form.data.put(None)
+        status("done")
         do("tny_f")
         height = 20
         term("resize", "columns=35", f"rows={height}")

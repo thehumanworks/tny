@@ -786,6 +786,8 @@ def test_cards():
         req = h.body()
         requests.append(req)
         if len(requests) == 1:
+            assert [t["name"] for t in req["tools"]] == ["terminal"]
+            assert "tny-ui" in req["instructions"] and "roomy" in req["instructions"]
             img, user = req["input"][0]["content"]
             assert (
                 img["image_url"].endswith(base64.b64encode(PNG).decode())
@@ -794,6 +796,9 @@ def test_cards():
             card = {
                 "id": "build",
                 "title": "Jobs",
+                "badge": "CI",
+                "steps": [["Build", "done"], ["Test", "active"]],
+                "accent": "lilac",
                 "slider": {"name": "Count", "min": 1, "max": 8, "value": 2},
                 "choices": [["Run", "!touch forbidden"]],
                 "bars": [["Build", "37.96"], ["Test", 52]],
@@ -815,6 +820,7 @@ def test_cards():
             + "\x1b[201~show\r"
         )
         t.expect("37.96")
+        t.expect("✓ Build")
         t.expect("Count  ‹ 2 ›")
         t.expect("ctrl-g card")
         t.send("\x07\x1b[C\t\r")
