@@ -34,12 +34,15 @@ enum Layout {
 enum Event {
     Out,
     Resize,
+    // Two resizes before Tiny redraws, as when a keyboard animates.
+    Burst,
     Menu,
 }
 
-const EVENTS: [(Event, &str); 3] = [
+const EVENTS: [(Event, &str); 4] = [
     (Event::Out, "Out"),
     (Event::Resize, "Resize"),
+    (Event::Burst, "Burst"),
     (Event::Menu, "Menu"),
 ];
 
@@ -309,14 +312,14 @@ impl Run {
                 self.printed += 1;
                 self.print(LINES[self.printed]);
             }
-            Event::Resize => {
-                let height = if self.vt.rows.len() == SHORT {
-                    TALL
-                } else {
-                    SHORT
-                };
-                self.vt.resize(height);
-                self.screen.dims = (WIDTH, height);
+            Event::Resize | Event::Burst => {
+                let height = self.vt.rows.len();
+                let other = if height == SHORT { TALL } else { SHORT };
+                self.vt.resize(other);
+                if matches!(event, Event::Burst) {
+                    self.vt.resize(height);
+                }
+                self.screen.dims = (WIDTH, self.vt.rows.len());
             }
             Event::Menu => self.menu = !self.menu,
         }

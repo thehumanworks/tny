@@ -11,7 +11,7 @@ CONSTANT Layout
 VARIABLE s
 
 Init == s \in {x \in Initial : x.layout = Layout}
-Next == \E e \in {"Out", "Resize", "Menu"} : s' = Step(s, e)
+Next == \E e \in {"Out", "Resize", "Burst", "Menu"} : s' = Step(s, e)
 Spec == Init /\ [][Next]_s
 
 Block == IF s.menu THEN <<"R", "C", "O", "F">> ELSE <<"R", "C", "F">>
