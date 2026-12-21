@@ -5,7 +5,7 @@ BIN = $(CARGO_TARGET_DIR)/debug/tny
 UI = $(CARGO_TARGET_DIR)/debug/tny-ui
 
 .PHONY: all debug size install format lint test verify-dispatch test-ssh quality pre-commit hooks
-.PHONY: verify-panel verify-verus test-ssh-pty test-rex test-intent test-media valgrind bench-composer
+.PHONY: verify-panel verify-screen verify-verus test-ssh-pty test-rex test-intent test-media valgrind bench-composer
 
 all:
 	cargo build --locked --release -p tny -p tny-ui --bins
@@ -38,6 +38,8 @@ verify-dispatch:
 
 verify-panel:
 	sh tests/formal/panel.sh
+verify-screen:
+	sh tests/formal/screen.sh
 verify-verus:
 	verus --crate-type lib crates/ui/src/card/navigation.rs
 
@@ -76,7 +78,7 @@ valgrind: debug
 		python3 tests/workspace.py $(BIN); \
 		python3 tests/streaming.py $(BIN)
 
-pre-commit: lint verify-dispatch verify-panel test
+pre-commit: lint verify-dispatch verify-panel verify-screen test
 quality: pre-commit test-ssh
 hooks:
 	@path=$$(git config --get core.hooksPath || true); \
