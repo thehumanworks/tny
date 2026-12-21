@@ -80,8 +80,14 @@ with service(fixture) as (root, env), contextlib.ExitStack() as stack:
                 intro = read(master, b"@ files")
                 if "--fullscreen" in args:
                     assert b"\033[?1000h\033[?1006h" in intro
+                    # The visible cursor sits on the wide character, not a painted copy.
                     os.write(master, "a界\033[D".encode())
-                    read(master, "\033[7m界\033[27m".encode())
+                    seen = b""
+                    while "a界".encode() not in seen or not seen.endswith(
+                        b"\033[5G\033[?25h\033[?7h\033[?2026l"
+                    ):
+                        seen += read(master, b"\033[?2026l")
+                    assert b"\033[7m" not in seen
                     os.write(master, b"\x15\033[102:70;5:1u\033[102:70;5:3u")
                     read(master, b"\033[?1000l\033[?1006l")
                     os.write(master, b"\033[27;5;102~")

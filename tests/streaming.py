@@ -56,19 +56,28 @@ def lines(t, count):
 
 
 def position(t, row, mouse):
+    """Wait until the visible cursor rests in the input box, on row if given."""
     limit = time.monotonic() + 5
     while time.monotonic() < limit:
         fields = t.tmux(
-            "display-message", "-p", "#{alternate_on} #{cursor_y} #{mouse_any_flag}"
+            "display-message",
+            "-p",
+            "#{alternate_on} #{cursor_y} #{cursor_flag} #{mouse_any_flag}",
         )
         view = t.screen()
-        alt, cursor, enabled = fields.strip().split()
+        alt, cursor, shown, enabled = fields.strip().split()
+        rows = view.splitlines()
+        at = int(cursor)
         if (
             alt == "0"
             and enabled == str(int(mouse))
-            and (mouse or int(cursor) == row)
-            and len(view.splitlines()) > row
-            and ">" in view.splitlines()[row]
+            and shown == "1"
+            and at == (at if row is None else row)
+            and len(rows) > at + 1
+            and at > 0
+            and rows[at].startswith(" >")
+            and rows[at - 1].startswith(" ╭─")
+            and rows[at + 1].startswith(" @ files")
         ):
             return view
         time.sleep(0.02)
@@ -144,7 +153,10 @@ def test_fullscreen():
         terminal(BIN, root, env, "--fullscreen", cols=120, rows=22) as t,
     ):
         t.expect("ctrl-f inline")
-        position(t, 20, True)
+        # The intro starts at the top and the input box follows it. Blank rows
+        # stay below, where a shorter pane removes them before the transcript.
+        view = position(t, 5, True)
+        assert view.splitlines()[1].startswith(" ▞▚  tny"), view
         t.tmux("set-option", "-w", "alternate-screen", "off")
         t.send("draft")
         t.tmux("send-keys", "C-f")
@@ -168,12 +180,21 @@ def test_fullscreen():
         t.tmux("send-keys", "C-a", "Right", "B", "Left", "C", "End", "D")
         t.expect("> ACBD")
         assert t.tmux("display-message", "-p", "#{alternate_on}").strip() == "0"
+        # A phone keyboard opens, closes and opens again. Nothing moves.
+        for rows in [9, 24, 9, 22]:
+            t.size(120, rows)
+            view = position(t, 5, True)
+            assert view.splitlines()[1].startswith(" ▞▚  tny"), view
+            assert history(t).count("▞▚  tny") == 1, history(t)
+        # Narrower panes split full-width rows. tmux then moves the oldest
+        # rows into its history, exactly once.
         for cols, rows in [(70, 14), (120, 24), (42, 9), (108, 21)]:
             t.size(cols, rows)
-            view = position(t, rows - 2, True)
+            view = position(t, None, True)
             assert view.count("> ACBD") == 1 and history(t).count("ACBD") == 1, view
+            assert history(t).count("▞▚  tny") == 1, history(t)
     print(
-        "ok  primary-screen fullscreen pins the composer, toggles and keeps tmux keys and drafts"
+        "ok  primary-screen fullscreen keeps the intro and input box visible, toggles and keeps tmux keys and drafts"
     )
 
 

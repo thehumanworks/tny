@@ -40,6 +40,64 @@ def wait_for(get, predicate):
     raise AssertionError(value)
 
 
+def phone(rex, env):
+    """Start fullscreen with the iPhone keyboard already open, then toggle it."""
+    created = json.loads(rex("new", "phone", "--shell=none", "--json", "--", "/bin/sh"))
+    session = created["session_id"]
+    block = created["initial_windows"][0]["block_ids"][0]
+
+    def term(name, payload=None):
+        args = ["-s", session, "do", "-b", block, "com.superlogical.terminal." + name]
+        if payload is not None:
+            args += ["--args", json.dumps(payload)]
+        return json.loads(rex(*args, "--json"))
+
+    def state():
+        rows = term("size")["rows"]
+        # Escape-sequence capture keeps trailing blank rows. Text capture does not.
+        vt = term("format", {"format": "vt"})["content"]
+        everything = re.sub(r"\x1b\[[0-9;:?]*[A-Za-z]", "", vt).split("\r\n")
+        shown = 25 in {m["number"] for m in term("modes")["modes"] if m["set"]}
+        return everything, everything[len(everything) - rows :], shown
+
+    def settled(columns, rows):
+        term("resize", {"columns": columns, "rows": rows})
+        last = [None]
+
+        def ready(value):
+            # Accept only a quiet frame. A stale frame can match before the redraw.
+            previous, last[0] = last[0], value
+            _, screen, shown = value
+            return value == previous and len(screen) == rows and shown
+
+        everything, screen, _ = wait_for(state, ready)
+        rule = next(i for i, row in enumerate(screen) if row.startswith(" ╭─"))
+        top = next(i for i, row in enumerate(screen) if "▞▚" in row)
+        # The input box sits below the intro, which ends with one blank row.
+        # Blank rows only follow the input box. tmux checks the cursor row.
+        assert screen[rule + 1].startswith(" > "), screen
+        assert screen[rule + 2].startswith(" @ files"), screen
+        assert screen[rule - 2].strip() == "test  ·  local", screen
+        assert not screen[rule - 1].strip(), screen
+        assert top < rule and sum("▞▚" in row for row in everything) == 1, everything
+        assert all(not row.strip() for row in screen[rule + 3 :]), screen
+
+    term("resize", {"columns": 46, "rows": 22})
+    term("write", {"data": "echo shell line\r"})
+    term(
+        "write",
+        {
+            "data": f"exec {BIN} --fullscreen --provider local --wire-api responses"
+            f" --base-url {env['OPENAI_BASE_URL']} --model test\r"
+        },
+    )
+    # Keyboard open at launch, closed, open again, then another client takes over.
+    for columns, rows in [(46, 22), (46, 43), (46, 22), (46, 43), (80, 24), (46, 43)]:
+        settled(columns, rows)
+    rex("kill", session)
+    print("ok  Rex phone keyboard keeps the header and input box visible in fullscreen")
+
+
 with service(fixture) as (root, env):
     env.update(SHELL="/bin/sh", PATH=str(BIN.parent) + os.pathsep + env["PATH"])
     path = root / ".config/rex/init.lua"
@@ -235,5 +293,6 @@ with service(fixture) as (root, env):
         print(
             "ok  Rex button events, phone resize, live controls, keyboard and pointer release"
         )
+        phone(rex, env)
     finally:
         rex("server", "stop")

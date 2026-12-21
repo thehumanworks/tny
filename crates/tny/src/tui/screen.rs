@@ -10,6 +10,9 @@ use unicode_width::UnicodeWidthStr;
 
 pub use input::size;
 
+#[cfg(test)]
+mod model;
+
 #[derive(Default)]
 enum Buffer {
     #[default]
@@ -27,14 +30,13 @@ struct Targets {
     dims: (usize, usize),
     top: Option<usize>,
     measuring: usize,
-    pinned: bool,
 }
 
 impl Targets {
     fn position(&mut self, row: usize) {
         if self.measuring > 0 {
             self.measuring -= 1;
-            if self.measuring == 0 && !self.pinned && row < self.dims.1 {
+            if self.measuring == 0 && row < self.dims.1 {
                 self.top = Some(row);
             }
         }
@@ -252,13 +254,34 @@ impl Screen {
 
     fn draw(
         &mut self,
+        rows: Vec<String>,
+        cursor: usize,
+        col: usize,
+        owner: WorkerId,
+        hits: Vec<Hit>,
+    ) -> io::Result<()> {
+        let w = self.frame(rows, cursor, col, owner, hits)?;
+        let mut out = io::stdout().lock();
+        if self.light {
+            out.write_all(&palette::on_light(&w))?;
+        } else {
+            out.write_all(&w)?;
+        }
+        out.flush()
+    }
+
+    // Fullscreen and inline share one geometry: the live rows follow the
+    // transcript and stay inside the pane. Blank rows can only sit below the
+    // input box, where a shorter terminal removes them before any transcript
+    // row. tests/formal/Screen.tla checks this against Ghostty and tmux resizes.
+    fn frame(
+        &mut self,
         mut rows: Vec<String>,
         cursor: usize,
         col: usize,
-        mut flow: usize,
         owner: WorkerId,
         mut hits: Vec<Hit>,
-    ) -> io::Result<()> {
+    ) -> io::Result<Vec<u8>> {
         let (width, height) = self.dims;
         let mut cursor = cursor;
         let mut col = col;
@@ -269,12 +292,10 @@ impl Screen {
             // then discard the bottom of this temporary view without saving it.
             cursor = 0;
             col = 0;
-            flow = 0;
         }
         let cut = rows.len().saturating_sub(height);
         rows.drain(..cut);
         let cursor = cursor.saturating_sub(cut);
-        flow = flow.saturating_sub(cut);
         let mut w = Vec::new();
         write!(w, "\x1b[?2026h\x1b[?25l")?;
         w.write_all(self.controls.as_bytes())?;
@@ -296,32 +317,20 @@ impl Screen {
         };
         self.mouse(&mut w, mode)?;
         let t = &mut self.targets;
-        let changed = t.dims != self.dims || t.owner != Some(owner) || self.fullscreen != t.pinned;
+        let changed = t.dims != self.dims || t.owner != Some(owner);
         if !pointer || changed {
             t.drag.clear();
             t.top = None;
         }
-        let last = height - rows.len();
-        let measure = if pointer && self.fullscreen {
-            // Compare pinned tracks in terminal coordinates. New transcript
-            // rows above an unmoved slider must not cancel its drag.
-            for hit in &mut hits {
-                hit.row += last;
-            }
-            t.top = Some(0);
-            false
-        } else {
-            pointer
-                && t.inline_origin(
-                    last,
-                    changed || !self.output.is_empty(),
-                    rows.len() > self.height,
-                )
-        };
+        let measure = pointer
+            && t.inline_origin(
+                height - rows.len(),
+                changed || !self.output.is_empty(),
+                rows.len() > self.height,
+            );
         t.drag.reconcile(&hits);
         t.hits = hits;
         t.dims = self.dims;
-        t.pinned = self.fullscreen;
         t.owner = pointer.then_some(owner);
         if reading {
             match self.buffer {
@@ -338,7 +347,8 @@ impl Screen {
             self.clear(&mut w)?;
         }
         if self.fullscreen && !reading && !self.started {
-            // The entire primary pane is ours. Scroll any old shell text into history.
+            // The entire primary pane is ours. Scroll any old shell text into
+            // history and start the transcript at the top.
             write!(w, "{}\x1b[H", "\r\n".repeat(height - 1))?;
         }
         if !reading {
@@ -346,11 +356,10 @@ impl Screen {
             self.output.clear();
         }
         self.started = true;
-        let pinned = self.fullscreen && !reading;
-        if pinned || pointer {
-            // Reserve the rows needed for controls before pinning them below
-            // the transcript. Keep the real cursor at the end of committed text
-            // between frames so the terminal reflows it together with that text.
+        if pointer {
+            // Reserve the rows needed for controls below the transcript. Keep
+            // the real cursor at the end of committed text between frames so
+            // the terminal reflows it together with that text.
             let n = rows.len().saturating_sub(1);
             if n > 0 {
                 write!(w, "{}\x1b[{n}A", "\r\n".repeat(n))?;
@@ -359,14 +368,7 @@ impl Screen {
         }
         write!(w, "\x1b[?7l")?;
         for (i, row) in rows.iter().enumerate() {
-            if pinned && i == flow {
-                // tmux may resize the pane before updating the PTY's winsize.
-                write!(w, "\x1b[9999d")?;
-                let back = rows.len() - i - 1;
-                if back > 0 {
-                    write!(w, "\x1b[{back}A")?;
-                }
-            } else if i != 0 {
+            if i != 0 {
                 write!(w, "\r\n")?;
             }
             write!(w, "\r\x1b[2K{row}{CLEAR}")?;
@@ -374,7 +376,7 @@ impl Screen {
         self.height = rows.len();
         self.above.clear();
         self.column = 0;
-        if pinned || pointer {
+        if pointer {
             write!(w, "\x1b8")?;
         } else if reading {
             write!(w, "\x1b[H")?;
@@ -392,13 +394,7 @@ impl Screen {
         if measure {
             write!(w, "\x1b[6n")?;
         }
-        let mut out = io::stdout().lock();
-        if self.light {
-            out.write_all(&palette::on_light(&w))?;
-        } else {
-            out.write_all(&w)?;
-        }
-        out.flush()
+        Ok(w)
     }
 }
 impl Drop for Screen {
@@ -484,7 +480,7 @@ fn menu(e: &Editor, width: usize, height: usize) -> (Vec<String>, String) {
     (rows, footer)
 }
 
-fn draft(e: &Editor, width: usize, pinned: bool) -> (Vec<String>, usize, usize) {
+fn draft(e: &Editor, width: usize, parked: bool) -> (Vec<String>, usize, usize) {
     use unicode_segmentation::UnicodeSegmentation;
     let limit = width.saturating_sub(5);
     let mut rows = vec![String::new()];
@@ -517,8 +513,9 @@ fn draft(e: &Editor, width: usize, pinned: bool) -> (Vec<String>, usize, usize) 
         .map(|(i, line)| {
             let marker = if i == 0 { "> " } else { "  " };
             let mut body = pad(&line, width - 4);
-            if pinned && i == y {
-                // Paint a block cursor over the whole displayed grapheme.
+            if parked && i == y {
+                // The real cursor rests above live controls. Paint a block
+                // cursor over the whole displayed grapheme instead.
                 let mut at = 0;
                 for (byte, g) in body.grapheme_indices(true) {
                     if at == x {
@@ -541,7 +538,7 @@ impl App {
         if self.screen.reading() {
             return self
                 .screen
-                .draw(Vec::new(), 0, 0, 0, self.work[self.active].key, vec![]);
+                .draw(Vec::new(), 0, 0, self.work[self.active].key, vec![]);
         }
         let (w, h) = self.screen.dims;
         let mut rows = vec![];
@@ -612,7 +609,7 @@ impl App {
             && agent.draft.is_none()
             && e.form.is_none()
             && e.menu.kind == Kind::None;
-        let (draft, dy, dx) = draft(e, w, self.screen.fullscreen || showing);
+        let (draft, dy, dx) = draft(e, w, showing);
         let budget = h.saturating_sub(rows.len() + draft.len() + options.len() + 2);
         if let Some((command, _)) = &agent.confirm
             && agent.draft.is_none()
@@ -680,16 +677,8 @@ impl App {
             let (height, mut info) = card_space((w, h), room, agent.busy(), usage);
             let mut view = card.layout(w - 1, height);
             hits = view.hits;
-            // Add usage away from the anchor. Inline forms start below the
-            // transcript, while fullscreen forms sit above the composer.
-            if self.screen.fullscreen {
-                for hit in &mut hits {
-                    hit.row += info.len();
-                }
-                view.rows.splice(0..0, info);
-            } else {
-                view.rows.append(&mut info);
-            }
+            // Forms start below the transcript. Add usage away from that anchor.
+            view.rows.append(&mut info);
             rows.splice(0..0, view.rows);
         }
         let room = h.saturating_sub(rows.len() + draft.len() + options.len() + 1);
@@ -753,7 +742,7 @@ impl App {
             .or(queued)
             .unwrap_or(&footer);
         rows.push(format!(" {style}{}{CLEAR}", clip(footer, w - 2)));
-        self.screen.draw(rows, cursor, dx, flow, agent.key, hits)
+        self.screen.draw(rows, cursor, dx, agent.key, hits)
     }
 }
 
