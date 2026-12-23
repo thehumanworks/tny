@@ -632,8 +632,13 @@ def test_card_order():
         reply.data.put(" continues.\n")
         reply.data.put(None)
         t.expect("tok/s")
-        t.size(50, 20)
-        view = t.expect_all(*order, "Following text continues.")
+        cols = 50
+        t.size(cols, 20)
+        # tmux can reflow the old card before Tiny has processed the resize.
+        # Wait for its new bottom edge before using a row as a click target.
+        # Tiny leaves the final column free and the two corners use one each.
+        edge = "╰" + "─" * (cols - 3) + "╯"
+        view = t.expect_all(*order, "Following text continues.", edge)
         t.send(tap(view, "○ Select"))
         t.expect_all("● Select", "> Yes")
         assert len(reply.requests) == 1
