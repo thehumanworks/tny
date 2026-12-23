@@ -1,6 +1,7 @@
 mod commands;
 mod editor;
 mod history;
+mod review;
 mod screen;
 mod terminal;
 
@@ -53,6 +54,7 @@ struct Worker {
     failed: bool,
     backlog: VecDeque<String>,
     streaming: Stream,
+    reviews: review::Reviews,
     card_stats: Option<String>,
     voice: Option<oneshot::Sender<()>>,
     return_audio: Option<oneshot::Sender<String>>,
@@ -68,6 +70,7 @@ impl Worker {
         Self {
             key,
             cfg,
+            reviews: review::Reviews::new(session.is_some()),
             session,
             id,
             title: format!("Agent {n}"),
@@ -395,6 +398,7 @@ impl App {
     fn archive_card(&mut self, i: usize) {
         let w = self.screen.dims.0;
         let worker = &mut self.work[i];
+        worker.reviews = review::Reviews::default();
         let mut card = worker.streaming.take_card();
         if card.controls() == 0 {
             return;
@@ -474,7 +478,8 @@ impl App {
             }
             Notice::Message(s) => {
                 let w = self.screen.dims.0 - 1;
-                let rows = a.streaming.finish(Some(&s), w);
+                let (rows, docs) = a.streaming.finish_marked(Some(&s), w);
+                a.reviews.receive(&a.id, a.key, docs);
                 a.sync_card();
                 if !rows.is_empty() {
                     self.line(i, rows.join("\n"));
@@ -514,7 +519,7 @@ impl App {
             Notice::Stats(u) => {
                 // Retain visible partial text if the request was interrupted.
                 if !a.streaming.is_empty() {
-                    let rows = a.streaming.finish(None, self.screen.dims.0 - 1);
+                    let (rows, _) = a.streaming.finish_marked(None, self.screen.dims.0 - 1);
                     a.sync_card();
                     if !rows.is_empty() {
                         self.line(i, rows.join("\n"));
@@ -542,6 +547,7 @@ impl App {
                 a.stop = None;
                 a.failed = error.is_some();
                 if let Some(e) = error {
+                    a.reviews = review::Reviews::default();
                     self.line(i, format!(" {ROSE}tny: {}", clean(&e)));
                     self.publish(i, State::Error, "Agent stopped");
                 } else {

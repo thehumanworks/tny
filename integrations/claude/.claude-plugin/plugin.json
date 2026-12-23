@@ -1,0 +1,7 @@
+{
+  "name": "tny-inline",
+  "author": {"name": "The Human Works"},
+  "network": {"hosts": []},
+  "version": "1.0.0",
+  "description": "Review completed tny-md blocks in Claude Code and append an unsent draft."
+}

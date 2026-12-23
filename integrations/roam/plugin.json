@@ -1,0 +1,9 @@
+{
+  "$schema": "https://pi.dev/schemas/pi-roam-plugin.schema.json",
+  "name": "tny.reviews",
+  "version": "0.1.0",
+  "title": "Tiny reviews",
+  "description": "Review a form inside a conversation and keep the checked draft private until you share it.",
+  "default": "off",
+  "requires": ["pi.harness", "pi.transcript"]
+}

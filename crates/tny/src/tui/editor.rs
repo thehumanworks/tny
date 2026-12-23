@@ -77,6 +77,13 @@ struct CardReply {
     trailing: bool,
 }
 
+// Editing a recalled line must never change how the parked draft is sent.
+struct HistoryCursor {
+    index: usize,
+    draft: String,
+    literal: bool,
+}
+
 #[derive(Default)]
 pub struct Editor {
     pub text: String,
@@ -89,12 +96,12 @@ pub struct Editor {
     pub review: Option<&'static str>,
     card_reply: Option<CardReply>,
     history: Vec<String>,
-    position: Option<usize>,
-    draft: String,
+    browsing: Option<HistoryCursor>,
 }
 
 impl Editor {
     pub fn set(&mut self, text: impl Into<String>) {
+        self.browsing = None;
         self.review = None;
         self.card_reply = None;
         self.text = text.into();
@@ -107,8 +114,6 @@ impl Editor {
         self.set("");
         self.literal = false;
         self.form = None;
-        self.position = None;
-        self.draft.clear();
     }
     pub fn cancel(&mut self) {
         if let Some(form) = self.form.take() {
@@ -192,6 +197,7 @@ impl Editor {
         // Keep the insertion point even if the last check was just cleared.
         // The cursor may have moved on to a user-written suffix.
         mark.span = start..self.at;
+        self.browsing = None;
         self.literal = mark.literal || !text.is_empty();
         self.card_reply = Some(mark);
         if cursor > old.end {
@@ -211,6 +217,33 @@ impl Editor {
         self.replace(self.at..self.at, s);
         self.hidden = false;
         self.queued = None;
+    }
+
+    /// A submitted form inserts one literal value. It never replaces the
+    /// mark owned by an unrelated legacy card.
+    pub(super) fn stage(&mut self, value: &str) -> bool {
+        let before = &self.text[..self.at];
+        let after = &self.text[self.at..];
+        let mut text = String::new();
+        if !before.is_empty() && !before.ends_with(char::is_whitespace) {
+            text.push(' ');
+        }
+        text.push_str(value);
+        if !after.is_empty() && !after.starts_with(char::is_whitespace) {
+            text.push(' ');
+        }
+        if value.is_empty() || self.text.len() + text.len() > 4 << 20 {
+            return false;
+        }
+        self.insert(&text);
+        self.browsing = None;
+        if let Some(mark) = &mut self.card_reply {
+            mark.literal = true;
+        }
+        self.literal = true;
+        self.hidden = true;
+        self.menu = Menu::default();
+        true
     }
     pub fn replace_token(&mut self, s: &str) {
         self.replace(self.menu.begin..self.at, s);
@@ -266,21 +299,25 @@ impl Editor {
                     return false;
                 }
                 let n = self.history.len();
-                let i = self.position.unwrap_or(n);
-                if i == n {
-                    self.draft = self.text.clone();
-                }
-                let j = if back {
-                    i.saturating_sub(1)
-                } else {
-                    (i + 1).min(n)
-                };
-                self.set(if j < n {
-                    self.history[j].clone()
-                } else {
-                    self.draft.clone()
+                let mut cursor = self.browsing.take().unwrap_or_else(|| HistoryCursor {
+                    index: n,
+                    draft: self.text.clone(),
+                    literal: self.literal,
                 });
-                self.position = Some(j);
+                cursor.index = if back {
+                    cursor.index.saturating_sub(1)
+                } else {
+                    (cursor.index + 1).min(n)
+                };
+                if cursor.index < n {
+                    self.set(self.history[cursor.index].clone());
+                    // remember() only records non-literal entries.
+                    self.literal = false;
+                    self.browsing = Some(cursor);
+                } else {
+                    self.set(cursor.draft);
+                    self.literal = cursor.literal;
+                }
             }
             Key::Escape => {
                 self.hidden = true;
@@ -492,4 +529,61 @@ pub fn efforts<'a>(cfg: &Config, models: &'a [Model]) -> Vec<&'a str> {
         values.extend(["none", "minimal", "low", "medium", "high", "xhigh", "max"]);
     }
     values
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn literal_drafts_survive_history_edits_and_restaging() {
+        for label in ["!touch never", "/clear"] {
+            let mut editor = Editor::default();
+            for text in ["older", "newer"] {
+                editor.set(text);
+                editor.remember();
+            }
+            editor.reset();
+            assert!(editor.stage(label));
+            for key in [
+                Key::Up,
+                Key::Up,
+                Key::Ctrl('a'),
+                Key::Ctrl('k'),
+                Key::Down,
+                Key::Down,
+            ] {
+                editor.key(key);
+            }
+            assert_eq!(editor.text, label);
+            assert!(editor.literal);
+            assert_eq!(editor.trigger().0, Kind::None);
+            editor.remember();
+            assert_eq!(editor.history, ["older", "newer"]);
+
+            // Staging while viewing history creates the new current draft.
+            // Its predecessor must not replace it on the next round trip.
+            for legacy in [false, true] {
+                editor.key(Key::Up);
+                assert_eq!(editor.text, "newer");
+                assert!(!editor.literal);
+                editor.key(Key::End);
+                if legacy {
+                    editor.reply(label);
+                } else {
+                    assert!(editor.stage(label));
+                }
+                editor.key(Key::Up);
+                editor.key(Key::Down);
+                assert_eq!(editor.text, format!("newer {label}"));
+                assert!(editor.literal);
+            }
+            editor.reset();
+            editor.set("/clear");
+            editor.key(Key::BackTab);
+            editor.key(Key::Down);
+            assert!(!editor.literal);
+            assert_eq!(editor.trigger().0, Kind::Command);
+        }
+    }
 }

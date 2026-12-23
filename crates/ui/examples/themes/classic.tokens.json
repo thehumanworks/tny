@@ -1,0 +1,66 @@
+{
+  "color": {
+    "canvas": {
+      "$type": "color",
+      "$value": {
+        "colorSpace": "srgb",
+        "components": [
+          0,
+          0,
+          0
+        ]
+      }
+    },
+    "ink": {
+      "$type": "color",
+      "$value": {
+        "colorSpace": "srgb",
+        "components": [
+          1,
+          1,
+          1
+        ]
+      }
+    },
+    "muted": {
+      "$type": "color",
+      "$value": {
+        "colorSpace": "srgb",
+        "components": [
+          0.75686,
+          0.75686,
+          0.75686
+        ]
+      }
+    },
+    "border": {
+      "$type": "color",
+      "$value": {
+        "colorSpace": "srgb",
+        "components": [
+          0.53725,
+          0.53725,
+          0.53725
+        ]
+      }
+    },
+    "accent": {
+      "$type": "color",
+      "$value": "{color.ink}"
+    },
+    "onAccent": {
+      "$type": "color",
+      "$value": "{color.canvas}"
+    }
+  },
+  "space": {
+    "gap": {
+      "$type": "number",
+      "$value": 1
+    },
+    "pad": {
+      "$type": "number",
+      "$value": 1
+    }
+  }
+}

@@ -1,17 +1,134 @@
-# Tiny UI
+# tny-ui
 
-Turn a model's structured answer into terminal cards. The calling model picks the components. The Rust library validates the data, lays it out in terminal cells and handles input. It needs no Tiny process, model credentials, session store or second inference call.
+Write a short Markdown document with native controls. Render it in a terminal, pass it to a host through JSON lines, or run the Rust layout engine in your own event loop. You can use all three without Tiny, a model, a login or a display server.
 
-## Try it
+## Try a review
 
-From the repository root, run `cargo run --locked -p tny-ui -- demo` or `nix run .#tny-ui -- demo`. Install just the tool with `cargo install --locked --path crates/ui`. The terminal adapter supports Linux and macOS, including a shell reached over SSH.
+From this repository, build only the UI and ask for a title.
 
-* `tny-ui demo` opens an interactive sample with fictional data.
-* `tny-ui view file.json` opens one form and prints its result when the terminal closes.
-* `tny-ui render < file.json` draws once. Redirect stdout for plain text.
-* `tny-ui schema` prints the tool description and JSON Schema.
+```sh
+cargo build --locked -p tny-ui --bin tny-ui
+UI=target/debug/tny-ui
+"$UI" view --text '<form id="cover"><input id="title" label="Title" required /><button action="submit">Submit</button></form>'
+```
 
-## Give an agent one tool
+Type a title. Press Tab, then Enter. The viewer returns a single JSON result after restoring the terminal. Escape cancels and returns `{"status":"cancelled"}`. The result is data for the caller. It never sends a chat message or authorizes an external action.
+
+Save this as `review.tny.md`. The first three lines select the format.
+
+```text
+---
+tny: 1
+---
+## Print a proof
+Check the quantity before ordering.
+
+<form id="proof">
+  <slider id="copies" label="Copies" min="1" max="10" value="3" />
+  <check id="rush">Express delivery</check>
+  <when for="rush"><text tone="accent">Arrives tomorrow</text></when>
+  <row>
+    <button action="submit">Review</button>
+    <button action="cancel" variant="secondary">Cancel</button>
+  </row>
+</form>
+```
+
+```sh
+"$UI" check review.tny.md
+"$UI" render review.tny.md --width 48
+"$UI" view review.tny.md --theme spruce
+"$UI" view - < review.tny.md > answer.json
+"$UI" render --text '<button action="submit">Submit</button>'
+```
+
+Use `cargo install --locked --path crates/ui` for a local install. From an extracted package use `cargo install --locked --path .`. The CLI is `tny-ui`. The Rust crate name is `tny_ui`.
+
+| What you need | Command or API |
+| --- | --- |
+| Read a file, standard input or a short snippet | `render FILE`, `render -` or `render --text TEXT`. Only `--text` can omit the header. |
+| Edit a form | `view FILE`, `view -` or `view --text TEXT`. A Unix terminal must be available. |
+| Check several files in a build | `check --json FILE...` writes one JSON line per input, with a nonzero exit on failure. `check --json -` reads one file. |
+| Get ordered validated nodes | `compile FILE` returns a versioned document. `components` returns the registry. |
+| Find controls in finished chat text | `fences -` reads up to 1 MiB and returns zero-based UTF-8 byte ranges. The end is exclusive. Invalid candidates contain no source. |
+| Own the screen in another language | `bridge --stdio` uses one private process per controller. See [the protocol](BRIDGE.md). |
+| Offer a simple form in a supporting client | `mcp --prompt auto` requests native MCP form elicitation. `mcp` alone previews. |
+
+`view` and the POSIX MCP and paired-viewer drivers run on Linux and macOS. Windows can build the parser, renderer, checker, JSON bridge and non-interactive CLI. The portable Rust core has no terminal dependency. The non-Linux checks are cross-compiles. They do not exercise keyboard input on those systems.
+
+## Write a document
+
+In a finished assistant reply put the complete file, including the header, in a top-level `tny-md` Markdown fence. Prose can precede, follow or separate fences. Each occurrence is independent, even when its text repeats. A host must never infer a button from ordinary chat or from a partial response. Inside an opted-in file, code spans and fenced code remain examples. Keep top-level components at the margin. Indent children for readability. If a list, quote or indentation makes a code boundary ambiguous, move the tag outside the list or write an explicit fenced example.
+
+| Components | Composition |
+| --- | --- |
+| `stack`, `row`, `box`, `divider` | Arrange children in order. A row stacks when it cannot fit. Set `gap="0"`, `"1"` or `"2"`. Give a box a `title`. |
+| `text`, `image`, `progress`, `output` | Emphasize a phrase, name an asset with alt text, show an integer percentage or mirror a field using `for`. |
+| `input`, `check`, `choice`, `option`, `slider` | Collect single-line strings, booleans, a stable option value or null, and bounded signed 32-bit integers. Put options directly inside a choice. |
+| `form`, `when`, `button` | Group named fields, reveal display-only content for a checked box, or choose `submit`, `reset` or `cancel`. A standalone button uses the implicit form `reply`. |
+
+Use at most one form per document. Write attributes in double quotes and use bare `checked` and `required` flags. Names start with an ASCII letter and use up to 48 ASCII letters, digits, underscores or hyphens. Buttons default to their action as their ID. Keep all IDs distinct. Give a changed field a new ID and a changed overall purpose a fresh instance. A named choice only retains an edit if its option survives. A changed label, removed option or tightened slider range requires review. Edit the highlighted field or press Enter on it to confirm. Reset alone cannot clear that requirement. Removed controls do not contribute values.
+
+The compiler rejects unknown markup, scripts, callback attributes, invalid bindings and terminal control characters. There is no JavaScript, path lookup, CSS or expression evaluation in the document. Limits are 16,384 UTF-8 bytes, 256 nodes, depth 12, 512 bytes per label or alternative description, and 1,024 bytes per single-line value. Keep confidential data out of reviews.
+
+Tab and Shift-Tab move focus. Left and Right adjust or edit. Space toggles a checkbox. Enter activates a focused button. Page Up and Page Down scroll. A mouse-reporting terminal also supports clicks and slider drags. Bracketed paste is text. Newlines in pasted field values are rejected. Close an inert review with Enter or Escape.
+
+## Themes and images
+
+Classic uses white ink on black, visible focus, shape and text. Spruce and Cobalt are bundled alternatives. Use `tone="muted"` or `"accent"`, `weight="bold"` and `variant="secondary"` to specify intent. The host picks the palette.
+
+Pass a partial design token file to `--tokens FILE`. The supported DTCG subset uses opaque sRGB `color` tokens named `canvas`, `ink`, `muted`, `border`, `accent` and `onAccent`. The `space` tokens `gap` and `pad` accept integer cells from 0 to 2. A value can reference another token of the same type. Invalid ranges, contrast, alias cycles or unknown names fail validation. `Theme::with_tokens` returns a new theme so an embedder can retain the previous one on error.
+
+```json
+{
+  "color": { "accent": { "$type": "color", "$value": "{color.ink}" } },
+  "space": { "gap": { "$type": "number", "$value": 1 } }
+}
+```
+
+```sh
+"$UI" check crates/ui/examples/themes/*.tokens.json
+"$UI" view crates/ui/examples/documents/cover.tny.md \
+  --asset lake=crates/ui/examples/documents/lake.png --theme cobalt
+```
+
+An agent writes `<image ref="lake" alt="Sunset over a lake" />`. The host explicitly binds the file. Unbound references keep their descriptions. The interactive viewer uses a short Kitty query when a direct graphics-capable terminal is plausible. It starts with a fallback and only accepts a timely affirmative reply. Without confirmation it uses coloured Unicode half blocks on true-colour or 256-colour UTF-8 terminals, then the description. A multiplexer disables the direct probe. Redirected output, `NO_COLOR` and limited terminals keep a text transcript. No ASCII-art conversion is used. Controls and prose remain cells in every mode.
+
+`render` cannot read terminal replies. It defaults to Unicode or text. Pass `--images kitty` there only if the calling host has already confirmed support. `--images unicode` and `--images text` limit the presentation further. The interactive viewer restores terminal settings on normal exit, unwind and catchable termination. A forced kill such as SIGKILL cannot run cleanup.
+
+## Embed without Tiny
+
+Use a dependency like `tny-ui = { path = "path/to/crates/ui", default-features = false }`. This omits Tokio, terminal I/O and PNG decoding. See `examples/portable.rs` for an external consumer. The host allocates a distinct live instance for each session, message and block, and verifies its revision and unique event ID.
+
+```rust
+use tny_ui::{document, ui::{Event, Images, Outcome, Session, Theme}};
+
+let doc = document::snippet(r#"<button action="submit">Submit</button>"#).unwrap();
+let mut review = Session::new(doc, "session7:message3:block1", 1);
+let frame = review.render(48, 12, &Theme::default(), Images::Text);
+assert!(frame.plain().join("\n").contains("Submit"));
+
+// Translate a real user action in the host's own event loop.
+let decision = review.handle(Event::Activate).unwrap();
+assert!(matches!(decision, Some(Outcome::Submitted { .. })));
+assert!(review.handle(Event::Activate).is_err());
+```
+
+Draw `frame.rows` yourself, or use `plain()` and `ansi()` to preserve cell geometry. Use `review.transcript(72)` for a complete text reading with labels, values and accessible descriptions. Redraw after input, resize or replacement. Use hits relative to the latest viewport. Pass `Images::Kitty` only after the host confirms the protocol. `Session::replace` requires a strictly newer revision. `Session::answer` validates a complete external form with a unique submit button. The host must separately authorize and deduplicate external effects. Never reopen a saved receipt as live input.
+
+When you own an alternate screen, set `theme.base_ansi()` before clearing a row or the screen on a color terminal with background-color erase. Reset the style after drawing. This keeps empty space and text on the same canvas. Clearing a text row alone can leave an old Kitty image in place. Retire moved or hidden images before drawing the next controls. A host that only owns a region must restrict updates to that region.
+
+Build reusable recipes by composing the existing tags. For a new primitive, extend the trusted Rust registry in `src/document/components.rs`, the validation rules and the layout recipe in `src/ui/layout.rs`. Add typed state and events if interactive. Test narrow, wide and text presentations and regenerate the editor vocabulary. Hosts that cannot preserve the semantics must display a preview.
+
+## Native forms with MCP
+
+Configure `tny-ui mcp --prompt auto` as a stdio server. Call `tiny_ui` with `{"source":"..."}` containing the complete document. Simple input, check, choice and integer slider fields can use the client's native form if it advertises that capability. The server validates all returned values. It represents an empty choice explicitly. Dynamic bindings, images, ambiguous buttons, reset actions, display-only documents and unsupported clients produce a preview. The host decides how to display it.
+
+The result distinguishes `submitted`, `cancelled`, `declined`, `timeout` and `preview`. Only a validated submission carries field values. No decision can be inferred from a preview or failed call. The timeout is 120 seconds by default. Set `--timeout SECONDS` after `--prompt auto` for a value from 1 to 1800.
+
+## Existing JSON cards
+
+`tny-ui demo`, `view file.json` and `render < file.json` still accept the original cards. The paired viewer remains optional. It is for a caller that specifically wants a separate terminal for JSON reviews.
 
 Start `tny-ui listen work` in a spare terminal pane. In the agent's MCP configuration, start the same executable with `mcp work`. A common configuration is
 
@@ -54,7 +171,7 @@ All check values are explicit. An unselected choice is `null`. Cancel returns `{
 
 For a headless harness, use `"args": ["mcp"]`. This returns a `preview` with plain text and, if supplied, an MCP image block. Have the host present the result and collect its own input. A preview is never a user decision.
 
-## Use the controls
+### JSON card controls
 
 | Task | Keyboard | Mouse or touch |
 |---|---|---|
@@ -66,7 +183,7 @@ For a headless harness, use `"args": ["mcp"]`. This returns a `preview` with pla
 
 Mobile terminals must forward taps as SGR mouse events. Dragging needs motion reports. Tap the track or use the step buttons on clients that only report taps. The layout reflows after rotation or a keyboard resize. Use `"density":"roomy"` for taller buttons. Kitty graphics are optional. Text, charts and controls use terminal cells.
 
-## Compose a card
+### Compose a JSON card
 
 * Use a short unique `id` and `title`. Add a `badge` and one `accent` from `sky`, `mint`, `lilac`, `amber` or `rose`. The viewer adapts its colors to terminals that answer the background query.
 * Compare same-unit numbers in `bars`. Negative values extend left of zero. Use `metrics` for label/value pairs and `units` to map metric labels to units. Use `trend` for an ordered series and `progress` for a known percentage from 0 through 100.
@@ -74,7 +191,7 @@ Mobile terminals must forward taps as SGR mouse events. Dragging needs motion re
 * Use `choices` for a single reply, `checks` for independent options and `slider` for a bounded integer. Use distinct labels and short literal replies.
 * Supply 1–12 cards of at most 32 KiB each. For an existing PNG, the host can add a sibling `image` object with `alt` text and a base64 `png` string up to 2 MiB. The tool accepts no image paths or URLs. The viewer shows the caption without graphics support.
 
-## Keep a live form stable
+### Keep a live JSON form stable
 
 For changing forms, give the card and each control a stable ID. Put the card ID first and send the controls before secondary details. A check or choice can be used as soon as its item closes, even inside an unfinished list. A slider needs its complete object. Strings, numbers, replies and missing values are never filled in.
 
@@ -95,7 +212,7 @@ Use the object inside `cards` for a tool call. In a streamed chat, write one obj
 * Removing a control, changing its kind or changing a choice’s reply clears the old decision. The next key cannot activate a different option in its place. A drag continues only over the same slider, range and track geometry.
 * A bad replacement leaves the last valid version intact. If the first record turns out to be invalid, its provisional controls are withdrawn. An interrupted stream can keep fully received controls.
 
-## Embed in Rust
+### Embed JSON cards in Rust
 
 Use `tny-ui` as a path or Git dependency. Set `default-features = false` to use the card parser, renderer and action API without Tokio, image decoding or a terminal driver.
 
@@ -131,12 +248,13 @@ assert_eq!(draft.as_deref(), Some("Lint"));
 stream.push(r#"{"id":"tests","label":"Tests","checked":false}]}"#);
 stream.push("\n~~~\nThe build is ready.\n");
 let (printed, _) = stream.frame(40);
-assert_eq!(printed, ["The build is ready."]);
+assert!(printed.is_empty());
+assert!(stream.card.render(40).iter().any(|row| row == "The build is ready."));
 assert_eq!(stream.card.controls(), 2);
 assert_eq!(stream.card.answers()[0]["checks"][0]["checked"], true);
 stream.finish(None, 40);
 ```
 
-Append the first group of rows from `frame` to history once. Redraw the temporary tail and `stream.card.layout` together, and use only the latest hit targets. After each frame and `finish`, drain `stream.card.take_change()`. Show its notice and apply any draft replacement only to text your composer still owns. Tiny preserves edits on either side of that text and stops replacing it when the user edits inside. After an explicit send, `stream.take_card()` moves the current controls into history so late updates cannot reopen them in this answer.
+Append the first group of rows from `frame` to history once. The rows following a live form stay with it until archived. Redraw `stream.card.layout` and the temporary tail in order, and use only the latest hit targets. After each frame and `finish`, drain `stream.card.take_change()`. Show its notice and apply any draft replacement only to text your composer still owns. Tiny preserves edits on either side of that text and stops replacing it when the user edits inside. After an explicit send, `stream.take_card()` moves the current controls into history so late updates cannot reopen them in this answer.
 
 The stream API works in-process. The stdio MCP server receives a complete `tools/call` request. It does not receive partial model tokens. A harness can issue the tool call early and continue streaming prose in its own transcript while the viewer waits for input.

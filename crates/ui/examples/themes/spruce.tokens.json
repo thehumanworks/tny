@@ -1,0 +1,80 @@
+{
+  "color": {
+    "canvas": {
+      "$type": "color",
+      "$value": {
+        "colorSpace": "srgb",
+        "components": [
+          0.05098,
+          0.15686,
+          0.14118
+        ]
+      }
+    },
+    "ink": {
+      "$type": "color",
+      "$value": {
+        "colorSpace": "srgb",
+        "components": [
+          0.94902,
+          1,
+          0.96863
+        ]
+      }
+    },
+    "muted": {
+      "$type": "color",
+      "$value": {
+        "colorSpace": "srgb",
+        "components": [
+          0.7098,
+          0.82745,
+          0.78431
+        ]
+      }
+    },
+    "border": {
+      "$type": "color",
+      "$value": {
+        "colorSpace": "srgb",
+        "components": [
+          0.43137,
+          0.62353,
+          0.56078
+        ]
+      }
+    },
+    "accent": {
+      "$type": "color",
+      "$value": {
+        "colorSpace": "srgb",
+        "components": [
+          0.6549,
+          0.9451,
+          0.8
+        ]
+      }
+    },
+    "onAccent": {
+      "$type": "color",
+      "$value": {
+        "colorSpace": "srgb",
+        "components": [
+          0.03922,
+          0.18824,
+          0.14902
+        ]
+      }
+    }
+  },
+  "space": {
+    "gap": {
+      "$type": "number",
+      "$value": 1
+    },
+    "pad": {
+      "$type": "number",
+      "$value": 1
+    }
+  }
+}

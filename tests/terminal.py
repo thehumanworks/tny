@@ -97,7 +97,11 @@ def terminal(
             t.send(quit_keys)
             limit = time.monotonic() + 10
             status = root / "status"
-            while time.monotonic() < limit and not status.exists():
+            # A shell redirection creates the file before echo has written
+            # the exit code. Read only a complete line.
+            while time.monotonic() < limit:
+                if status.exists() and status.read_bytes().endswith(b"\n"):
+                    break
                 time.sleep(0.02)
             assert status.exists(), t.screen()
             assert status.read_text().strip() == "0", status.read_text()

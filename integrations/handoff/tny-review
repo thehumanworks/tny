@@ -1,0 +1,286 @@
+#!/usr/bin/env python3
+"""A launch-scoped VISUAL editor for an explicit, local tny-ui review."""
+
+import argparse
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+LIMIT = 1 << 20
+SELECT = re.compile(rb"(?:^|\n)review ([A-Za-z][A-Za-z0-9_-]{0,47})(\r?\n)?\Z")
+NESTED = "TNY_REVIEW_ACTIVE"
+
+
+def original_env(config):
+    env = dict(os.environ)
+    if config["visual"] is None:
+        env.pop("VISUAL", None)
+    else:
+        env["VISUAL"] = config["visual"]
+    env.pop(NESTED, None)
+    return env
+
+
+def snapshot(path):
+    with os.fdopen(
+        os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb"
+    ) as file:
+        st = os.fstat(file.fileno())
+        if not stat.S_ISREG(st.st_mode) or st.st_size > LIMIT or st.st_nlink != 1:
+            return None
+        data = file.read(LIMIT + 1)
+        if len(data) != st.st_size:
+            return None
+        return data, (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_mode)
+
+
+def save(path, before, updated):
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb", prefix=".tny-review-", dir=path.parent, delete=False
+        ) as output:
+            tmp = Path(output.name)
+            os.fchmod(output.fileno(), stat.S_IMODE(before[1][-1]) & 0o777)
+            output.write(updated)
+            output.flush()
+            os.fsync(output.fileno())
+        # Do not overwrite a draft edited, replaced or deleted while the
+        # terminal was on loan. Cross-process locking belongs to the host.
+        if snapshot(path) != before:
+            raise ValueError("the draft changed while reviewing it")
+        os.replace(tmp, path)
+        tmp = None
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
+
+
+def edit(config, args):
+    if os.environ.get(NESTED) != config["scope"]:
+        raise ValueError("expired review session")
+    env = original_env(config)
+
+    def delegate():
+        command = [*config["editor"], *args]
+        os.execvpe(command[0], command, env)
+
+    if len(args) != 1:
+        delegate()
+    path = Path(args[0])
+    try:
+        before = snapshot(path)
+    except OSError:
+        return delegate()
+    hit = SELECT.search(before[0]) if before else None
+    if not hit:
+        return delegate()
+    name = hit.group(1).decode("ascii")
+    if name not in config["reviews"]:
+        return delegate()
+
+    # The child gets a controlling tty for its screen and keys. Its only
+    # stdout is the result emitted after the terminal has been restored.
+    result = subprocess.run(
+        [config["ui"], "view", config["reviews"][name], *config["options"]],
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        check=False,
+    )
+    if result.returncode:
+        return exit_status(result.returncode)
+    if len(result.stdout) > LIMIT:
+        raise ValueError("oversized review result")
+    receipt = json.loads(result.stdout)
+    if not isinstance(receipt, dict):
+        raise TypeError("expected a view receipt")
+    if receipt.get("status") in ("cancelled", "displayed"):
+        return 0
+    draft = receipt.get("draft")
+    if (
+        receipt.get("status") != "submitted"
+        or not isinstance(draft, str)
+        or not draft
+        or any(
+            ord(ch) < 32 or 127 <= ord(ch) <= 159 or ch in "\u2028\u2029"
+            for ch in draft
+        )
+    ):
+        raise ValueError("expected a submitted single-line draft")
+    # Keep earlier bytes, including CRLF and blank lines. A fixed leading
+    # word prevents a button label from becoming a slash command.
+    marker = hit.start(1) - len("review ")
+    data = (
+        before[0][:marker]
+        + f"Reviewed {name} · {draft}".encode()
+        + (hit.group(2) or b"")
+    )
+    if len(data) > LIMIT:
+        raise ValueError("draft exceeds 1 MiB")
+    save(path, before, data)
+    return 0
+
+
+def exit_status(code):
+    return 128 - code if code < 0 else code
+
+
+def bind(spec, root, bucket, limit):
+    key, sep, source = spec.partition("=")
+    if not sep or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,47}", key):
+        raise ValueError("expected ID=FILE")
+    path = root / f"{bucket}-{key}"
+    if path.exists():
+        raise ValueError(f"duplicate {bucket} ID")
+    with Path(source).open("rb") as chosen:
+        data = chosen.read(limit + 1)
+        if len(data) > limit:
+            raise ValueError(f"{bucket} file too large")
+    path.write_bytes(data)
+    return key, str(path)
+
+
+def launch(args):
+    if os.environ.get(NESTED):
+        raise ValueError("recursive review launch")
+    parser = argparse.ArgumentParser(
+        prog="tny-review",
+        description="Run a single harness with an opt-in Ctrl+G review editor. "
+        "On the last line of the idle draft type 'review NAME' and press Ctrl+G.",
+    )
+    parser.add_argument("--ui", default="tny-ui")
+    parser.add_argument("--bind", action="append", required=True, metavar="NAME=FILE")
+    parser.add_argument("--asset", action="append", default=[], metavar="ID=PNG")
+    parser.add_argument(
+        "--theme", choices=["classic", "spruce", "cobalt"], default="classic"
+    )
+    parser.add_argument("--tokens", type=Path)
+    parser.add_argument(
+        "--editor", help="original editor and flags, e.g. 'code --wait'"
+    )
+    parser.add_argument(
+        "command", nargs=argparse.REMAINDER, help="-- codex or -- claude"
+    )
+    options = parser.parse_args(args)
+    if not options.command or options.command[0] != "--" or len(options.command) < 2:
+        parser.error("expected -- followed by the harness and its arguments")
+    ui = shutil.which(options.ui)
+    if not ui:
+        parser.error("tny-ui was not found")
+    ui = str(Path(ui).resolve())
+    visual = os.environ.get("VISUAL")
+    editor = shlex.split(options.editor or visual or os.environ.get("EDITOR") or "vi")
+    if not editor:
+        parser.error("expected an editor command")
+    executable = shutil.which(editor[0])
+    if executable and Path(executable).samefile(__file__):
+        parser.error("recursive editor selection")
+    if len(options.asset) > 8:
+        parser.error("use at most eight assets")
+    # A short, space-free executable path works with clients that split
+    # VISUAL differently. Harnesses and editors receive argv directly.
+    with tempfile.TemporaryDirectory(prefix="tny-review-", dir="/tmp") as scope:
+        root = Path(scope)
+        reviews = dict(bind(spec, root, "document", 16384) for spec in options.bind)
+        subprocess.run(
+            [ui, "check", *reviews.values()], stdout=subprocess.DEVNULL, check=True
+        )
+        flags = ["--theme", options.theme]
+        for spec in options.asset:
+            key, path = bind(spec, root, "asset", 2 << 20)
+            flags += ["--asset", f"{key}={path}"]
+        if options.tokens:
+            _, path = bind(f"theme={options.tokens}", root, "token", 65536)
+            flags += ["--tokens", path]
+        config = root / "config.json"
+        config.write_text(
+            json.dumps(
+                {
+                    "scope": scope,
+                    "ui": ui,
+                    "editor": editor,
+                    "visual": visual,
+                    "reviews": reviews,
+                    "options": flags,
+                }
+            )
+        )
+        # Only host-controlled, quoted paths appear in this fixed launcher.
+        # The original editor arguments are appended unchanged.
+        shim = root / "editor"
+        invoke = [
+            sys.executable,
+            str(Path(__file__).resolve()),
+            "--session",
+            str(config),
+        ]
+        shim.write_text("#!/bin/sh\nexec " + shlex.join(invoke) + ' "$@"\n')
+        shim.chmod(0o700)
+        env = {**os.environ, "VISUAL": str(shim), NESTED: scope}
+        # Terminal closure should unwind the temporary scope even if the
+        # harness was interrupted or the last tmux client went away.
+        child = None
+        pending = None
+
+        class Terminated(BaseException):
+            pass
+
+        def interrupt(number, _frame):
+            nonlocal pending
+            if child is None:
+                pending = number
+                return
+            # Do not call Popen methods reentrantly during wait().
+            raise Terminated(number)
+
+        # A foreground Ctrl+C already reaches the harness. Catch it here
+        # without forwarding or imposing a deadline. Unlike SIG_IGN, a caught
+        # handler resets to the default disposition on exec in the child.
+        signal.signal(signal.SIGINT, lambda *_: None)
+        signal.signal(signal.SIGHUP, interrupt)
+        signal.signal(signal.SIGTERM, interrupt)
+        try:
+            child = subprocess.Popen(options.command[1:], env=env)
+            if pending is not None:
+                raise Terminated(pending)
+            return exit_status(child.wait())
+        except Terminated as error:
+            number = error.args[0]
+            signal.signal(signal.SIGHUP, signal.SIG_IGN)
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            child.send_signal(number)
+            try:
+                child.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
+            raise SystemExit(128 + number)
+
+
+def main(args):
+    try:
+        if args and args[0] == "--session":
+            if len(args) < 2 or not os.environ.get(NESTED):
+                raise ValueError("missing review session")
+            if Path(args[1]) != Path(os.environ[NESTED]) / "config.json":
+                raise ValueError("mismatched review session")
+            return edit(json.loads(Path(args[1]).read_text()), args[2:])
+        return launch(args)
+    except (TypeError, ValueError, OSError, subprocess.CalledProcessError) as error:
+        # Local filenames, editor errors and unexpected output can contain
+        # terminal controls. Never print them as terminal commands.
+        print("tny-review:", ascii(str(error)), file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -4,9 +4,13 @@ version.workspace = true
 edition.workspace = true
 license-file.workspace = true
 rust-version.workspace = true
-description = "Interactive terminal cards, responsive Markdown and a stdio MCP tool"
+description = "Portable Markdown forms, terminal rendering, a JSON lines bridge and a stdio MCP tool"
 repository = "https://github.com/thehumanworks/tny"
-publish = false
+readme = "README.md"
+keywords = ["terminal", "tui", "markdown", "mcp", "kitty"]
+categories = ["command-line-interface", "command-line-utilities", "text-processing"]
+include = ["/src/**", "/examples/**", "/tests/**", "/README.md", "/BRIDGE.md"]
+publish = ["crates-io"]
 
 [features]
 default = ["terminal"]
@@ -17,9 +21,11 @@ name = "tny-ui"
 path = "src/main.rs"
 required-features = ["terminal"]
 
-[dependencies]
+[target.'cfg(unix)'.dependencies]
 libc = { workspace = true, optional = true }
 tokio = { version = "1", features = ["macros", "rt", "sync", "time", "net", "io-util", "signal"], optional = true }
+
+[dependencies]
 image = { version = "0.25", default-features = false, features = ["png"], optional = true }
 pulldown-cmark = { version = "0.13", default-features = false }
 anyhow.workspace = true
@@ -34,4 +40,8 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_keep_ghost)'] }
 
 [[example]]
 name = "panel_transitions"
+required-features = ["terminal"]
+
+[[example]]
+name = "ui_bench"
 required-features = ["terminal"]

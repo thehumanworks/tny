@@ -512,10 +512,15 @@ fn draft(e: &Editor, width: usize, parked: bool) -> (Vec<String>, usize, usize) 
         .take(6)
         .map(|(i, line)| {
             let marker = if i == 0 { "> " } else { "  " };
-            let mut body = pad(&line, width - 4);
+            // Only paint occupied cells. Padding and even a colored erase
+            // can reflow into scrollback before the resize event arrives.
+            let mut body = clip(&line, width - 4);
             if parked && i == y {
                 // The real cursor rests above live controls. Paint a block
                 // cursor over the whole displayed grapheme instead.
+                if x == body.width() {
+                    body.push(' ');
+                }
                 let mut at = 0;
                 for (byte, g) in body.grapheme_indices(true) {
                     if at == x {
@@ -526,7 +531,7 @@ fn draft(e: &Editor, width: usize, parked: bool) -> (Vec<String>, usize, usize) 
                     at += g.width();
                 }
             }
-            format!("{PANEL}{MINT} {marker}{INK}{body} {CLEAR}")
+            format!("{PANEL}{MINT} {marker}{INK}{body}{CLEAR}")
         })
         .collect();
     (visible, y - start, x + 3)
@@ -550,9 +555,23 @@ impl App {
             m.index = selected.min(m.items.len().saturating_sub(1));
         }
         let agent = &mut self.work[index];
+        if let Some(form) = &mut agent.reviews.active {
+            let frame = form.render(w - 1, h - 1, &ui::Theme::default(), ui::Images::Text);
+            let (x, y) = frame.cursor.unwrap_or_default();
+            let mut rows = frame.ansi();
+            let hint = self
+                .alert
+                .as_deref()
+                .unwrap_or("esc cancel · tab move · space toggle · enter select");
+            rows.push(format!(" {SOFT}{}{CLEAR}", clip(hint, w - 2)));
+            return self.screen.draw(rows, y, x, agent.key, vec![]);
+        }
+        if !self.input.queued() {
+            agent.reviews.returning = false;
+        }
         let mut tail = Vec::new();
         if !agent.streaming.is_empty() {
-            let (rows, editable) = agent.streaming.frame(w - 1);
+            let (rows, editable) = agent.streaming.marked_frame(w - 1);
             for row in rows {
                 self.screen.print(row);
             }
@@ -668,36 +687,45 @@ impl App {
                 badge
             );
             let text = clip(&label, w.saturating_sub(8));
-            let rule = "─".repeat(w.saturating_sub(text.width() + 6));
+            // A full-width decorative rule wraps in the terminal before a
+            // resize notification. Keep the label, end the rule beside it.
+            let rule = "─".repeat(w.saturating_sub(text.width() + 6).min(3));
             rows.push(format!(" {FAINT}╭─ {SOFT}{text} {FAINT}{rule}{CLEAR}"));
         }
-        if showing {
-            let room = h.saturating_sub(rows.len() + draft.len() + options.len() + 1);
-            let usage = agent.card_stats.as_deref().filter(|_| !card.focused());
-            let (height, mut info) = card_space((w, h), room, agent.busy(), usage);
-            let mut view = card.layout(w - 1, height);
-            hits = view.hits;
-            // Forms start below the transcript. Add usage away from that anchor.
-            view.rows.append(&mut info);
-            rows.splice(0..0, view.rows);
-        }
         let room = h.saturating_sub(rows.len() + draft.len() + options.len() + 1);
-        let flow = room.min(tail.len());
-        let skip = tail.len() - flow;
-        rows.splice(0..0, tail.into_iter().skip(skip));
-        for hit in &mut hits {
-            hit.row += flow;
-        }
+        let (height, info) = if showing {
+            let usage = agent.card_stats.as_deref().filter(|_| !card.focused());
+            card_space((w, h), room, agent.busy(), usage)
+        } else {
+            (0, Vec::new())
+        };
+        // Keep committed controls at the same coordinates as new prose
+        // arrives. The editable line follows the latest complete line.
+        let mut chat = if interactive {
+            let following = room.saturating_sub(height + info.len() + tail.len());
+            let view = card.chat(w - 1, height, following);
+            hits = view.hits;
+            view.rows
+        } else {
+            Vec::new()
+        };
+        let skip = tail.len().saturating_sub(room - chat.len() - info.len());
+        chat.extend(tail.into_iter().skip(skip));
+        chat.extend(info);
+        rows.splice(0..0, chat);
         let cursor = rows.len() + dy;
         rows.extend(draft);
         rows.extend(options);
         if footer.is_empty() {
-            if agent.attached.is_some() {
+            if !agent.reviews.ready.is_empty() && e.form.is_none() {
+                footer = "ctrl-g form · enter send".into();
+            } else if agent.attached.is_some() {
                 footer = "shell output attached · /clear discards it · @ files".into();
             } else if agent.voice.is_some() {
                 footer = "◉ listening · ctrl-r stop · @ files".into();
             } else {
-                let hint = if self.work.iter().any(|w| w.voice.is_some()) {
+                let live_mic = self.work.iter().any(|w| w.voice.is_some());
+                let hint = if live_mic {
                     "◉ live mic · ctrl-r stop"
                 } else {
                     "ctrl-r voice"
@@ -711,6 +739,14 @@ impl App {
                         "tap to draft · enter send · ctrl-g card".into()
                     } else {
                         "tap · ctrl-g card · enter send".into()
+                    }
+                } else if !e.text.is_empty() && !live_mic {
+                    // While editing, keep the hint short enough to avoid
+                    // pushing the draft into scrollback on mobile resizes.
+                    if self.screen.fullscreen {
+                        "@ files · / commands · ctrl-f inline".into()
+                    } else {
+                        "@ files · $ skills · / commands".into()
                     }
                 } else if self.screen.fullscreen {
                     format!(
@@ -749,6 +785,24 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn composer_background_is_not_text_and_parked_cursor_keeps_a_cell() {
+        let mut editor = Editor::default();
+        editor.set("A界");
+        let (rows, y, x) = draft(&editor, 120, false);
+        assert_eq!((y, x, cells(&rows[0])), (0, 6, 6));
+        let mut screen = std::mem::ManuallyDrop::new(Screen::default());
+        screen.dims = (120, 24);
+        let bytes = screen.frame(rows, y, x, WorkerId(0), vec![]).unwrap();
+        let wire = String::from_utf8(bytes).unwrap();
+        assert!(wire.contains(&format!("\r\x1b[2K{PANEL}{MINT} > ")));
+        let (rows, _, _) = draft(&editor, 120, true);
+        assert!(rows[0].contains("A界\x1b[7m \x1b[27m"));
+        editor.at = 1;
+        let (rows, _, _) = draft(&editor, 120, true);
+        assert!(rows[0].contains("A\x1b[7m界\x1b[27m"));
+    }
 
     #[test]
     fn page_up_undoes_page_down_when_stats_arrive_before_finish() {

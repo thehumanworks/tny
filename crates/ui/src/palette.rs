@@ -74,3 +74,73 @@ pub fn plain(row: &str) -> String {
     }
     text
 }
+
+/// Project trusted true-colour SGR rows onto the xterm palette. Leave
+/// content, images and the terminal's configurable first 16 entries alone.
+pub fn indexed(frame: &str) -> String {
+    use std::fmt::Write as _;
+    fn index(r: u16, g: u16, b: u16) -> u16 {
+        if r == g && g == b && (4..=246).contains(&r) {
+            return 232 + ((r - 3) / 10).min(23);
+        }
+        let cube = |n: u16| {
+            if n < 48 {
+                0
+            } else if n < 115 {
+                1
+            } else {
+                (n - 35) / 40
+            }
+        };
+        16 + 36 * cube(r) + 6 * cube(g) + cube(b)
+    }
+    let mut output = String::with_capacity(frame.len());
+    let mut parts = frame.split('\x1b');
+    output.push_str(parts.next().unwrap_or_default());
+    for part in parts {
+        output.push('\x1b');
+        let Some((args, tail)) = part
+            .strip_prefix('[')
+            .and_then(|s| s.split_once('m'))
+            .filter(|(s, _)| s.bytes().all(|b| b.is_ascii_digit() || b == b';'))
+        else {
+            output.push_str(part);
+            continue;
+        };
+        output.push('[');
+        let mut fields = args.split(';');
+        let mut first = true;
+        while let Some(code) = fields.next() {
+            if !first {
+                output.push(';');
+            }
+            first = false;
+            output.push_str(code);
+            if !matches!(code, "38" | "48") {
+                continue;
+            }
+            let mut next = fields.clone();
+            if next.next() != Some("2") {
+                continue;
+            }
+            let mut channel = || next.next()?.parse::<u8>().ok().map(u16::from);
+            if let (Some(r), Some(g), Some(b)) = (channel(), channel(), channel()) {
+                let _ = write!(output, ";5;{}", index(r, g, b));
+                fields = next;
+            }
+        }
+        output.push('m');
+        output.push_str(tail);
+    }
+    output
+}
+
+#[test]
+fn indexed_changes_only_sgr_rgb_colours() {
+    let art = kitty::png(&[4, 5, 6], 2, 1);
+    let row = format!("\x1b[1;2H\x1b[0;1;38;2;255;0;0;48;2;128;128;128m▀{CLEAR}{art}");
+    assert_eq!(
+        indexed(&row),
+        format!("\x1b[1;2H\x1b[0;1;38;5;196;48;5;244m▀{CLEAR}{art}")
+    );
+}

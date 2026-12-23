@@ -1,0 +1,16 @@
+{
+  "name": "tny-ui-host-fixtures",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Pinned x86_64 Linux binaries used only by the isolated host verification suite",
+  "devDependencies": {
+    "@anthropic-ai/claude-code-linux-x64": "2.1.355",
+    "@earendil-works/pi-coding-agent": "1.11.0",
+    "@earendil-works/pi-tui": "1.11.0",
+    "@openai/codex": "0.179.0-linux-x64",
+    "@types/node": "26.6.12",
+    "node-linux-x64": "26.15.1",
+    "typebox": "1.3.27",
+    "typescript": "5.9.3"
+  }
+}

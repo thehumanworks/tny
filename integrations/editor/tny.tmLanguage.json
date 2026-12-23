@@ -1,0 +1,81 @@
+{
+  "name": "tny Markdown",
+  "scopeName": "text.tny.markdown",
+  "patterns": [
+    {
+      "name": "meta.frontmatter.tny",
+      "begin": "\\A---$",
+      "end": "^---$",
+      "patterns": [
+        {
+          "name": "support.type.tny",
+          "match": "^tny(?=:)"
+        },
+        {
+          "name": "constant.numeric.tny",
+          "match": "\\b\\d+\\b"
+        }
+      ]
+    },
+    {
+      "name": "markup.fenced_code.block.markdown",
+      "begin": "^[ \\t]*(`{3,})[^`\\n]*$",
+      "end": "^[ \\t]*\\1`*[ \\t]*$"
+    },
+    {
+      "name": "markup.fenced_code.block.markdown",
+      "begin": "^[ \\t]*(~{3,})[^\\n]*$",
+      "end": "^[ \\t]*\\1~*[ \\t]*$"
+    },
+    {
+      "name": "markup.inline.raw.string.markdown",
+      "begin": "(?<![\\\\`])(`+)(?!`)",
+      "end": "(?<!`)\\1(?!`)"
+    },
+    {
+      "name": "meta.tag.tny",
+      "begin": "(?<!\\\\)(</?)(box|button|check|choice|divider|form|image|input|option|output|progress|row|slider|stack|text|when)(?=\\s|/?>|$)",
+      "beginCaptures": {
+        "1": {
+          "name": "punctuation.definition.tag.begin.tny"
+        },
+        "2": {
+          "name": "entity.name.tag.tny"
+        }
+      },
+      "end": "(/?>)",
+      "endCaptures": {
+        "1": {
+          "name": "punctuation.definition.tag.end.tny"
+        }
+      },
+      "patterns": [
+        {
+          "name": "string.quoted.double.tny",
+          "begin": "\"",
+          "end": "\"|$"
+        },
+        {
+          "name": "entity.other.attribute-name.tny",
+          "match": "(?<=\\s|^)(action|alt|checked|for|gap|id|label|max|min|ref|required|title|tone|value|variant|weight)(?=[\\s=/>]|$)"
+        },
+        {
+          "name": "keyword.operator.assignment.tny",
+          "match": "="
+        }
+      ]
+    },
+    {
+      "name": "markup.heading.markdown",
+      "match": "^ {0,3}#{1,6}(?=\\s|$)"
+    },
+    {
+      "name": "punctuation.definition.list.begin.markdown",
+      "match": "^\\s*(?:[-+*]|\\d+[.)])(?=\\s)"
+    },
+    {
+      "name": "markup.bold.markdown",
+      "match": "\\*\\*[^*<`]+\\*\\*"
+    }
+  ]
+}

@@ -55,23 +55,24 @@ def lines(t, count):
     ], text
 
 
-def position(t, row, mouse):
-    """Wait until the visible cursor rests in the input box, on row if given."""
+def position(t, row, mouse, *, column=None):
+    """Wait for the visible cursor in the input box and any requested coordinates."""
     limit = time.monotonic() + 5
     while time.monotonic() < limit:
         fields = t.tmux(
             "display-message",
             "-p",
-            "#{alternate_on} #{cursor_y} #{cursor_flag} #{mouse_any_flag}",
+            "#{alternate_on} #{cursor_y} #{cursor_flag} #{mouse_any_flag} #{cursor_x}",
         )
         view = t.screen()
-        alt, cursor, shown, enabled = fields.strip().split()
+        alt, cursor, shown, enabled, x = fields.strip().split()
         rows = view.splitlines()
         at = int(cursor)
         if (
             alt == "0"
             and enabled == str(int(mouse))
             and shown == "1"
+            and (column is None or int(x) == column)
             and at == (at if row is None else row)
             and len(rows) > at + 1
             and at > 0
@@ -186,16 +187,49 @@ def test_fullscreen():
             view = position(t, 5, True)
             assert view.splitlines()[1].startswith(" ▞▚  tny"), view
             assert history(t).count("▞▚  tny") == 1, history(t)
-        # Narrower panes split full-width rows. tmux then moves the oldest
-        # rows into its history, exactly once.
-        for cols, rows in [(70, 14), (120, 24), (42, 9), (108, 21)]:
+        # A pane can show the previous frame after a resize. Move the caret
+        # to a different column to confirm a fresh redraw without editing.
+        # Repeated width changes must leave only one copy in the entire grid.
+        sizes = [(70, 14), (120, 24), (42, 9), (108, 21)] * 2
+        for step, (cols, rows) in enumerate(sizes):
             t.size(cols, rows)
-            view = position(t, None, True)
-            assert view.count("> ACBD") == 1 and history(t).count("ACBD") == 1, view
-            assert history(t).count("▞▚  tny") == 1, history(t)
+            key, x = ("C-a", 3) if step % 2 == 0 else ("End", 7)
+            t.tmux("send-keys", key)
+            view = position(t, None, True, column=x)
+            entire = history(t)
+            assert view.count("> ACBD") == 1 and entire.count("ACBD") == 1, (
+                view,
+                entire,
+            )
+            assert entire.count("▞▚  tny") == 1, entire
+            assert entire.count("╭─") == entire.count(" @ files") == 1, entire
     print(
         "ok  primary-screen fullscreen keeps the intro and input box visible, toggles and keeps tmux keys and drafts"
     )
+
+
+def test_multiline_draft_reflow(full):
+    with (
+        service(None) as (root, env),
+        terminal(
+            BIN, root, env, *(["--fullscreen"] if full else []), cols=120, rows=24
+        ) as t,
+    ):
+        first, middle, last = "first proof", "second proof", "third proof"
+        t.send(f"\x1b[200~{first}\n{middle}\n{last}\x1b[201~")
+        t.expect_all(first, middle, last)
+        suffix = ""
+        for cols, rows in [(70, 18), (120, 24), (42, 11), (108, 21)] * 2:
+            t.size(cols, rows)
+            # The caret stays on the last line. Require a new frame so that
+            # both lines above it have been cleared and redrawn.
+            t.send("x")
+            suffix += "x"
+            t.expect_all(first, middle, last + suffix, "@ files")
+            entire = history(t)
+            for label in (first, middle, last, "╭─", " @ files"):
+                assert entire.count(label) == 1, (label, entire)
+    print("ok  multi-line draft reflows once, fullscreen =", full)
 
 
 def copy_mode(t, active, pane=""):
@@ -582,6 +616,40 @@ def test_live_send():
     print("ok  an explicit mid-stream send queues the exact literal reply once")
 
 
+def test_card_order():
+    reply = Stream()
+    with service(reply) as (root, env), terminal(BIN, root, env, cols=66, rows=22) as t:
+        t.send("compare the options\r")
+        reply.data.put(
+            'Before choice\n~~~tny-ui\n{"id":"ask","choices":[["Select","Yes"]]}\n'
+        )
+        t.expect("○ Select")
+        reply.data.put('{"id":"ask","progress":125}\n~~~\nFollowing text')
+        order = ["Before choice", "○ Select", "Following text"]
+        view = t.expect_all(*order)
+        assert "100%" not in view and "125" not in view
+        assert [view.index(s) for s in order] == sorted(view.index(s) for s in order)
+        reply.data.put(" continues.\n")
+        reply.data.put(None)
+        t.expect("tok/s")
+        t.size(50, 20)
+        view = t.expect_all(*order, "Following text continues.")
+        t.send(tap(view, "○ Select"))
+        t.expect_all("● Select", "> Yes")
+        assert len(reply.requests) == 1
+        t.send("\r")
+        reply.rows(0, 40)
+        reply.data.put(None)
+        t.expect("result-039")
+        text = history(t)
+        markers = ["Before choice", "● Select", "Following text continues.", "> Yes"]
+        assert all(text.count(s) == 1 for s in markers), text
+        offsets = [text.index(s) for s in markers]
+        assert offsets == sorted(offsets), text
+        assert len(reply.requests) == 2
+    print("ok  controls keep their position through resize, update and scrollback")
+
+
 def test_tall_live_card(full):
     reply = Stream()
     with (
@@ -752,11 +820,14 @@ if __name__ == "__main__":
             test_live_form(full, ssh=True)
         sys.exit()
     test_live_send()
+    test_card_order()
     test_live_invalidation()
     test_live_slider()
     test_card_keys()
     test_paragraph()
     test_fullscreen()
+    for full in (False, True):
+        test_multiline_draft_reflow(full)
     for full in (False, True):
         test_live_form(full)
         test_tall_live_card(full)

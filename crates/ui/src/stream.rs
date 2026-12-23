@@ -8,6 +8,18 @@ struct Markdown {
     tasks: bool,
     ui: Option<card::LiveFence>,
     archived: std::collections::BTreeSet<String>,
+    #[cfg(feature = "terminal")]
+    marked: Marked,
+}
+
+#[cfg(feature = "terminal")]
+#[derive(Default)]
+struct Marked {
+    enabled: bool,
+    held: bool,
+    // The suffix length identifies a source position even if earlier
+    // Markdown has already been committed or reflowed at another width.
+    previews: std::collections::BTreeMap<usize, (usize, document::Document)>,
 }
 
 #[derive(Default)]
@@ -112,6 +124,24 @@ fn rule(line: &str) -> bool {
 }
 
 impl Markdown {
+    fn code_marker(&mut self, line: &str, width: usize, finished: bool) -> Option<String> {
+        let (marker, lang) = fence(line)?;
+        if let Some((open, _)) = &self.code {
+            if !marker.starts_with(open) || !lang.is_empty() {
+                return None;
+            }
+            if finished {
+                self.code = None;
+            }
+            return Some(format!("{FAINT}╰──{CLEAR}"));
+        }
+        let label = clip(lang, width.saturating_sub(4));
+        if finished {
+            self.code = Some((marker.into(), label.clone()));
+        }
+        Some(format!("{FAINT}╭─ {SOFT}{label}{CLEAR}"))
+    }
+
     fn line(
         &mut self,
         line: &str,
@@ -130,21 +160,8 @@ impl Markdown {
             }
         };
         if self.continuation.is_none() {
-            if let Some((marker, lang)) = fence(line) {
-                if let Some((open, _)) = &self.code {
-                    if marker.starts_with(open) && lang.is_empty() {
-                        if finished {
-                            self.code = None;
-                        }
-                        return emit(vec![format!("{FAINT}╰──{CLEAR}")]);
-                    }
-                } else {
-                    let label = clip(lang, width.saturating_sub(4));
-                    if finished {
-                        self.code = Some((marker.into(), label.clone()));
-                    }
-                    return emit(vec![format!("{FAINT}╭─ {SOFT}{label}{CLEAR}")]);
-                }
+            if let Some(row) = self.code_marker(line, width, finished) {
+                return emit(vec![row]);
             }
             if self.code.is_none() && rule(line) {
                 return emit(vec![format!("{FAINT}{}{CLEAR}", "─".repeat(width))]);
@@ -228,6 +245,9 @@ pub fn markdown(text: &str, width: usize) -> Vec<String> {
 #[derive(Default)]
 pub struct Stream {
     pub card: Canvas,
+    // Until controls appear, static cards belong to frame().1 alone.
+    // They can still be replaced by a later fence with the same ID.
+    display: Canvas,
     md: Markdown,
     pending: String,
     source: String,
@@ -261,6 +281,43 @@ impl Stream {
         self.render(width, false)
     }
 
+    /// Like [Stream::frame], but hold a possible tny-md fence until the
+    /// complete reply can establish its exact Markdown context.
+    #[cfg(feature = "terminal")]
+    pub fn marked_frame(&mut self, width: usize) -> (Vec<String>, Vec<String>) {
+        self.md.marked.enabled = true;
+        if self.md.marked.held {
+            return (Vec::new(), self.display.render(width));
+        }
+        self.frame(width)
+    }
+
+    /// Render complete documents in source order. Only a trusted host may
+    /// bind an occurrence to input. An interruption yields no live reviews.
+    #[cfg(feature = "terminal")]
+    pub fn finish_marked(
+        &mut self,
+        answer: Option<&str>,
+        width: usize,
+    ) -> (Vec<String>, Vec<document::Document>) {
+        let source = answer.unwrap_or(&self.source);
+        let mut documents = Vec::new();
+        if source.contains("tny-md") {
+            for fence in document::fences(source) {
+                if let Ok(doc) = document::parse(&fence.source) {
+                    self.md.marked.previews.insert(
+                        source.len() - fence.range.start,
+                        (fence.range.len(), doc.clone()),
+                    );
+                    if answer.is_some() {
+                        documents.push(doc);
+                    }
+                }
+            }
+        }
+        (self.finish(answer, width), documents)
+    }
+
     /// Flush only the unwritten suffix. A Lua controller can replace a reply.
     pub fn finish(&mut self, answer: Option<&str>, width: usize) -> Vec<String> {
         let mut stream = std::mem::take(self);
@@ -270,6 +327,10 @@ impl Stream {
             } else {
                 let mut replacement = Self::default();
                 replacement.md.archived = stream.md.archived;
+                #[cfg(feature = "terminal")]
+                {
+                    replacement.md.marked = stream.md.marked;
+                }
                 replacement.push(answer);
                 let rows = replacement.render(width, true).0;
                 stream.card.replace_from(replacement.card);
@@ -285,12 +346,23 @@ impl Stream {
     fn render(&mut self, width: usize, done: bool) -> (Vec<String>, Vec<String>) {
         self.pending.push_str(&self.source[self.received..]);
         self.received = self.source.len();
-        let (out, live, tail) = self.md.render(
+        if self.display.has_blocks() {
+            self.card.take_display(&mut self.display);
+        }
+        let (mut out, mut live, tail) = self.md.render(
             &self.pending,
             width.clamp(12, 4096),
             done,
             Some(&mut self.card),
         );
+        if self.card.has_blocks() && self.card.controls() == 0 {
+            self.display.take_display(&mut self.card);
+            if done {
+                out.extend(self.display.render(width));
+            } else {
+                live.splice(0..0, self.display.render(width));
+            }
+        }
         self.pending = tail;
         (out, live)
     }
@@ -320,7 +392,6 @@ impl Markdown {
                     })
                 {
                     ui.reject(active);
-                    out.extend(ui.rows(width));
                     self.ui = None;
                 } else {
                     ui.line(line, complete, active, &self.archived);
@@ -333,6 +404,61 @@ impl Markdown {
                 continue;
             }
             let plain = self.code.is_none() && self.continuation.is_none();
+            if let Some(active) = cards.as_deref_mut() {
+                let append = complete && std::mem::take(&mut self.tasks);
+                #[cfg(feature = "terminal")]
+                {
+                    if !done
+                        && self.marked.enabled
+                        && plain
+                        && matches!(fence(line), Some((_, "tny-md")))
+                    {
+                        self.marked.held = true;
+                        tail = rest.into();
+                        break;
+                    }
+                    if let Some((n, doc)) = self.marked.previews.remove(&rest.len()) {
+                        self.table = None;
+                        active.preview(doc);
+                        rest = &rest[n..];
+                        continue;
+                    }
+                }
+                if complete
+                    && plain
+                    && let Some((label, checked)) = item(line.trim_start()).and_then(task)
+                    && active.task(label, checked, append)
+                {
+                    self.table = None;
+                    self.tasks = true;
+                    rest = after.unwrap_or_default();
+                    continue;
+                }
+                if plain && let Some((marker, "tny-ui")) = fence(line) {
+                    if !complete {
+                        tail = rest.into();
+                        break;
+                    }
+                    self.table = None;
+                    self.ui = Some(card::LiveFence::new(marker));
+                    rest = after.unwrap_or_default();
+                    continue;
+                }
+                if active.has_blocks() {
+                    // Preserve Markdown verbatim after a card. Only track
+                    // fences here so code examples cannot become controls.
+                    if !complete {
+                        tail = rest.into();
+                        live.extend(markdown(line, width));
+                        break;
+                    }
+                    self.code_marker(line, width, true);
+                    let next = after.unwrap_or_default();
+                    active.append_prose(&rest[..rest.len() - next.len()]);
+                    rest = next;
+                    continue;
+                }
+            }
             if let Some(grid) = &mut self.table {
                 // A bare first column may span many lines before its first
                 // delimiter arrives. Keep it in the grid until the row ends.
@@ -383,30 +509,6 @@ impl Markdown {
                     continue;
                 }
             }
-            if complete {
-                let append = std::mem::take(&mut self.tasks);
-                if plain
-                    && let Some(active) = cards.as_deref_mut()
-                    && let Some((label, checked)) = item(line.trim_start()).and_then(task)
-                    && active.task(label, checked, append)
-                {
-                    self.tasks = true;
-                    rest = after.unwrap_or_default();
-                    continue;
-                }
-            }
-            if plain
-                && cards.is_some()
-                && let Some((marker, "tny-ui")) = fence(line)
-            {
-                if !complete {
-                    tail = rest.into();
-                    break;
-                }
-                self.ui = Some(card::LiveFence::new(marker));
-                rest = after.unwrap_or_default();
-                continue;
-            }
             let pending = self.line(line, width, complete, &mut out, &mut live);
             let Some(next) = after else {
                 if !complete {
@@ -415,13 +517,6 @@ impl Markdown {
                 break;
             };
             rest = next;
-        }
-        if let Some(ui) = &self.ui {
-            if done {
-                out.extend(ui.rows(width));
-            } else {
-                live.extend(ui.rows(width));
-            }
         }
         (out, live, tail)
     }
@@ -497,6 +592,7 @@ fn markdown_can_supply_controls_without_a_card_and_never_from_code() {
         rows.iter()
             .any(|row| row.contains("2026") && !row.contains('━'))
     );
+    rows.extend(stream.card.render(47));
     assert!(rows.iter().any(|row| row.contains("- [ ] Example")));
     assert_eq!(stream.card.controls(), 2);
     let live = stream.card.layout(47, 12);

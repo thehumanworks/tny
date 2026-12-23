@@ -122,47 +122,15 @@ impl Document {
         let mut canvas = Canvas::default();
         let mut ids = BTreeSet::new();
         for (i, value) in request.cards.into_iter().enumerate() {
+            let encoded = serde_json::to_string(&value)?;
             ensure!(
-                serde_json::to_vec(&value)?.len() <= records::LIMIT,
+                encoded.len() <= records::LIMIT,
                 "card {} exceeds 32 KiB",
                 i + 1
             );
-            let c: Card =
-                serde_json::from_value(value).with_context(|| format!("card {}", i + 1))?;
-            ensure!(
-                c.valid(),
-                "card {} needs unique control IDs and labels, bounded fields and min ≤ value ≤ max with min < max",
-                i + 1
-            );
+            let c = Card::decode(&encoded).with_context(|| format!("card {}", i + 1))?;
+            c.validate().with_context(|| format!("card {}", i + 1))?;
             ensure!(ids.insert(c.id.clone()), "duplicate card id");
-            ensure!(
-                c.controls() > 0
-                    || !c.title.trim().is_empty()
-                    || !c.text.trim().is_empty()
-                    || !c.metrics.is_empty()
-                    || !c.trend.is_empty()
-                    || !c.bars.is_empty()
-                    || !c.steps.is_empty()
-                    || c.progress.is_some()
-                    || !c.table.is_empty(),
-                "a card needs visible content or controls"
-            );
-            ensure!(
-                c.metrics
-                    .iter()
-                    .map(|(s, _)| s)
-                    .chain(c.bars.iter().map(|(s, _)| s))
-                    .all(|s| !s.trim().is_empty() && s.len() <= 512),
-                "use short, nonempty labels"
-            );
-            ensure!(
-                c.progress.is_none_or(|n| (0.0..=100.0).contains(&n.0)),
-                "progress must be 0–100"
-            );
-            ensure!(
-                c.table.iter().all(|r| !r.is_empty()),
-                "table rows cannot be empty"
-            );
             canvas.blocks.push(Block::Card(Box::new(c)));
         }
         Ok(Self {

@@ -23,7 +23,9 @@ Open a Kitty graphics terminal or Rex. Sign in with ChatGPT in the browser. Use 
 
 You can interact with an answer while Tiny is still writing it. Tap a control to draft a reply, or press Ctrl-G, navigate with Tab or the arrows, toggle with Space and press Enter to return to the composer. Only you send the draft. Tiny keeps your selection when a control moves. If an option disappears or its reply changes, review the draft before sending.
 
-The [Tiny UI library and MCP tool](crates/ui/README.md) also work independently. Try `nix run .#tny-ui -- demo`.
+For a Markdown form in a completed `tny-md` block, press **Ctrl-G** while idle, edit the fields, then select Submit. Tiny stages an editable, literal reply. Escape discards that review. Press Ctrl-G again for the next form. Replayed answers are read-only.
+
+The [tny-ui library and CLI](crates/ui/README.md) run independently. Try `nix run .#tny-ui -- view crates/ui/examples/documents/cover.tny.md`. See [host integration and verification](docs/ui-hosts.md) for Codex, Claude Code, Pi, Pi Roam and the [release workflow](docs/ui-workflow.md).
 
 Run `tny rex install && rex config reload` for Rex shortcuts and trusted resume. Tiny discovers skills and prompts in `.agents/skills` and `.agents/prompts` in your project and home directory. Type `/help` for more.
 

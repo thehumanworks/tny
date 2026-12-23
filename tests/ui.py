@@ -121,11 +121,15 @@ def kitty_preview():
                 [BIN, "view", path],
                 stdin=slave,
                 stdout=slave,
-                env=dict(os.environ, TERM="xterm-kitty", KITTY_WINDOW_ID="1"),
+                env={"TERM": "xterm-kitty", "KITTY_WINDOW_ID": "1", "LANG": "C.UTF-8"},
             ) as proc:
                 try:
                     first = read_until(b"Submit")
-                    assert b"\x1b_Ga=T,t=d,f=100" in first and b"Sample PNG" in first
+                    assert b"\x1b_Gi=31," in first and b"Sample PNG" in first
+                    assert b"\x1b_Ga=T" not in first
+                    os.write(master, b"\x1b_Gi=31;OK\x1b\\")
+                    shown = read_until(b"\x1b_Ga=T,t=d,f=100")
+                    assert b"\x1b_Ga=T" in shown
                     os.write(master, b"\t\x1b[C")
                     update = read_until("‹ 3 ›".encode())
                     assert b"\x1b_Ga=T" not in update

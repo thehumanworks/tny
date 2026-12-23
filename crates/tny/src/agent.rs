@@ -183,8 +183,9 @@ impl Runner<'_> {
             .columns
             .map_or_else(String::new, |n| format!("Display width {n} columns. "));
         let ui = prompt.columns.map_or("", |_| tny_ui::GUIDE);
+        let forms = prompt.columns.map_or("", |_| tny_ui::document::GUIDE);
         let policy = format!(
-            "{}\nSession {} · {place}\n{}{ui}\n{}",
+            "{}\nSession {} · {place}\n{}{ui}\n{forms}\n{}",
             control::GUIDE,
             self.session.id(),
             if append { "" } else { &width },

@@ -149,42 +149,72 @@ struct Slider {
 }
 
 impl Card {
-    fn valid(&self) -> bool {
-        valid_id(&self.id)
-            && self.title.len() <= 512
-            && self.badge.len() <= 64
-            && self.steps.len() <= 16
-            && self
-                .steps
+    fn validate(&self) -> anyhow::Result<()> {
+        use anyhow::ensure;
+        if let Some(Measure(p)) = self.progress {
+            ensure!(document::valid_progress(p), "progress {p} is outside 0–100");
+        }
+        ensure!(
+            self.controls() > 0
+                || !self.title.trim().is_empty()
+                || !self.text.trim().is_empty()
+                || !self.metrics.is_empty()
+                || !self.trend.is_empty()
+                || !self.bars.is_empty()
+                || !self.steps.is_empty()
+                || self.progress.is_some()
+                || !self.table.is_empty(),
+            "a card needs visible content or controls"
+        );
+        ensure!(
+            self.metrics
                 .iter()
-                .all(|(s, _)| !s.trim().is_empty() && s.len() <= 512)
-            && self.text.len() <= 2048
-            && self.metrics.len() <= 8
-            && self.units.len() <= 8
-            && self.units.values().all(|s| s.len() <= 32)
-            && self.trend.len() <= 1024
-            && self.bars.len() <= 16
-            && self.choices.len() <= 9
-            && self.checks.len() <= 16
-            && self.unique()
-            && self
-                .choices
-                .iter()
-                .all(|x| !x.value.trim().is_empty() && x.value.len() <= 512)
-            && self.table.len() <= 24
-            && self.table.iter().all(|r| r.len() <= 8)
-            && self.slider.as_ref().is_none_or(|s| {
-                !s.name.trim().is_empty()
-                    && s.name.len() <= 512
-                    && s.min < s.max
-                    && (s.min..=s.max).contains(&s.value)
-            })
+                .map(|(s, _)| s)
+                .chain(self.bars.iter().map(|(s, _)| s))
+                .all(|s| !s.trim().is_empty() && s.len() <= 512),
+            "use short, nonempty labels"
+        );
+        ensure!(
+            valid_id(&self.id)
+                && self.title.len() <= 512
+                && self.badge.len() <= 64
+                && self.steps.len() <= 16
+                && self
+                    .steps
+                    .iter()
+                    .all(|(s, _)| !s.trim().is_empty() && s.len() <= 512)
+                && self.text.len() <= 2048
+                && self.metrics.len() <= 8
+                && self.units.len() <= 8
+                && self.units.values().all(|s| s.len() <= 32)
+                && self.trend.len() <= 1024
+                && self.bars.len() <= 16
+                && self.choices.len() <= 9
+                && self.checks.len() <= 16
+                && self.unique()
+                && self
+                    .choices
+                    .iter()
+                    .all(|x| !x.value.trim().is_empty() && x.value.len() <= 512)
+                && self.table.len() <= 24
+                && self.table.iter().all(|r| (1..=8).contains(&r.len()))
+                && self.slider.as_ref().is_none_or(|s| {
+                    !s.name.trim().is_empty()
+                        && s.name.len() <= 512
+                        && s.min < s.max
+                        && (s.min..=s.max).contains(&s.value)
+                }),
+            "card needs unique control IDs and labels, bounded fields and min ≤ value ≤ max with min < max"
+        );
+        Ok(())
     }
 }
 
 enum Block {
     Prose(String),
     Card(Box<Card>),
+    #[cfg(feature = "terminal")]
+    Preview(document::Document),
 }
 
 #[derive(Default)]
@@ -318,15 +348,24 @@ impl Canvas {
                 continue;
             }
             object.push_str(raw);
-            if object.len() <= records::LIMIT {
+            if object.trim_end_matches(['\n', '\r']).len() <= records::LIMIT {
                 let candidate = match Card::decode(&object) {
-                    Ok(c) if c.valid() => Some(c),
-                    Ok(c)
-                        if self.slot(&c.id).is_some()
-                            && self.provisional.as_ref() != Some(&c.id) =>
-                    {
-                        self.change.notice = Some("Invalid card update ignored");
-                        return;
+                    Ok(c) => {
+                        if let Err(reason) = c.validate() {
+                            if ids.contains_key(&c.id) {
+                                self.change.notice = Some("Invalid card update ignored");
+                            } else if self.slot(&c.id).is_some()
+                                && self.provisional.as_ref() != Some(&c.id)
+                            {
+                                self.change.notice = Some("Invalid card update ignored");
+                                return;
+                            } else {
+                                prose.push_str(&format!("Invalid card · {reason}\n"));
+                            }
+                            object.clear();
+                            continue;
+                        }
+                        Some(c)
                     }
                     Err(e) if e.is_eof() => {
                         if !complete && lines.peek().is_none() {
@@ -388,8 +427,39 @@ impl Canvas {
                 id: id.into(),
                 ..Card::default()
             }))],
-            Update::Records,
+            Update::Withdraw,
         );
+    }
+
+    pub(crate) fn has_blocks(&self) -> bool {
+        !self.blocks.is_empty()
+    }
+
+    pub(crate) fn take_display(&mut self, other: &mut Self) {
+        debug_assert!(self.blocks.is_empty() && other.controls() == 0);
+        self.blocks = std::mem::take(&mut other.blocks);
+    }
+
+    fn card_count(&self) -> usize {
+        self.blocks
+            .iter()
+            .filter(|b| matches!(b, Block::Card(_)))
+            .count()
+    }
+
+    // Once a card is live, later prose cannot be committed to terminal
+    // scrollback ahead of it. Keep source for reflow at the next width.
+    pub(crate) fn append_prose(&mut self, source: &str) {
+        if let Some(Block::Prose(text)) = self.blocks.last_mut() {
+            text.push_str(source);
+        } else {
+            self.blocks.push(Block::Prose(source.to_owned()));
+        }
+    }
+
+    #[cfg(feature = "terminal")]
+    pub(crate) fn preview(&mut self, document: document::Document) {
+        self.blocks.push(Block::Preview(document));
     }
 
     pub(crate) fn task(&mut self, label: &str, checked: bool, append: bool) -> bool {
@@ -406,7 +476,7 @@ impl Canvas {
             c.checks.push(Item::compact(label, checked));
             return true;
         }
-        if self.blocks.len() >= MAX_CARDS {
+        if self.card_count() >= MAX_CARDS {
             return false;
         }
         // Earlier interactive cards may have retired. A vector index is no

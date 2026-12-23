@@ -1,9 +1,13 @@
 #![doc = include_str!("../README.md")]
 
 mod card;
+pub mod document;
+#[cfg(feature = "terminal")]
+pub mod driver;
 mod grid;
 mod inline;
 mod stream;
+pub mod ui;
 pub use stream::{Stream, markdown};
 #[cfg(feature = "terminal")]
 pub mod input;

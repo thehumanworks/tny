@@ -1,0 +1,40 @@
+{
+  "name": "tny-markdown",
+  "displayName": "tny Markdown",
+  "description": "Author .tny.md documents with syntax highlighting, examples and diagnostics from the local tny-ui CLI.",
+  "version": "1.0.0",
+  "publisher": "thehumanworks",
+  "license": "MIT",
+  "private": true,
+  "engines": { "vscode": "^1.85.0" },
+  "categories": ["Programming Languages"],
+  "repository": { "type": "git", "url": "https://github.com/thehumanworks/tny.git", "directory": "integrations/editor" },
+  "main": "./extension.cjs",
+  "files": ["extension.cjs", "tny.tmLanguage.json", "language-configuration.json", "examples.code-snippets", "LICENSE.txt", "README.md"],
+  "capabilities": {
+    "untrustedWorkspaces": { "supported": false },
+    "virtualWorkspaces": false
+  },
+  "contributes": {
+    "languages": [{
+      "id": "tny-markdown",
+      "aliases": ["tny Markdown", "tny-markdown"],
+      "extensions": [".tny.md"],
+      "filenamePatterns": ["*.tny.md"],
+      "configuration": "./language-configuration.json"
+    }],
+    "grammars": [{
+      "language": "tny-markdown",
+      "scopeName": "text.tny.markdown",
+      "path": "./tny.tmLanguage.json"
+    }],
+    "snippets": [{
+      "language": "tny-markdown",
+      "path": "./examples.code-snippets"
+    }]
+  },
+  "devDependencies": {
+    "vscode-oniguruma": "2.0.1",
+    "vscode-textmate": "9.2.0"
+  }
+}

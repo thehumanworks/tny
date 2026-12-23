@@ -34,6 +34,16 @@
           pkgs = nixpkgs.legacyPackages.${system};
           rex = rex.packages.${system}.rex;
         };
+      } // nixpkgs.lib.optionalAttrs (system == "x86_64-linux") {
+        # Isolate the full browser and emulator test dependencies from
+        # ordinary development, the Rust packages and their consumers.
+        ui = let pkgs = nixpkgs.legacyPackages.${system}; in pkgs.mkShell {
+          inputsFrom = [ self.devShells.${system}.default ];
+          packages = with pkgs; [ chromium kitty xterm xvfb-run xdotool imagemagick ];
+          UI_TEST_GL = pkgs.lib.makeLibraryPath [ pkgs.libglvnd pkgs.mesa ];
+          UI_TEST_DRI = "${pkgs.mesa}/lib/dri";
+          UI_TEST_FONTS = pkgs.makeFontsConf { fontDirectories = [ pkgs.dejavu_fonts ]; };
+        };
       });
     };
 }

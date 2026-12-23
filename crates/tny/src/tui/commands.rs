@@ -29,6 +29,7 @@ impl App {
                 return Ok(());
             }
             Key::Focus(focused) => {
+                self.review_key(&key);
                 self.term.focused = focused;
                 if !focused {
                     self.screen.cancel_drag();
@@ -40,6 +41,15 @@ impl App {
             }
             Key::Alternate(active) => {
                 self.screen.alternate(active);
+                return Ok(());
+            }
+            _ if self.current().reviews.active.is_some() => {
+                self.review_key(&key);
+                return Ok(());
+            }
+            // Repeated Enter from the same input burst must never submit
+            // the composer before the person can review the staged text.
+            Key::Enter | Key::Ctrl('g' | 'c') if self.current().reviews.returning => {
                 return Ok(());
             }
             Key::Pointer(event, x, y) => {
@@ -188,14 +198,20 @@ impl App {
         self.refresh();
     }
     fn focus_card(&mut self) -> Result<()> {
-        ensure!(
-            self.current().streaming.card.controls() > 0,
-            "no interactive card in this answer"
-        );
+        let review = !self.current().busy() && !self.current().reviews.ready.is_empty();
+        if !review && self.current().streaming.card.controls() == 0 {
+            ensure!(self.replay_review(), "no interactive card in this answer");
+            return Ok(());
+        }
         self.restore_draft();
         ensure!(self.editor().form.is_none(), "finish the prompt first");
         self.editor().key(Key::Escape);
-        self.current().streaming.card.focus();
+        if review {
+            let forms = &mut self.current().reviews;
+            forms.active = forms.ready.pop_front();
+        } else {
+            self.current().streaming.card.focus();
+        }
         Ok(())
     }
 

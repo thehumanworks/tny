@@ -72,20 +72,30 @@ impl Panel {
     }
 
     pub fn draw(&mut self, width: usize, height: usize, graphics: bool) -> Vec<String> {
+        self.draw_images(
+            width,
+            height,
+            if graphics {
+                ui::Images::Kitty
+            } else {
+                ui::Images::Text
+            },
+        )
+    }
+
+    /// Explicit image capabilities for embedders. Keep the original boolean
+    /// API intact for hosts that implement their own fallback.
+    pub fn draw_images(&mut self, width: usize, height: usize, mode: ui::Images) -> Vec<String> {
         let width = width.clamp(12, 4096);
         let height = height.clamp(3, 1024);
         let mut rows = Vec::new();
         if let Some((alt, image)) = &self.document.image
             && height >= 7
         {
-            if graphics && height >= 10 {
-                let (cols, h) = image.fit(width, height / 3);
-                rows.push(format!(
-                    "{}{}",
-                    " ".repeat((width - cols) / 2),
-                    image.render(width, h)
-                ));
-                rows.resize(h, String::new());
+            if mode != ui::Images::Text && height >= 10 {
+                rows.extend(
+                    ui::preview(image, width, height / 3, mode, &ui::Theme::default()).ansi(),
+                );
             }
             rows.push(format!("{SOFT} {}{CLEAR}", clip(alt, width - 2)));
         }

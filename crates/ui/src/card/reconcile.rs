@@ -89,6 +89,7 @@ impl Values {
 #[derive(PartialEq, Eq)]
 pub(super) enum Update {
     Records,
+    Withdraw,
     Partial,
     Snapshot,
 }
@@ -146,7 +147,7 @@ impl Canvas {
                 .iter()
                 .filter_map(|b| match b {
                     Block::Card(card) => Some(&card.id),
-                    Block::Prose(_) => None,
+                    _ => None,
                 })
                 .collect();
             for (index, b) in self.blocks.iter().enumerate() {
@@ -183,16 +184,16 @@ impl Canvas {
                 }
             }
         }
-        if mode == Update::Records {
+        if matches!(mode, Update::Records | Update::Withdraw) {
             for block in incoming {
                 let Block::Card(card) = block else { continue };
                 if let Some(i) = self.slot(&card.id) {
-                    if card.controls() == 0 {
+                    if mode == Update::Withdraw {
                         self.blocks.remove(i);
                     } else {
                         self.blocks[i] = Block::Card(card);
                     }
-                } else if card.controls() > 0 {
+                } else if mode == Update::Records {
                     self.blocks.push(Block::Card(card));
                 }
             }

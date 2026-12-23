@@ -1,0 +1,15 @@
+{
+  "color": {
+    "accent": {
+      "$type": "color",
+      "$value": {
+        "colorSpace": "srgb",
+        "components": [
+          1,
+          0.81176,
+          0.43922
+        ]
+      }
+    }
+  }
+}

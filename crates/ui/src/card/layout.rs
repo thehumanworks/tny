@@ -224,8 +224,7 @@ fn content(c: &Card, inner: usize, line: &mut impl FnMut(String) -> usize) {
             line(format!("{LILAC}{}", spark(&c.trend, inner)));
         }
     }
-    if let Some(Measure(n)) = c.progress {
-        let p = n.clamp(0., 100.);
+    if let Some(Measure(p)) = c.progress {
         let label = format!("{p}%");
         if label.len() + 2 > inner {
             line(bar(p / 100., inner));
@@ -596,6 +595,12 @@ impl Canvas {
     }
 
     pub fn layout(&self, width: usize, height: usize) -> Layout {
+        self.chat(width, height, 0)
+    }
+
+    /// A paged chat viewport plus up to `following` extra rows reserved
+    /// for the newest prose after a card. Earlier rows stay pageable.
+    pub fn chat(&self, width: usize, height: usize, following: usize) -> Layout {
         self.arrange(
             width,
             height,
@@ -604,27 +609,42 @@ impl Canvas {
             } else {
                 Surface::Chat
             },
+            following,
         )
     }
 
     /// Keep information visible while moving between controls in a standalone viewer.
     pub fn panel(&self, width: usize, height: usize) -> Layout {
-        self.arrange(width, height, Surface::Panel)
+        self.arrange(width, height, Surface::Panel, 0)
     }
 
-    fn arrange(&self, width: usize, height: usize, surface: Surface) -> Layout {
+    fn arrange(&self, width: usize, height: usize, surface: Surface, following: usize) -> Layout {
         let controls_only = surface == Surface::Controls;
-        if height == 0 {
-            return Layout::default();
-        }
         let width = width.clamp(12, 4096);
         let mut view = Layout::default();
+        let mut latest = Vec::new();
+        let mut blocks = self.blocks.as_slice();
+        if following > 0
+            && let Some((Block::Prose(text), rest)) = blocks.split_last()
+        {
+            blocks = rest;
+            latest = markdown(text, width);
+        }
+        let prior = latest.len().saturating_sub(following);
+        if height == 0 {
+            view.rows.extend(latest.into_iter().skip(prior));
+            return view;
+        }
         let mut index = 0;
         let defaults = Values::default();
         let focus = self.focused().then_some(self.selected);
-        for block in &self.blocks {
+        for block in blocks {
             match block {
                 Block::Prose(s) if !controls_only => view.rows.extend(markdown(s, width)),
+                #[cfg(feature = "terminal")]
+                Block::Preview(doc) if !controls_only => {
+                    view.rows.extend(driver::preview(doc, width))
+                }
                 Block::Card(c) => {
                     if controls_only && !(index..index + c.controls()).contains(&self.selected) {
                         index += c.controls();
@@ -647,6 +667,11 @@ impl Canvas {
                 }
                 _ => {}
             }
+        }
+        if controls_only {
+            latest.drain(..prior);
+        } else {
+            view.rows.extend(latest.drain(..prior));
         }
         if view.rows.len() > height {
             let total = view.rows.len();
@@ -709,6 +734,7 @@ impl Canvas {
                 });
             }
         }
+        view.rows.extend(latest);
         view
     }
 }

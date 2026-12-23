@@ -6,6 +6,65 @@ UI = $(CARGO_TARGET_DIR)/debug/tny-ui
 
 .PHONY: all debug size install format lint test verify-dispatch test-ssh quality pre-commit hooks
 .PHONY: verify-panel verify-screen verify-verus test-ssh-pty test-rex test-intent test-media valgrind bench-composer
+.PHONY: ui-preflight ui-fast ui-host-prepare ui-host-check ui-emulators ui-cross ui-bench
+.PHONY: ui-package-check ui-release ui-release-resume
+
+# Keep the standalone loop independent of Tiny, credentials and live models.
+ui-preflight:
+	@for tool in git python3 cargo rustc node; do \
+		command -v "$$tool" >/dev/null || { echo "missing $$tool, run nix develop" >&2; exit 1; }; \
+		"$$tool" --version || exit 1; \
+	done
+	@git rev-parse --verify HEAD
+	@cargo metadata --locked --no-deps --format-version 1 >/dev/null
+
+ui-fast: ui-preflight
+	python3 tests/test_ui_checkpoint.py
+	python3 tests/test_ui_release.py
+	cargo test --locked -p tny-ui
+	cargo test --locked -p tny-ui --no-default-features
+	cargo build --locked -p tny-ui --bin tny-ui
+	node integrations/editor/test.mjs $(UI)
+	python3 -B tests/ui_bridge.py $(UI)
+	python3 -B tests/ui_mcp.py $(UI)
+
+ui-host-prepare:
+	python3 -u -B tests/ui_hosts.py $(UI) $(BIN) --prepare
+
+ui-host-check: debug
+	python3 -u -B tests/ui_hosts.py $(UI) $(BIN) --captures .cache/ui/captures
+
+ui-emulators:
+	cargo build --locked -p tny-ui --bin tny-ui
+	python3 -u -B tests/ui_emulators.py $(UI)
+
+ui-cross:
+	@set -eu; \
+	if [ -n "$(UI_CROSS_BIN)" ]; then export PATH="$(UI_CROSS_BIN):$$PATH"; fi; \
+	rustc --version; \
+	export CARGO_TARGET_DIR="$(CURDIR)/.cache/ui/cross"; \
+	for target in x86_64-pc-windows-gnu aarch64-apple-darwin wasm32-unknown-unknown; do \
+		echo "Portable core on $$target"; \
+		cargo check --locked -p tny-ui --target "$$target" --lib --no-default-features; \
+		if [ "$$target" != wasm32-unknown-unknown ]; then \
+			echo "Default build on $$target"; \
+			cargo check --locked -p tny-ui --target "$$target"; \
+		fi; \
+	done
+
+ui-bench:
+	cargo build --locked --release -p tny-ui --bin tny-ui --example ui_bench
+	$(CARGO_TARGET_DIR)/release/examples/ui_bench
+	python3 -B tests/ui_bench.py $(CARGO_TARGET_DIR)/release/tny-ui
+
+ui-package-check:
+	python3 -u -B tests/ui_package.py
+
+ui-release:
+	python3 -u -B tests/ui_release.py
+
+ui-release-resume:
+	python3 -u -B tests/ui_release.py --resume
 
 all:
 	cargo build --locked --release -p tny -p tny-ui --bins
@@ -31,6 +90,8 @@ lint:
 	ast-grep scan crates
 	ruff check tests nix
 	ruff format --check tests nix
+	ruff check integrations/handoff/tny-review
+	ruff format --check integrations/handoff/tny-review
 	shellcheck .githooks/pre-commit tests/formal/*.sh
 	actionlint
 verify-dispatch:
@@ -44,9 +105,17 @@ verify-verus:
 	verus --crate-type lib crates/ui/src/card/navigation.rs
 
 test: debug
+	python3 tests/test_ui_checkpoint.py
+	python3 tests/test_ui_release.py
 	cargo test --locked --workspace
 	cargo test --locked -p tny-ui --no-default-features
 	python3 tests/ui.py $(UI)
+	node integrations/editor/test.mjs $(UI)
+	python3 -B tests/ui_view.py $(UI)
+	python3 -B tests/ui_bridge.py $(UI)
+	python3 -B tests/ui_mcp.py $(UI)
+	python3 -B tests/ui_replay.py $(UI)
+	python3 -B tests/tiny_ui.py $(BIN)
 	node tests/harness.mjs $(dir $(BIN))
 	node tests/signin.mjs $(dir $(BIN))
 	python3 tests/programmable.py $(BIN)

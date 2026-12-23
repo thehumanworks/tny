@@ -62,7 +62,7 @@ pub(super) fn prefix(raw: &str, after: usize) -> Option<Card> {
         return None;
     }
     let card = Card::decode(&format!("{}{suffix}", &raw[..n])).ok()?;
-    (card.controls() > 0 && card.valid()).then_some(card)
+    (card.controls() > 0 && card.validate().is_ok()).then_some(card)
 }
 
 #[derive(Default)]
@@ -76,7 +76,6 @@ pub(crate) struct LiveFence {
     // boundaries, or the same controls would be remounted on every idle tick.
     inspected: usize,
     settled: bool,
-    static_rows: Canvas,
 }
 
 impl LiveFence {
@@ -85,10 +84,6 @@ impl LiveFence {
             marker: marker.to_owned(),
             ..Self::default()
         }
-    }
-
-    pub(crate) fn rows(&self, width: usize) -> Vec<String> {
-        self.static_rows.render(width)
     }
 
     pub(crate) fn line(
@@ -142,9 +137,20 @@ impl LiveFence {
             Ok(c) if c.controls() > 0 && archived.contains(&c.id) => {
                 self.provisional = None;
             }
-            Ok(c) if c.valid() && (self.seen.len() < MAX_CARDS || self.seen.contains(&c.id)) => {
-                self.publish(c, active);
-                self.provisional = None;
+            Ok(c) => {
+                if let Err(reason) = c.validate() {
+                    if active.slot(&c.id).is_some() && self.provisional.as_ref() != Some(&c.id) {
+                        active.change.notice = Some("Invalid card update ignored");
+                    } else {
+                        if self.provisional.is_some() {
+                            self.reject(active);
+                        }
+                        active.append_prose(&format!("Invalid card · {reason}\n"));
+                    }
+                } else {
+                    self.publish(c, active);
+                    self.provisional = None;
+                }
             }
             Err(e) if e.is_eof() => {
                 if let Some(c) = prefix(&self.object, previous)
@@ -152,7 +158,7 @@ impl LiveFence {
                     && (self.provisional.as_ref() == Some(&c.id)
                         || (active.slot(&c.id).is_none()
                             && !self.seen.contains(&c.id)
-                            && active.blocks.len() < MAX_CARDS
+                            && active.card_count() < MAX_CARDS
                             && self.seen.len() < MAX_CARDS))
                 {
                     self.provisional = Some(c.id.clone());
@@ -169,29 +175,13 @@ impl LiveFence {
     }
 
     fn publish(&mut self, c: Card, active: &mut Canvas) {
-        self.seen.insert(c.id.clone());
-        let old = self.static_rows.slot(&c.id);
-        let slot = active.slot(&c.id);
-        if c.controls() > 0 {
-            if slot.is_none() && active.blocks.len() >= MAX_CARDS {
-                active.change.notice = Some("Limit of 12 live cards reached");
-                return;
-            }
-            if let Some(i) = old {
-                self.static_rows.blocks.remove(i);
-            }
-            active.revise(vec![Block::Card(Box::new(c))], Update::Records);
-        } else {
-            if slot.is_some() {
-                active.retire(&c.id);
-            }
-            let block = Block::Card(Box::new(c));
-            if let Some(i) = old {
-                self.static_rows.blocks[i] = block;
-            } else {
-                self.static_rows.blocks.push(block);
-            }
+        if active.slot(&c.id).is_none() && active.card_count() >= MAX_CARDS {
+            active.change.notice = Some("Limit of 12 live cards reached");
+            return;
         }
+        self.seen.insert(c.id.clone());
+        // Keep one slot across changes between live and display-only content.
+        active.revise(vec![Block::Card(Box::new(c))], Update::Records);
     }
 
     pub(crate) fn reject(&mut self, active: &mut Canvas) {
@@ -206,9 +196,8 @@ impl LiveFence {
             if active.controls() > 0 || !self.seen.is_empty() {
                 active.change.notice = Some("Invalid card update ignored");
             } else {
-                self.static_rows
-                    .blocks
-                    .push(Block::Prose(std::mem::take(&mut self.object)));
+                active.append_prose(&self.object);
+                active.append_prose("\n");
             }
         }
     }
