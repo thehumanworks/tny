@@ -166,3 +166,11 @@ to crates.io at the workspace version. A published version cannot be replaced.
 ```sh
 nix develop -c make ui-publish
 ```
+
+For a tagged GitHub release, use **Actions → Publish tny-ui to crates.io**
+on `main` instead of uploading locally. Enter the version without a prefix
+and the SHA-256 of the reviewed crate from the release. The workflow checks
+out `tny-ui-v<VERSION>`, tests both feature sets, compares the package,
+runs a dry run, then uses the repository secret `CARGO_REGISTRY_TOKEN`
+only during upload. It checks the downloaded registry archive afterwards.
+A normal push or GitHub release never triggers this workflow.

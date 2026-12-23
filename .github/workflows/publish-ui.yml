@@ -1,0 +1,63 @@
+name: Publish tny-ui to crates.io
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Released tny-ui version without a prefix (for example 1.1.1)'
+        required: true
+        type: string
+      sha256:
+        description: SHA-256 of the reviewed .crate from the GitHub release
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-tny-ui
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main' && github.repository == 'thehumanworks/tny'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      VERSION: ${{ inputs.version }}
+      EXPECTED: ${{ inputs.sha256 }}
+    steps:
+      - name: Validate release identifiers
+        run: |
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$EXPECTED" =~ ^[0-9a-f]{64}$ ]]
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/tny-ui-v${{ inputs.version }}
+          persist-credentials: false
+      - uses: DeterminateSystems/determinate-nix-action@cd3e3d6d91e9e7ba9b416a3ad5e5ea1fbc2c072f # v3.25.0
+      - name: Select the locked release toolchain
+        run: |
+          tools=$(nix build .#release-tools --no-update-lock-file --no-link --print-out-paths)
+          echo "$tools/bin" >> "$GITHUB_PATH"
+          echo "RUSTFLAGS=-C linker=/usr/bin/cc" >> "$GITHUB_ENV"
+      - name: Test and compare the tagged crate without credentials
+        run: |
+          test "$(node -p 'require("./release.json").version')" = "$VERSION"
+          cargo test --locked -p tny-ui
+          cargo test --locked -p tny-ui --no-default-features
+          cargo package --locked --registry crates-io -p tny-ui
+          echo "$EXPECTED  target/package/tny-ui-$VERSION.crate" | sha256sum -c -
+          make ui-publish-dry-run
+      - name: Publish only tny-ui
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          test -n "$CARGO_REGISTRY_TOKEN" || { echo "::error::Missing CARGO_REGISTRY_TOKEN"; exit 1; }
+          make ui-publish
+      - name: Verify the published archive
+        run: |
+          file="tny-ui-$VERSION.crate"
+          curl --fail --silent --show-error --retry 8 --retry-all-errors --retry-delay 10 \
+            "https://static.crates.io/crates/tny-ui/$file" -o "$RUNNER_TEMP/$file"
+          echo "$EXPECTED  $RUNNER_TEMP/$file" | sha256sum -c -
