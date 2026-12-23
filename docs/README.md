@@ -1,6 +1,6 @@
 # Operating tny before 1.0
 
-This guide and its design records cover the earlier harness. See [Tiny](../README.md) for the current CLI.
+This guide covers the earlier harness. See [Tiny](../README.md) for the current CLI.
 
 ## Credentials
 

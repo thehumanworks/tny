@@ -1,7 +1,7 @@
 # 0227 — Remote ChatGPT sign-in
 
 Accepted 2026-12-12. Updates [0225](0225-interactive-cli.md) and replaces the
-`--device` rejection in [0186](0186-sign-in-with-chatgpt-openai-provider.md).
+`--device` rejection in 0186.
 
 A browser on a phone redirects to the phone's loopback interface. Let the
 user carry the callback URL back to the machine running tny. `login --device`

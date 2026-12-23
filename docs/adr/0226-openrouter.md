@@ -1,7 +1,7 @@
 # 0226 — OpenRouter defaults on the native HTTP client
 
 Accepted 2026-12-12. Updates the generic OpenRouter profile in
-[0152](0152-native-http-only-providers.md).
+0152.
 
 Use the existing CLI profile settings for OpenRouter. Supply its public
 API root, the OpenAI default model prefixed with `openai/`, and Responses

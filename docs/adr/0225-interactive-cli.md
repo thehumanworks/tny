@@ -2,7 +2,7 @@
 
 Accepted 2026-12-12. Amends [0224](0224-one-terminal.md) for the interactive
 CLI and updates the OpenAI login in
-[0186](0186-sign-in-with-chatgpt-openai-provider.md).
+0186.
 
 ## Decision
 
