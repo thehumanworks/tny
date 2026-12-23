@@ -147,6 +147,22 @@ tool versions or evidence have changed, inspect the difference and start
 `make ui-release` again. Re-run from scratch if the machine changed in a
 way the recorded tool versions do not capture.
 
-The only registry command is a dry run without a stored credential. An
-unused name does not establish ownership. Publishing, tagging and pushing
-remain separate human decisions.
+## Publish the standalone crate
+
+The release checks end with a credential-free dry run. A GitHub release
+does not upload a crate. From the repository root, check out the intended
+release commit and keep the working tree clean. Preview the upload with
+
+```sh
+nix develop -c make ui-publish-dry-run
+```
+
+After verifying that commit, confirm the name, version and publishing
+rights on crates.io. Authenticate with Cargo or supply the standard
+`CARGO_REGISTRY_TOKEN` through your environment. Keep tokens out of the
+flake and shell history. The following command publishes only `tny-ui`
+to crates.io at the workspace version. A published version cannot be replaced.
+
+```sh
+nix develop -c make ui-publish
+```

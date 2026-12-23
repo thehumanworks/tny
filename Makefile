@@ -7,7 +7,7 @@ UI = $(CARGO_TARGET_DIR)/debug/tny-ui
 .PHONY: all debug size install format lint test verify-dispatch test-ssh quality pre-commit hooks
 .PHONY: verify-panel verify-screen verify-verus test-ssh-pty test-rex test-intent test-media valgrind bench-composer
 .PHONY: ui-preflight ui-fast ui-host-prepare ui-host-check ui-emulators ui-cross ui-bench
-.PHONY: ui-package-check ui-release ui-release-resume
+.PHONY: ui-package-check ui-release ui-release-resume ui-publish ui-publish-dry-run
 
 # Keep the standalone loop independent of Tiny, credentials and live models.
 ui-preflight:
@@ -65,6 +65,12 @@ ui-release:
 
 ui-release-resume:
 	python3 -u -B tests/ui_release.py --resume
+
+# Explicit maintainer entry points. No build or verification target depends on upload.
+ui-publish ui-publish-dry-run:
+	@changes="$$(git status --porcelain --untracked-files=normal)" || exit 1; \
+		test -z "$$changes" || { echo "Publish from a clean checkout." >&2; exit 1; }
+	cargo publish --locked --registry crates-io -p tny-ui $(if $(filter ui-publish-dry-run,$@),--dry-run)
 
 all:
 	cargo build --locked --release -p tny -p tny-ui --bins
