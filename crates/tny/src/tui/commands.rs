@@ -257,7 +257,10 @@ impl App {
                     ) {
                         self.picker(&value);
                         return Ok(());
-                    } else if matches!(value.as_str(), "/rename" | "/attach" | "/spawn" | "/send") {
+                    } else if matches!(
+                        value.as_str(),
+                        "/rename" | "/attach" | "/spawn" | "/queue" | "/send"
+                    ) {
                         self.editor().set(format!("{value} "));
                         return Ok(());
                     } else {
@@ -330,12 +333,12 @@ impl App {
             if text.is_empty() && self.current().media.is_empty() {
                 return Ok(());
             }
-            self.send(text)?;
+            self.send(text, false)?;
         }
         Ok(())
     }
 
-    fn send(&mut self, mut text: String) -> Result<()> {
+    fn send(&mut self, mut text: String, queue: bool) -> Result<()> {
         let i = self.active;
         self.archive_card(i);
         self.line(i, format!("\n{MINT}> {}{CLEAR}", clean(&text)));
@@ -347,7 +350,11 @@ impl App {
             ));
         }
         let prompt = Prompt::new(&a.cfg, text, std::mem::take(&mut a.media));
-        self.start_job(i, prompt)
+        if !a.busy() {
+            return self.start_job(i, prompt);
+        }
+        a.wait(prompt, queue);
+        Ok(())
     }
 
     fn shell(&mut self, cmd: &str) -> Result<()> {
@@ -554,6 +561,13 @@ impl App {
                     n + 1,
                     single(args)
                 ));
+            }
+            "/queue" => {
+                ensure!(
+                    !args.is_empty() || !self.current().media.is_empty(),
+                    "add a message to queue"
+                );
+                self.send(args.into(), true)?;
             }
             "/new" => {
                 if self.current().busy() {

@@ -139,7 +139,7 @@ pub struct Config {
     pub remote: Option<String>,
     pub remote_cwd: Option<String>,
 }
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub enum Credentials {
     Key(String),
     Account(Registration),

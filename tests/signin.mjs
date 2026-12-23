@@ -311,7 +311,7 @@ try {
             }
             if (picked === 0 && screen.includes('Plan pick')) {
                 ++picked
-                pty.stdin.write('\n/effort high\ncheck\nqueued turn\n/login\n\n')
+                pty.stdin.write('\n/effort high\ncheck\n/queue queued turn\n/login\n\n')
             }
             if (!resumed && screen.split('answer?[2Jok').length === 3) {
                 resumed = true

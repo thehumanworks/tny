@@ -659,6 +659,8 @@ impl App {
                     "tap · ctrl-g card · ctrl-c stop"
                 } else if showing {
                     "tap to draft · ctrl-g card · ctrl-c interrupt"
+                } else if agent.account.is_some() {
+                    "enter steer · ctrl-c interrupt · ctrl-t agents · /queue for later"
                 } else {
                     "ctrl-c interrupt · ctrl-t agents · /spawn in parallel"
                 }
@@ -760,13 +762,16 @@ impl App {
         let review = e
             .review
             .filter(|_| agent.confirm.is_none() && e.menu.kind == Kind::None);
-        let queued = (!agent.pending.is_empty()
-            && e.text.is_empty()
-            && !card.focused()
-            && agent.confirm.is_none()
-            && e.menu.kind == Kind::None)
-            .then_some("queued · ctrl-c stops and clears queue");
-        let style = if self.alert.is_some() || review.is_some() || queued.is_some() {
+        let waiting = agent
+            .waiting()
+            .filter(|_| {
+                e.text.is_empty()
+                    && !card.focused()
+                    && agent.confirm.is_none()
+                    && e.menu.kind == Kind::None
+            })
+            .map(|label| format!("{label} · ctrl-c stops and clears"));
+        let style = if self.alert.is_some() || review.is_some() || waiting.is_some() {
             AMBER
         } else {
             SOFT
@@ -775,7 +780,7 @@ impl App {
             .alert
             .as_deref()
             .or(review)
-            .or(queued)
+            .or(waiting.as_deref())
             .unwrap_or(&footer);
         rows.push(format!(" {style}{}{CLEAR}", clip(footer, w - 2)));
         self.screen.draw(rows, cursor, dx, agent.key, hits)

@@ -162,6 +162,7 @@ async fn start(args: Args) -> Result<u8> {
                 &cfg,
                 &mut session,
                 Prompt::new(&cfg, text, media),
+                &agent::Inputs::default(),
                 &notify,
                 async {
                     let _ = tokio::signal::ctrl_c().await;

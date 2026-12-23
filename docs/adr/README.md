@@ -10,6 +10,7 @@ These records define the current architecture.
 | [0227](0227-remote-sign-in.md) | Remote ChatGPT sign-in |
 | [0228](0228-context-budget.md) | Context budget |
 | [0229](0229-openai-prompt-prefix.md) | OpenAI prompt prefix |
+| [0230](0230-steering.md) | Steer the running turn or queue the next one |
 
 Numbered and append-only. A decision that changes an earlier one gets a new
 record that names what it changes.

@@ -7,9 +7,9 @@ mod terminal;
 
 use crate::rex::State;
 use crate::{
-    agent::{self, Notice, Notify, Prompt},
+    agent::{self, Inputs, Notice, Notify, Prompt},
     assets::{Assets, FileIndex, Files},
-    config::{Args, Config},
+    config::{Args, Config, Credentials},
     control,
     input::{Input, Key, Mode},
     provider::{self, Model},
@@ -49,7 +49,9 @@ struct Worker {
     attached: Option<String>,
     stop: Option<oneshot::Sender<()>>,
     confirm: Option<(String, oneshot::Sender<bool>)>,
-    pending: VecDeque<Prompt>,
+    waiting: Inputs,
+    // Set while the running turn accepts steering.
+    account: Option<Credentials>,
     unread: bool,
     failed: bool,
     backlog: VecDeque<String>,
@@ -81,7 +83,8 @@ impl Worker {
             attached: None,
             stop: None,
             confirm: None,
-            pending: VecDeque::new(),
+            waiting: Inputs::default(),
+            account: None,
             unread: false,
             failed: false,
             backlog: VecDeque::new(),
@@ -115,23 +118,42 @@ impl Worker {
         } else {
             "○ ready"
         };
-        let count = self.pending.len();
-        let queue = if count > 0 {
-            format!("  +{count} queued")
-        } else {
-            String::new()
-        };
-        format!("{status:<11}  {}{queue}", self.title)
+        let mut line = format!("{status:<11}  {}", self.title);
+        if let Some(waiting) = self.waiting() {
+            line.push_str(&format!("  +{waiting}"));
+        }
+        line
+    }
+
+    fn waiting(&self) -> Option<String> {
+        let (steering, queued) = self.waiting.lock().unwrap().counts();
+        let labels = [(steering, "steering"), (queued, "queued")]
+            .iter()
+            .filter(|(count, _)| *count > 0)
+            .map(|(count, label)| format!("{count} {label}"))
+            .collect::<Vec<_>>();
+        (!labels.is_empty()).then(|| labels.join(" · "))
     }
 
     fn busy(&self) -> bool {
         !self.status.is_empty()
     }
+    /// While a turn runs, a message steers it unless it asks to be queued or
+    /// needs a turn of its own.
+    fn wait(&self, prompt: Prompt, queue: bool) {
+        let mut waiting = self.waiting.lock().unwrap();
+        match &self.account {
+            Some(turn) if !queue && prompt.joins(turn) => waiting.steer(prompt),
+            _ => waiting.queue(prompt),
+        }
+    }
     fn stop(&mut self) {
         if let Some(tx) = self.stop.take() {
             let _ = tx.send(());
         }
-        self.pending.clear();
+        // The turn may run a little longer. What is sent now waits for the next.
+        self.account = None;
+        self.waiting.lock().unwrap().clear();
         self.confirm = None;
     }
 }
@@ -412,14 +434,8 @@ impl App {
     }
 
     fn start_job(&mut self, i: usize, prompt: Prompt) -> Result<()> {
-        if !self.work[i].busy() {
-            self.archive_card(i);
-        }
+        self.archive_card(i);
         let a = &mut self.work[i];
-        if a.busy() {
-            a.pending.push_back(prompt);
-            return Ok(());
-        }
         let mut session = if let Some(s) = a.session.take() {
             s
         } else {
@@ -431,6 +447,7 @@ impl App {
         a.id = session.id().into();
         let (cancel, rx) = oneshot::channel();
         a.stop = Some(cancel);
+        a.account = prompt.account();
         a.failed = false;
         a.status = "Starting".into();
         a.streaming = Stream::default();
@@ -441,6 +458,7 @@ impl App {
             prompt.columns = Some(self.screen.dims.0);
         }
         let cfg = a.cfg.clone();
+        let waiting = a.waiting.clone();
         let tx = self.tx.clone();
         self.publish(i, State::Working, "Thinking");
         self.resume_record();
@@ -449,7 +467,7 @@ impl App {
             let on: Notify = Arc::new(move |event| {
                 let _ = sender.send(Update::Worker(key, Event::Agent(event)));
             });
-            let report = agent::turn(&cfg, &mut session, prompt, &on, async {
+            let report = agent::turn(&cfg, &mut session, prompt, &waiting, &on, async {
                 let _ = rx.await;
             })
             .await;
@@ -536,6 +554,12 @@ impl App {
     }
 }
 impl App {
+    /// Start the next turn with the oldest message that is still waiting.
+    fn start_waiting(&mut self, i: usize) -> Result<()> {
+        let next = self.work[i].waiting.lock().unwrap().start();
+        next.map_or(Ok(()), |prompt| self.start_job(i, prompt))
+    }
+
     fn deliver(&mut self, i: usize, event: Event) -> Result<()> {
         match event {
             Event::Agent(event) => self.report(i, event),
@@ -545,6 +569,7 @@ impl App {
                 a.confirm = None;
                 a.status.clear();
                 a.stop = None;
+                a.account = None;
                 a.failed = error.is_some();
                 if let Some(e) = error {
                     a.reviews = review::Reviews::default();
@@ -553,9 +578,7 @@ impl App {
                 } else {
                     self.publish(i, State::Done, "Answer ready");
                 }
-                if let Some(p) = self.work[i].pending.pop_front() {
-                    self.start_job(i, p)?;
-                }
+                self.start_waiting(i)?;
             }
             Event::Shell(result) => {
                 let a = &mut self.work[i];
@@ -573,9 +596,7 @@ impl App {
                     Err(e) => self.line(i, format!(" {ROSE}{}", clean(&e.to_string()))),
                 }
                 self.publish(i, State::Idle, "Ready");
-                if let Some(p) = self.work[i].pending.pop_front() {
-                    self.start_job(i, p)?;
-                }
+                self.start_waiting(i)?;
             }
             Event::Pasted(media) => self.attach(i, media?)?,
             Event::Voice(epoch, event)
@@ -628,5 +649,30 @@ impl App {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    // The end of a stopped turn is too brief to hit reliably from a terminal.
+    #[test]
+    fn a_stopped_turn_takes_no_more_steering() {
+        let options = "tny --provider local --base-url http://localhost/v1 --model test";
+        let args = Args::parse_from(options.split(' '));
+        let cfg = Config::new(&args, std::env::temp_dir().join("tny-no-home")).unwrap();
+        let prompt = || Prompt::new(&cfg, "next".into(), vec![]);
+        let mut worker = Worker::new(cfg.clone(), None, 1);
+        let counts = |worker: &Worker| worker.waiting.lock().unwrap().counts();
+        worker.account = prompt().account();
+        worker.wait(prompt(), false);
+        worker.wait(prompt(), true);
+        assert_eq!(counts(&worker), (1, 1));
+        worker.stop();
+        assert_eq!(counts(&worker), (0, 0));
+        worker.wait(prompt(), false);
+        assert_eq!(counts(&worker), (0, 1));
     }
 }

@@ -580,7 +580,7 @@ def test_live_invalidation():
         reply.data.put("~~~\nFinal text\n")
         reply.data.put(None)
         view = t.expect("Final text")
-        assert "queued" not in view and "> keep" in view and len(reply.requests) == 1
+        assert "steering" not in view and "> keep" in view and len(reply.requests) == 1
         assert not (root / "forbidden").exists()
     print("ok  changed reply clears selection and cannot redirect Enter into send")
 
@@ -596,7 +596,7 @@ def test_live_send():
         t.expect("> !touch from-card")
         assert len(reply.requests) == 1
         t.send("\r")
-        t.expect("queued")
+        t.expect("1 steering")
         assert len(reply.requests) == 1
         # Finish the original response and replace the payload after submission.
         replacement = {"id": "form", "choices": [dict(option, reply="Changed")]}
@@ -613,7 +613,7 @@ def test_live_send():
             -1
         ] == "!touch from-card", messages
         assert not (root / "from-card").exists()
-    print("ok  an explicit mid-stream send queues the exact literal reply once")
+    print("ok  an explicit mid-stream send delivers the exact literal reply once")
 
 
 def test_card_order():
