@@ -27,6 +27,7 @@ ui-fast: ui-preflight
 	node integrations/editor/test.mjs $(UI)
 	python3 -B tests/ui_bridge.py $(UI)
 	python3 -B tests/ui_mcp.py $(UI)
+	python3 -B tests/ui_install.py $(UI)
 
 ui-host-prepare:
 	python3 -u -B tests/ui_hosts.py $(UI) $(BIN) --prepare

@@ -3,6 +3,7 @@ mod cli;
 mod display;
 #[cfg(unix)]
 mod elicitation;
+mod install;
 #[cfg(unix)]
 mod mcp;
 #[cfg(unix)]
@@ -43,6 +44,7 @@ fn blocking<T>(task: impl Future<Output = Result<T>>) -> Result<T> {
 fn run(args: &[String]) -> Result<ExitCode> {
     let command = args.first().map(String::as_str);
     match (command, args.len()) {
+        (Some("install"), _) => install::run(&args[1..])?,
         (Some("components"), 1) => output(&tny_ui::document::registry().to_string())?,
         (Some("fences"), 2) => cli::fences(&args[1])?,
         (Some("compile"), _) => output(&serde_json::to_string(

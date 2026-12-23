@@ -2,6 +2,25 @@
 
 Write a short Markdown document with native controls. Render it in a terminal, pass it to a host through JSON lines, or run the Rust layout engine in your own event loop. You can use all three without Tiny, a model, a login or a display server.
 
+## Install for an agent
+
+Choose one command after installing this CLI at a stable path. The selected agent must be on PATH for MCP registration. Add `--dry-run` to preview the command and paths without writing files or running an agent.
+
+```sh
+tny-ui install --agent pi
+tny-ui install --agent claude
+tny-ui install --agent codex
+```
+
+Restart the selected agent. Each command registers the user-level stdio server `tny` with the absolute path of this executable. No background daemon is required. On Unix, Claude Code and Codex use `mcp --prompt auto`. Eligible forms use the host prompt where supported. The separate Claude transcript mod is optional and is not installed by this command.
+
+Pi 1.11.0 gets direct access to the MCP tool and a self-contained extension at `~/.pi/agent/extensions/tny-inline.ts` (or under `PI_CODING_AGENT_DIR`). Ask Pi to “show a dashboard for three of four passing tests.” A short prompt hint guides the agent to emit a complete `tny-md` block. The extension renders read-only dashboards between paragraphs, including after resizing or reopening the conversation. It leaves forms to the separate review tool. It does not execute markup, capture input or change saved messages.
+
+- `tny-ui install --agent pi --extension-only` installs the inline renderer alone, without an MCP server or a Pi CLI invocation. This also works on platforms without the Unix MCP driver.
+- `tny-ui install --agent pi --mcp-only` registers the tool without installing the renderer.
+- Running the same command again keeps a matching setup. To change executable paths or replace a different installation, inspect existing settings first. The installer refuses a conflicting server name or extension file.
+- To remove just the server, use the relevant host command, `pi mcp remove tny`, `claude mcp remove --scope user tny` or `codex mcp remove tny`. To remove the Pi renderer, delete the installed `tny-inline.ts` file and restart Pi.
+
 ## Try a review
 
 From this repository, build only the UI and ask for a title.

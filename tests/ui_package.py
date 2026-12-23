@@ -144,7 +144,8 @@ def files(archive, folder, listed):
                 continue
             relative = path.relative_to(ROOT / "crates/ui").as_posix()
             require(
-                path.suffix in (".rs", ".json", ".txt", ".png", ".md"),
+                path.suffix in (".rs", ".json", ".txt", ".png", ".md")
+                or relative in {"src/install/pi.ts", "src/install/inline.wasm.gz"},
                 f"Unexpected input {relative}",
             )
             expected.add(relative)

@@ -79,7 +79,7 @@ export default function (pi) {
         emit("toolcall_end", {toolCall: block});
         message.stopReason = "toolUse";
       } else {
-        const text = last.role === "toolResult" ? "LOCAL RECEIVED " + turn : "NO TOOL";
+        const text = process.env.TNY_PI_DASHBOARD ?? (last.role === "toolResult" ? "LOCAL RECEIVED " + turn : "NO TOOL");
         message.content.push({type: "text", text});
         emit("text_start");
         emit("text_delta", {delta: text});

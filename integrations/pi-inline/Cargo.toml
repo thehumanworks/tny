@@ -1,0 +1,22 @@
+[package]
+name = "tny-pi-inline"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.94.1"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+tny-ui = { version = "=1.1.1", default-features = false }
+serde_json = "1"
+
+[profile.release]
+lto = true
+opt-level = "s"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[workspace]

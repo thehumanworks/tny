@@ -22,6 +22,7 @@ Usage: tny-ui <command> [options]
   fences FILE|-                 Locate top-level tny-md fences in a finished reply
   components                    List registered UI tags and attributes as JSON
   bridge --stdio                Run the versioned JSON lines helper
+  install --agent pi|claude|codex  Configure a host (see install --help)
   mcp [NAME]                    Serve tiny_ui over stdio (NAME pairs a viewer)
   mcp --prompt auto             Request simple forms from capable clients
   listen NAME                   Show calls in a paired terminal

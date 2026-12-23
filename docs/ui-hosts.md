@@ -15,6 +15,10 @@ Write a [versioned document](../crates/ui/README.md), let the active host collec
 
 A preview never implies a decision. Only share data suitable for the destination. A tool submission can be visible to a model and retained in a host's history. Never use form data as code or authorization. Host applications must apply their own approval and effect-deduplication rules.
 
+## Install once
+
+Run `tny-ui install --agent pi`, `tny-ui install --agent claude` or `tny-ui install --agent codex` with the desired CLI on PATH. See [installation, preview and removal](../crates/ui/README.md#install-for-an-agent). Pi gets an [inline dashboard renderer](../integrations/pi-inline/README.md) and MCP. Claude Code and Codex get MCP. The optional Claude mod, interactive Pi review tool, Pi Roam server plugin and same-screen launcher below are separate integrations.
+
 ## Try it locally
 
 Build once from the repository root. The document examples and token files live under `crates/ui/examples`.

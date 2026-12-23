@@ -1,5 +1,7 @@
 # tny-ui for Pi 1.11.0
 
+For read-only dashboards in assistant replies, run `tny-ui install --agent pi` and restart Pi. The [inline renderer](../pi-inline/README.md) and MCP registration are independent of this interactive review tool. Load this tool too when the agent needs to collect form answers.
+
 Use the desktop terminal client provided by `@earendil-works/pi-coding-agent@1.11.0`. Pi supplies its own extension imports. No extension package installation or account setup is needed for the local example.
 
 From the repository root, build the CLI and enable this extension for one run.

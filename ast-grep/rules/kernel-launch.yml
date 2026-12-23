@@ -7,6 +7,8 @@ files:
 ignores:
   - crates/kernel/src/terminal.rs
   - crates/tny/src/host.rs
+  # Only fixed user-level setup commands for the standalone CLI.
+  - crates/ui/src/install/host.rs
 rule:
   kind: call_expression
   has:

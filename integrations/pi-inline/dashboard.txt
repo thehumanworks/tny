@@ -1,0 +1,13 @@
+Build status for Zürich 界
+
+```tny-md
+---
+tny: 1
+---
+<box title="Release checks">
+  <progress label="Tests" value="75" />
+  <text>3 of 4 suites passed</text>
+</box>
+```
+
+One suite remains.

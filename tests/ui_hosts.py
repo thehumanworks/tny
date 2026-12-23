@@ -196,6 +196,7 @@ def main():
         )
         run([*py, "tests/ui_claude.py", cc, ui], env, timeout=720)
         run([*py, "tests/ui_pi.py", ui], env, timeout=600)
+        run([*py, "tests/ui_install.py", ui, cx, cc], env, timeout=300)
         for command in ["check", "test"]:
             run(["npm", "run", command], env, stage / "integrations/roam")
         print(
