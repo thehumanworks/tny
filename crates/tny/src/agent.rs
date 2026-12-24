@@ -76,6 +76,8 @@ pub struct Report {
     pub tool_calls: Vec<Value>,
     pub usage: Usage,
     pub error: Option<String>,
+    #[serde(skip)]
+    pub unresolved: bool,
 }
 
 struct Runner<'a> {
@@ -86,6 +88,8 @@ struct Runner<'a> {
     waiting: &'a Inputs,
     uploads: Uploads,
     tools: Vec<Value>,
+    // A dropped batch may leave a remote command running even without a receipt.
+    outstanding: usize,
     context: ContextState,
 }
 
@@ -107,6 +111,7 @@ pub async fn turn(
         uploads: Uploads::new(cfg),
         context,
         tools: vec![],
+        outstanding: 0,
     };
     let mut result = tokio::select! {
         biased;
@@ -136,6 +141,7 @@ pub async fn turn(
         output: result.unwrap_or_default(),
         error,
         tool_calls: runner.tools,
+        unresolved: runner.outstanding != 0,
     }
 }
 
@@ -362,6 +368,9 @@ impl Runner<'_> {
     }
 
     fn receive(&mut self, id: &str, command: &str, result: Output) -> Result<String> {
+        if !result.unknown {
+            self.outstanding -= 1;
+        }
         let ok = result.ok;
         let status = if result.unknown {
             "unknown"
@@ -418,6 +427,7 @@ impl Runner<'_> {
                 continue;
             }
             let invocation = self.session.dispatch(&call.id, cmd)?;
+            self.outstanding += 1;
             (self.notify)(Notice::Running(cmd.clone()));
             if parallel {
                 let workspace = &workspace;

@@ -22,7 +22,8 @@ tny goals resume ID 'I checked the interrupted run. The branch already exists. C
 In the TUI, use `/goal TEXT` and `/goals`. The same subcommands work after
 `/goals`, including `/goals every 3600 TEXT`. New results and questions appear
 in the terminal while you type. When you reopen Tiny, it shows outstanding
-questions and completed cycles since the last terminal check. Type
+questions and the latest unseen completion for each goal, even if a new
+cycle has started. Type
 `/goals cancel ` and paste an ID, then confirm with a second Enter. Pasting
 a whole command keeps it literal. Use `/goals start` to supervise from a TUI
 until `/goals stop` or exit. `tny goals run` handles one cycle per goal due
@@ -65,7 +66,9 @@ The kernel stores a versioned snapshot under the workspace's `goals-v1`
 directory. Each edit takes a short exclusive lock and publishes via fsync and
 rename. A separate supervisor lock spans turns. Each stage records its unique
 session before dispatch. An abrupt exit can leave shell commands running.
-The next supervisor pauses the entire workspace queue. Check the goal shown
+The next supervisor pauses the entire workspace queue. A lost SSH connection
+or other unknown command outcome also pauses the queue immediately, even if
+the supervisor stays alive. Check the goal shown
 in `tny goals list`, inspect any surviving processes and their effects, then
 resume or cancel the interrupted goal to release the queue. If the interruption
 occurred during cancellation, confirm with another cancel. The ledger retains the last 32
@@ -97,8 +100,10 @@ scale with ledger size, so this implementation targets a personal workspace.
   removes a candidate or approved entry from recall. Source journals remain.
   Goal workers cannot use the built-in `tny memory set` shortcut. Ordinary
   chat's explicit key-value memory is separate.
-- `tny goals serve --harness FILE` installs the validated Lua controller for each
-  worker. Planning and review start with the stock controller. Lua edits stay
+- Use `tny goals serve --harness FILE` or `tny goals serve --agent NAME` to
+  install a validated Lua controller for each worker. By default goal sessions
+  use the stock controller, including when a global chat preset exists.
+  Planning and review always start with the stock controller. Lua edits stay
   local to the worker session. `tny goals eval` lists the last 40 reviews, worker
   controller hashes, requests and elapsed time. Every five reviews Tiny compares
   pass rates for work with and without a net controller edit. A rate needs

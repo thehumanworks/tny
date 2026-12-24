@@ -33,6 +33,11 @@ Crash == /\ owner = "up" /\ phase \in {"Planning","Working","Verifying"}
 Recover == /\ owner = "lost" /\ owner' = "paused" /\ unknown' = TRUE
            /\ phase' = Step(phase,"Fail")
            /\ UNCHANGED <<worked, checked, closed, orphan, overlap>>
+\* SSH connection lost while the supervisor is still alive.
+Disconnect == /\ owner = "up" /\ phase \in {"Planning","Working","Verifying"}
+              /\ owner' = "paused" /\ orphan' = TRUE /\ unknown' = TRUE
+              /\ phase' = Step(phase,"Fail")
+              /\ UNCHANGED <<worked, checked, closed, overlap>>
 Other == /\ owner = "up" \/ (Bypass /\ owner = "paused")
          /\ overlap' = orphan
          /\ UNCHANGED <<phase, worked, checked, unknown, closed, owner, orphan>>
@@ -41,7 +46,7 @@ Other == /\ owner = "up" \/ (Bypass /\ owner = "paused")
 Retry == /\ Replay /\ unknown /\ phase = "Blocked" /\ phase' = "Ready"
          /\ UNCHANGED <<worked, checked, unknown, closed, owner, orphan, overlap>>
 
-Next == (\E a \in Actions : Apply(a)) \/ Crash \/ Recover \/ Other \/ Retry
+Next == (\E a \in Actions : Apply(a)) \/ Crash \/ Recover \/ Disconnect \/ Other \/ Retry
 Spec == Init /\ [][Next]_vars
 Completion == phase \in {"Done","Sleeping"} => worked /\ checked
 Order == phase \in {"Checking","Verifying"} => worked

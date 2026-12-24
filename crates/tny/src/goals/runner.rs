@@ -49,6 +49,7 @@ async fn execute(
 ) -> Result<Goal> {
     let cfg = configure(base, &job);
     let mut metrics = None;
+    let mut unresolved = false;
     let result = async {
         let mut session = Session::open(&cfg.root, &cfg.workspace().key(), job.session(), false)?;
         let goal = job.goal();
@@ -90,6 +91,7 @@ async fn execute(
             }
         })
         .await;
+        unresolved = report.unresolved;
         let digest =
             aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, session.source().as_bytes());
         metrics = Some(Metrics {
@@ -108,7 +110,11 @@ async fn execute(
         Ok(report.output)
     }
     .await;
-    job.finish(result, metrics)
+    if unresolved {
+        job.unresolved(metrics)
+    } else {
+        job.finish(result, metrics)
+    }
 }
 
 pub async fn drive(

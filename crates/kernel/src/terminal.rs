@@ -251,7 +251,7 @@ impl Workspace {
         Ok(Output {
             text,
             ok: status.success(),
-            unknown: self.remote.is_some() && status.code() == Some(255),
+            unknown: self.remote.is_some() && matches!(status.code(), Some(255) | None),
             truncated: a || b,
             code: status.code().unwrap_or(-1),
         })

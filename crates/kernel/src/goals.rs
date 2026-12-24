@@ -152,6 +152,13 @@ pub struct Metrics {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+struct Completion {
+    cycle: u64,
+    update: String,
+    idea: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Goal {
     pub id: String,
     pub text: String,
@@ -167,6 +174,8 @@ pub struct Goal {
     pub idea: Option<String>,
     pub guidance: String,
     pub runs: Vec<Run>,
+    #[serde(default)]
+    last_pass: Option<Completion>,
 }
 
 fn check(text: &str, max: usize) -> Result<()> {
@@ -270,6 +279,11 @@ impl Goal {
                             }
                         }
                         if let Some(interval) = self.every {
+                            self.last_pass = Some(Completion {
+                                cycle: self.cycle,
+                                update: self.update.clone(),
+                                idea: self.idea.clone(),
+                            });
                             self.due = now.saturating_add(interval);
                             Action::Repeat
                         } else {
@@ -398,6 +412,7 @@ impl Board {
                     idea: None,
                     guidance: String::new(),
                     runs: vec![],
+                    last_pass: None,
                 };
                 let result = json!(goal);
                 self.goals.push(goal);
@@ -410,6 +425,7 @@ impl Board {
                     "id":g.id,"text":g.text,"phase":g.phase,"due":g.due,"every":g.every,
                     "cycle":g.cycle,"completed":g.completed,"steps":g.plan.len(),
                     "update":g.update,"idea":g.idea,
+                    "last_pass":g.last_pass,
                 })).collect::<Vec<_>>()
             })),
             Show { id } => Ok(json!(self.goal(&id)?)),
@@ -668,7 +684,26 @@ impl Job<'_> {
     }
 
     pub fn finish(self, result: Result<String>, metrics: Option<Metrics>) -> Result<Goal> {
+        self.settle(result, metrics, false)
+    }
+
+    /// A command may still have effects after this turn, even if cancelled.
+    pub fn unresolved(self, metrics: Option<Metrics>) -> Result<Goal> {
+        let error =
+            anyhow::anyhow!("Terminal outcome unknown. Inspect the session before resuming.");
+        self.settle(Err(error), metrics, true)
+    }
+
+    fn settle(
+        self,
+        result: Result<String>,
+        metrics: Option<Metrics>,
+        unresolved: bool,
+    ) -> Result<Goal> {
         let finished = self.owner.ledger.edit(|board, now| {
+            if unresolved {
+                board.reconcile = Some(self.goal.id.clone());
+            }
             board.executing = None;
             let goal = board
                 .goals

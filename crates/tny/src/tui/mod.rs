@@ -165,6 +165,7 @@ enum Update {
     GoalsStopped(Result<()>),
     GoalReply(u64, Result<(String, bool)>),
     GoalNotice(u64, String),
+    GoalCompletion(u64, String, oneshot::Sender<()>),
     Files(u64, Result<Files>),
     Models(u64, Result<Vec<Model>>),
     Worker(WorkerId, Event),
@@ -663,6 +664,10 @@ impl App {
             }
             Update::GoalNotice(epoch, notice) if epoch == self.file_epoch => {
                 self.screen.print(format!(" {MINT}Goal  {CLEAR}{notice}"));
+            }
+            Update::GoalCompletion(epoch, notice, shown) if epoch == self.file_epoch => {
+                self.screen.print(format!(" {MINT}Goal  {CLEAR}{notice}"));
+                let _ = shown.send(());
             }
             Update::Worker(key, event) => {
                 if let Some(i) = self.position(key) {

@@ -149,11 +149,11 @@ pub async fn cli(cfg: Config, args: &Args) -> Result<()> {
         ["run"] | ["serve"] | ["serve", _] => {
             require_auto(&cfg)?;
             let continuous = words[0] == "serve";
-            let harness = args
-                .harness
-                .as_ref()
-                .map(std::fs::read_to_string)
-                .transpose()?;
+            let harness = if args.agent.is_some() || args.harness.is_some() {
+                control::initial(&cfg, args.harness.as_deref())?
+            } else {
+                None
+            };
             if let Some(source) = &harness {
                 controller::validate(source)?;
             }

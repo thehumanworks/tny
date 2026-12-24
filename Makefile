@@ -95,12 +95,14 @@ lint:
 	cargo clippy --workspace --locked --all-targets -- -D warnings
 	ast-grep test --skip-snapshot-tests
 	ast-grep scan crates
-	ruff check tests nix
-	ruff format --check tests nix
+	ruff check tests nix .github/release-version.py
+	ruff format --check tests nix .github/release-version.py
 	ruff check integrations/handoff/tny-review
 	ruff format --check integrations/handoff/tny-review
-	shellcheck .githooks/pre-commit tests/formal/*.sh
-	actionlint
+	shellcheck .githooks/pre-commit tests/formal/*.sh .github/publish-tiny.sh
+	# The pinned actionlint predates GitHub's FIFO concurrency option.
+	grep -qx '      queue: max' .github/workflows/ci.yml
+	actionlint -ignore '^unexpected key "queue" for "concurrency" section\.'
 verify-dispatch:
 	sh tests/formal/dispatch.sh
 	sh tests/formal/goals.sh
@@ -135,6 +137,7 @@ test: debug
 	python3 tests/streaming.py $(BIN)
 	python3 tests/steering.py $(BIN)
 test-ssh: debug
+	python3 -B tests/goals.py $(BIN) --ssh
 	python3 tests/workspace.py $(BIN) --ssh
 	python3 tests/kitty.py $(BIN) --ssh
 # This exercises the whole TUI through ssh -tt. It requires sshd to be able

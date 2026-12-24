@@ -8,6 +8,7 @@ import sys
 import tempfile
 import time
 
+from loopback_ssh import loopback
 from programmable import BIN, answer, ask, call, cli, service
 from terminal import terminal
 
@@ -60,6 +61,7 @@ def test_delegation():
         goal = goals(root, env, "add", "write a formal greeting")
         assert goal["phase"] == "queued"
         assert not goals(root.parent, env, "list")["goals"]
+        cli(root, env, "goals", "run", "--agent", "missing", status=1)
         cli(root, env, "goals", "run", "--goal-activity")
         assert "normal session" in json.dumps(requests[1])
         assert "Hello!" in json.dumps(requests[-1])
@@ -156,6 +158,34 @@ def test_interrupted_worker():
     print("ok  killing a supervisor after a terminal effect blocks replay on restart")
 
 
+def test_unknown_remote():
+    requests = []
+
+    def fixture(h):
+        requests.append(h.body())
+        if len(requests) == 1:
+            answer(h, '{"steps":[{"task":"deliver"}]}')
+        else:
+            # OpenSSH reserves this status for an unknown remote outcome.
+            call(h, "echo delivered >> receipt; exit 255")
+
+    with service(fixture) as (root, env), loopback(env) as (client, target):
+
+        def remote(*args):
+            return goals(root, client, "--remote", target, "--remote-cwd", root, *args)
+
+        first = remote("add", "Deliver once")
+        second = remote("add", "Wait for reconciliation")
+        cli(root, client, "goals", "run", "--remote", target, "--remote-cwd", root)
+        assert remote("list")["reconcile"] == first["id"]
+        assert remote("show", first["id"])["phase"] == "blocked"
+        assert remote("show", second["id"])["phase"] == "queued"
+        assert len(requests) == 2 and (root / "receipt").read_text() == "delivered\n"
+        remote("cancel", first["id"])
+        assert remote("list")["reconcile"] is None
+    print("ok  unknown SSH outcome pauses the whole queue with a live supervisor")
+
+
 def test_effort():
     requests = []
 
@@ -246,6 +276,36 @@ def test_service():
     print("ok  socket SDK, ownership, recurring goals and pinned routes")
 
 
+def test_previous_cycle():
+    replies = iter(
+        [
+            '{"steps":[{"task":"report"}]}',
+            '{"status":"complete","report":"ready"}',
+            '{"verdict":"pass","evidence":"release checked"}',
+            "invalid plan",
+        ]
+    )
+
+    def fixture(h):
+        h.body()
+        answer(h, next(replies))
+
+    with service(fixture) as (root, env):
+        goals(root, env, "every", "3600", "review releases")
+        cli(root, env, "goals", "run")
+        # Advance the schedule without waiting for the next hour.
+        path = next(root.glob(".tny/workspaces/*/goals-v1/ledger.json"))
+        board = json.loads(path.read_text())
+        board["goals"][0]["due"] = 0
+        path.write_text(json.dumps(board))
+        cli(root, env, "goals", "run")
+        with terminal(BIN, root, env, cols=110) as t:
+            t.expect_all("invalid plan", "Previous cycle 1", "release checked")
+        with terminal(BIN, root, env, cols=110) as t:
+            assert "release checked" not in t.expect("invalid plan")
+    print("ok  previous completion survives the next cycle and is shown once")
+
+
 def test_tui():
     def fixture(h):
         h.body()
@@ -288,9 +348,13 @@ def test_tui_reopen():
 
 
 if __name__ == "__main__":
+    if "--ssh" in sys.argv:
+        test_unknown_remote()
+        sys.exit(0)
     test_delegation()
     test_interrupted_worker()
     test_effort()
     test_service()
+    test_previous_cycle()
     test_tui()
     test_tui_reopen()

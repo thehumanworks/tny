@@ -27,7 +27,8 @@ else
   if ! git diff --cached --quiet; then
     target=$(git commit-tree "$(git write-tree)" -p "$GITHUB_SHA" -m "Release Tiny $tag")
   fi
-  git push origin "$target:refs/tags/$tag"
+  git tag "$tag" "$target"
+  git push origin "refs/tags/$tag"
 fi
 
 assets=(dist/tny-{darwin-arm64,linux-aarch64,linux-x86_64}.tar.gz dist/SHA256SUMS)
