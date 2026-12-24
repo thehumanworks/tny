@@ -1,8 +1,8 @@
 mod bridge;
 mod cli;
 mod display;
-#[cfg(unix)]
 mod elicitation;
+mod explore;
 mod install;
 #[cfg(unix)]
 mod mcp;
@@ -70,6 +70,7 @@ fn run(args: &[String]) -> Result<ExitCode> {
         #[cfg(unix)]
         (Some("view"), _) => display::run(&args[1..], true)?,
         (Some("render"), _) => display::run(&args[1..], false)?,
+        (Some("explore"), _) => explore::run(&args[1..])?,
         (Some("bridge"), 2..) if args[1] == "--stdio" => {
             bridge::run(display::Assets::arguments(&args[2..])?)?
         }

@@ -12,6 +12,7 @@ type Api = {
 const example = [
   "```tny-md", "---", "tny: 1", "---",
   '<box title="Release"><progress label="Tests" value="75" /><text>3 of 4 checks</text></box>',
+  '<series label="Latency" unit="ms" values="10,900,10" />',
   "```",
 ].join("\n");
 
@@ -35,7 +36,7 @@ export default function inline(pi: ExtensionAPI) {
   pi.on("before_agent_start", (event, ctx) => {
     if (ctx.mode !== "tui") return;
     return {systemPrompt: event.systemPrompt +
-      "\nWhen asked for a dashboard, use a top-level tny-md fenced block in your answer, between paragraphs. Pi renders it inline. Use real data only. This is read-only. Tags: stack, row, box, divider, text, progress (value is a quoted integer 0–100). No scripts or interactive fields. Example markup with illustrative data:\n" + example};
+      "\nFor inline dashboards use a top-level tny-md fence between paragraphs. Real data only. Read-only tags: stack, row, box, divider, text, series, progress (quoted integer 0–100). No scripts or fields. Example with illustrative data:\n" + example};
   });
   pi.registerMarkdownTransformer((md, ctx) => {
     if (ctx.messageType !== "assistant" || ctx.isStreaming || md.length>65536 || !md.includes("tny-md")) return md;

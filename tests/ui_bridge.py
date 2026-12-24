@@ -69,6 +69,54 @@ def invoke(*args, stdin=None, ok=True):
     return p.stdout.decode()
 
 
+def selection(h):
+    values = [10] * 100
+    values[42] = 900
+    data = ",".join(map(str, values))
+    ids = ",".join(f"r{i}" for i in range(100))
+    source = f'''---
+tny: 1
+---
+<form id="investigate">
+<series id="sample" label="Latency" unit="ms" values="{data}" ids="{ids}" />
+<button action="submit">Stage</button>
+</form>'''
+    h.address["instance"] = "review:chart"
+    frame = h.call("open", source=source, viewport={"width": 24, "height": 40})
+    assert frame["values"] == {"sample": None}
+    h.key("submit", "event")
+    h.key("set", "event", id="sample", value="unknown")
+
+    def click(frame, sample):
+        hit = next(hit for hit in frame["frame"]["hits"] if hit.get("option") == sample)
+        return h.key("pointer", x=hit["x"], y=hit["y"], phase="down")
+
+    selected = click(frame, "r42")
+    assert selected["values"]["sample"] == "r42"
+    assert click(selected, "r43")["values"]["sample"] == "r43"
+    h.key("left")
+    assert h.call("render", viewport={"width": 80})["values"] == {"sample": "r42"}
+    changed = h.call("replace", source=source.replace("900", "800"), revision=2)
+    assert changed["values"] == {"sample": None}
+    h.key("submit", "stale")
+    h.address["revision"] = 2
+    h.key("submit", "event")
+    h.key("toggle")
+    receipt = h.key("submit")
+    assert (
+        receipt["outcome"]["values"] == {"sample": "r42"} and receipt["revision"] == 2
+    )
+    assert "r42" in receipt["draft"] and "800 ms" in receipt["draft"]
+    h.key("submit", "inactive")
+    h.address.update(instance="review:cancel", revision=1)
+    h.call("open", source=source)
+    h.key("end")
+    cancelled = h.key("cancel")
+    assert not cancelled["values"] and not cancelled["draft"]
+    assert cancelled["outcome"] == {"status": "cancelled"}
+    h.key("submit", "inactive")
+
+
 def check(home):
     doc = (FIXTURES / "cover.tny.md").read_bytes()
     fence = b"~~~tny-md\n" + doc + b"~~~\n"
@@ -85,6 +133,31 @@ def check(home):
         assert occurrence["valid"] and occurrence["source"].encode() == doc
     assert b["start"] > a["start"] and not invalid["valid"]
     h = Host(home)
+    selection(h)
+    series = (FIXTURES / "series.tny.md").read_text()
+    for width in [24, 80]:
+        h.address["instance"] = f"chart:{width}"
+        view = h.call("open", source=series, viewport={"width": width, "height": 50})
+        assert not view["interactive"]
+        chart = "\n".join(view["plain"])
+        assert "▁▁█▁" in chart and "Max 900 ms r3" in chart and "API  -3" in chart
+        assert "r3 = 900 ms" in h.call("transcript")["text"]
+        h.call("close")
+        card = {
+            "cards": [
+                {
+                    "id": "latency",
+                    "title": "Latency",
+                    "units": {"trend": "ms"},
+                    "trend": [10, 12, 900, 11],
+                }
+            ]
+        }
+        rendered = invoke(
+            "render", "--width", str(width), "-", stdin=json.dumps(card).encode()
+        )
+        assert "▁▁█▁" in rendered and "900 ms" in rendered and "#3" in rendered
+    h.address["instance"] = "invalid"
     h.line(b"{}", code="id")
     h.line(b"{bad", code="json")
     h.line(b"{" + b"x" * LIMIT, code="limit")

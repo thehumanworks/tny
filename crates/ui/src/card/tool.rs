@@ -39,7 +39,7 @@ pub fn definition(interactive: bool) -> Value {
             "accent":{"type":"string","enum":["sky","mint","lilac","amber","rose"]},
             "text":{"type":"string","maxLength":2048,"description":"Short Markdown takeaway"},
             "metrics":pairs("[label, value] pairs", &cell, 8),
-            "units":{"type":"object","maxProperties":8,"additionalProperties":{"type":"string","maxLength":32},"description":"Metric label to display unit"},
+            "units":{"type":"object","maxProperties":8,"additionalProperties":{"type":"string","maxLength":32},"description":"Metric label or trend to display unit"},
             "trend":{"type":"array","items":number,"maxItems":1024},
             "bars":pairs("[label, number] pairs in the same unit", &number, 16),
             "progress":{"type":"number","minimum":0,"maximum":100},

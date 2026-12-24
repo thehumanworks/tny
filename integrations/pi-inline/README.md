@@ -8,14 +8,14 @@ The transformer adds a short TUI prompt hint. It processes complete, top-level, 
 
 ## Rebuild the embedded engine
 
-The separate Cargo workspace pins the published portable engine. This avoids a dependency cycle and avoids needing a WebAssembly toolchain when building or installing tny-ui. To update, change the pinned version and lockfile, regenerate notices and check the output.
+The separate Cargo workspace builds the portable engine from this checkout with terminal features disabled. Rebuild after changing the vocabulary or layout, regenerate notices and check the output. Installing tny-ui only needs the bundled module.
 
 From this directory, with Rust 1.94.1 and the wasm32-unknown-unknown standard library installed, run
 
 ```sh
 cargo build --locked --target wasm32-unknown-unknown --release --target-dir target
 python3 -c 'import gzip,pathlib; p=pathlib.Path; p("../../crates/ui/src/install/inline.wasm.gz").write_bytes(gzip.compress(p("target/wasm32-unknown-unknown/release/tny_pi_inline.wasm").read_bytes(),mtime=0))'
-cargo metadata --format-version 1 --locked | python3 ../../nix/notices.py > ../../crates/ui/src/install/notices.txt
+{ cat ../../LICENSE; cargo metadata --format-version 1 --locked | python3 ../../nix/notices.py; } > ../../crates/ui/src/install/notices.txt
 ```
 
 Verify with `make ui-host-check` at the repository root. The installer tests use real Claude Code, Codex and Pi in temporary homes. They exercise extension discovery, automatic MCP registration, width changes, draft editing and restored history. For a quick check on Node 26, run `node checks.mjs /path/to/installed/tny-inline.ts` in this directory.

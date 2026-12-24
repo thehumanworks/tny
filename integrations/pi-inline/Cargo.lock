@@ -125,9 +125,7 @@ dependencies = [
 
 [[package]]
 name = "tny-ui"
-version = "1.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e65da95a8490f3849fb1b031b6e27b601afadb18ded853643e0736bddc6cdc79"
+version = "1.1.2"
 dependencies = [
  "anyhow",
  "base64",

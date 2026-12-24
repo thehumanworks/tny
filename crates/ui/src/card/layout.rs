@@ -78,23 +78,6 @@ pub(crate) fn bar(p: f64, width: usize) -> String {
     )
 }
 
-fn spark(seq: &[Measure], width: usize) -> String {
-    let low = seq.iter().map(|n| n.0).fold(f64::INFINITY, f64::min);
-    let high = seq.iter().map(|n| n.0).fold(f64::NEG_INFINITY, f64::max);
-    let n = seq.len().min(width);
-    (0..n)
-        .map(|i| {
-            let j = i * (seq.len() - 1) / (n - 1).max(1);
-            let level = if low == high {
-                3
-            } else {
-                (7. * ((seq[j].0 - low) / (high - low))).round() as usize
-            };
-            ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'][level.min(7)]
-        })
-        .collect()
-}
-
 fn metrics(card: &Card, width: usize, line: &mut impl FnMut(String) -> usize) {
     let tiles: Vec<_> = card
         .metrics
@@ -182,13 +165,7 @@ fn bars(card: &Card, width: usize, line: &mut impl FnMut(String) -> usize) {
         let p = if max == 0. { 0. } else { n.abs() / max };
         let chart = if signed {
             let half = (w - 1) / 2;
-            let lit = if *n == 0. {
-                0
-            } else {
-                ((half as f64 * p).round() as usize).max(1)
-            };
-            let left = if *n < 0. { lit } else { 0 };
-            let right = lit - left;
+            let (left, right) = crate::chart::signed_lengths(*n, max, w);
             format!(
                 "{FAINT}{}{ROSE}{}{FAINT}│{MINT}{}{FAINT}{}{CLEAR}",
                 "─".repeat(half - left),
@@ -218,10 +195,28 @@ fn content(c: &Card, inner: usize, line: &mut impl FnMut(String) -> usize) {
     if let (Some(first), Some(last)) = (c.trend.first(), c.trend.last()) {
         let range = format!("  {} → {}", first.0, last.0);
         let w = inner.saturating_sub(range.width());
-        if w >= c.trend.len().min(8) && c.trend.len() > 1 {
-            line(format!("{LILAC}{}{SOFT}{range}", spark(&c.trend, w)));
-        } else {
-            line(format!("{LILAC}{}", spark(&c.trend, inner)));
+        let values: Vec<_> = c.trend.iter().map(|n| n.0).collect();
+        let endpoints = w >= values.len().min(8) && values.len() > 1;
+        let chart = crate::chart::Trend::new(&values, if endpoints { w } else { inner });
+        let suffix = if endpoints { range.as_str() } else { "" };
+        line(format!("{LILAC}{}{SOFT}{suffix}", chart.upper));
+        if let Some(lower) = chart.lower {
+            line(format!("{LILAC}{lower}"));
+        }
+        let crate::chart::Range { low, high } = chart.range;
+        let unit = c
+            .units
+            .get("trend")
+            .map_or(String::new(), |unit| format!(" {}", single(unit)));
+        let summary = format!(
+            "Min {}{unit} #{} · Max {}{unit} #{}",
+            values[low],
+            low + 1,
+            values[high],
+            high + 1
+        );
+        for row in wrap(&summary, inner) {
+            line(format!("{SOFT}{row}"));
         }
     }
     if let Some(Measure(p)) = c.progress {

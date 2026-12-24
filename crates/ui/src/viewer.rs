@@ -53,8 +53,9 @@ pub async fn review(
     theme: Theme,
     mode: ImageMode,
     has_assets: bool,
+    records: Option<&[&str]>,
 ) -> Result<Value> {
-    interruptible(edit(session, theme, mode, has_assets), cancelled()).await
+    interruptible(edit(session, theme, mode, has_assets, records), cancelled()).await
 }
 
 async fn edit(
@@ -62,30 +63,50 @@ async fn edit(
     theme: Theme,
     mode: ImageMode,
     has_assets: bool,
+    records: Option<&[&str]>,
 ) -> Result<Value> {
     let mut resize = signal(SignalKind::window_change())?;
     let probe = has_assets && matches!(mode, ImageMode::Auto | ImageMode::Kitty);
     let (mut screen, mut input) = Screen::enter(probe)?;
     screen.set_theme(&theme);
     let mut notice = None;
+    let mut detail = None;
+    let mut offset: usize = 0;
     loop {
         let dims @ (width, height) = screen.size();
         let use_hint = height >= 4;
         let content = height - usize::from(use_hint);
-        let frame = session.render(width, content, &theme, screen.images(mode));
-        let mut rows = if screen.colour() {
-            frame.ansi()
+        let (mut rows, cursor) = if let Some(line) = detail {
+            let mut rows = wrap(line, width);
+            offset = offset.min(rows.len().saturating_sub(content));
+            (rows.drain(offset..).take(content).collect(), None)
         } else {
-            frame.plain()
+            let frame = session.render(width, content, &theme, screen.images(mode));
+            (
+                if screen.colour() {
+                    frame.ansi()
+                } else {
+                    frame.plain()
+                },
+                frame.cursor,
+            )
         };
         if use_hint {
-            let footer = notice
-                .as_deref()
-                .unwrap_or_else(|| controls(session.interactive(), width));
+            let footer = if detail.is_some() {
+                "Enter back · ↑↓ scroll · Esc cancel"
+            } else if records.is_some() && session.focus() == Some("sample") {
+                notice
+                    .as_deref()
+                    .unwrap_or("Enter record · Tab submit · Esc cancel")
+            } else {
+                notice
+                    .as_deref()
+                    .unwrap_or_else(|| controls(session.interactive(), width))
+            };
             rows.resize(content, String::new());
             rows.push(clip(footer, width));
         }
-        screen.paint(dims, 0, rows, frame.cursor)?;
+        screen.paint(dims, 0, rows, cursor)?;
         let first = tokio::select! {
             _ = resize.recv() => continue,
             byte = screen.next_byte(&mut input) => match byte? { Some(b) => b, None => return Ok(cancelled()) }
@@ -103,6 +124,32 @@ async fn edit(
         let Some(event) = driver::event(&key) else {
             continue;
         };
+        if matches!(event, ui::Event::Blur) {
+            detail = None;
+        }
+        if detail.is_some() && !matches!(event, ui::Event::Cancel | ui::Event::Focus) {
+            match event {
+                ui::Event::Activate => detail = None,
+                ui::Event::Up => offset = offset.saturating_sub(1),
+                ui::Event::Down => offset += 1,
+                ui::Event::PageUp => offset = offset.saturating_sub(content),
+                ui::Event::PageDown => offset += content,
+                _ => {}
+            }
+            continue;
+        }
+        if let Some(records) = records
+            && matches!(event, ui::Event::Activate)
+            && session.focus() == Some("sample")
+        {
+            if let Some(index) = session.sample_index("sample") {
+                detail = records.get(index).copied();
+                offset = 0;
+            } else {
+                notice = Some("Select a sample first".into());
+            }
+            continue;
+        }
         match session.handle(event) {
             Ok(Some(decision)) => {
                 let mut result = json!(decision);

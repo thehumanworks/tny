@@ -99,7 +99,8 @@ export async function open($, record) {
   if (result.document?.version !== 1 || result.outcome !== null) throw new Error('Invalid document')
   record.controls = []
   function visit(node) {
-    if (['input', 'check', 'slider', 'choice', 'button'].includes(node.kind)) {
+    if (['input', 'check', 'slider', 'choice', 'button'].includes(node.kind) ||
+        (node.kind === 'series' && node.attrs.id && node.attrs.ids)) {
       record.controls.push({...node, id: node.attrs.id ?? node.attrs.action})
     }
     node.children.forEach(visit)

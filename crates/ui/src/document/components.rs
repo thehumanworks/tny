@@ -61,6 +61,7 @@ components! {
     Text "text" "Display" Label ["tone", "weight"] "Emphasize text using a theme role." "build";
     Image "image" "Display" Leaf ["ref", "alt"] "Show a host-supplied image or its description." "cover";
     Progress "progress" "Display" Leaf ["label", "value"] "Show a percentage from 0 to 100." "build";
+    Series "series" "Display" Leaf ["label", "unit", "values", "ids", "mode", "id", "ref"] "Plot a trend or signed bars. Add id inside a form to select a sample." "series";
     Output "output" "Display" Leaf ["for"] "Mirror a field in the same form." "build";
     Input "input" "Fields" Leaf ["id", "label", "value", "required"] "Edit one line of text." "cover";
     Check "check" "Fields" Label ["id", "checked"] "Toggle a boolean value." "cover";

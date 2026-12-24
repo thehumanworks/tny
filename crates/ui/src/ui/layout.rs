@@ -4,6 +4,8 @@
 //! plain transcript, narrow cell bounds, focus and pointer paths. Keep terminal
 //! commands, filesystem access and host effects out of component recipes.
 
+mod series;
+
 use super::{
     Frame, Hit, Images, Kind, Node, Placement, Role, Session, Span, Theme, control,
     frame::{Block, cells},
@@ -230,6 +232,7 @@ impl Layout<'_> {
                 block.paragraph(&node.text, width, tone, node.attr("weight") == Some("bold"));
             }
             Kind::Output => block.paragraph(&self.binding(node), width, Role::Accent, true),
+            Kind::Series => return self.series(node, width),
             Kind::Progress => {
                 let p = control::number(node, "value") as usize;
                 block.paragraph(

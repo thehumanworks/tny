@@ -85,6 +85,7 @@ In a finished assistant reply put the complete file, including the header, in a 
 | --- | --- |
 | `stack`, `row`, `box`, `divider` | Arrange children in order. A row stacks when it cannot fit. Set `gap="0"`, `"1"` or `"2"`. Give a box a `title`. |
 | `text`, `image`, `progress`, `output` | Emphasize a phrase, name an asset with alt text, show an integer percentage or mirror a field using `for`. |
+| `series` | Plot an ordered trend or labelled bars. An `id` inside a form makes one sample selectable. |
 | `input`, `check`, `choice`, `option`, `slider` | Collect single-line strings, booleans, a stable option value or null, and bounded signed 32-bit integers. Put options directly inside a choice. |
 | `form`, `when`, `button` | Group named fields, reveal display-only content for a checked box, or choose `submit`, `reset` or `cancel`. A standalone button uses the implicit form `reply`. |
 
@@ -93,6 +94,39 @@ Use at most one form per document. Write attributes in double quotes and use bar
 The compiler rejects unknown markup, scripts, callback attributes, invalid bindings and terminal control characters. There is no JavaScript, path lookup, CSS or expression evaluation in the document. Limits are 16,384 UTF-8 bytes, 256 nodes, depth 12, 512 bytes per label or alternative description, and 1,024 bytes per single-line value. Keep confidential data out of reviews.
 
 Tab and Shift-Tab move focus. Left and Right adjust or edit. Space toggles a checkbox. Enter activates a focused button. Page Up and Page Down scroll. A mouse-reporting terminal also supports clicks and slider drags. Bracketed paste is text. Newlines in pasted field values are rejected. Close an inert review with Enter or Escape.
+
+## Plot and inspect measurements
+
+Pipe one JSON object per line. Give each record a unique string `id` and name a numeric top-level field. The same command works for up to 10,000 rows, 16,384 bytes per line and 4 MiB total.
+
+```sh
+printf '%s\n' '{"id":"r1","latency":10}' '{"id":"r2","latency":900}' '{"id":"r3","latency":12}' |
+  tny-ui explore --field latency --unit ms --width 40
+```
+
+Use `--select` in place of `--width 40` to review the snapshot on a Unix terminal. Space jumps to the maximum and minimum. Click a column or press Left or Right to inspect exact samples. Home and End jump to the endpoints. Enter opens and closes the original record locally. Tab to **Submit sample** and press Enter. Escape cancels. Only the receipt goes to stdout. Pass `--revision 7` to identify an existing snapshot, or omit it to use the opening time in microseconds.
+
+```json
+{"status":"submitted","dataset":"stdin","revision":7,"values":{"sample":"r2"}}
+```
+
+IDs use 1–64 UTF-8 bytes on one line, without surrounding whitespace, double quotes or backslashes. A malformed record, duplicate ID or exceeded limit stops the whole snapshot. The error identifies the offending row or input limit. Numbers use finite double precision.
+
+For a small document, supply comma-separated `values` with a label and a unit. A trend accepts up to 1,024 samples. Use `mode="bars"` for up to 16 signed bars. Bars and selectable series require one unique entry in `ids` per value. Read-only trends default to one-based positions.
+
+```tny-md
+---
+tny: 1
+---
+<form id="trace">
+  <series id="sample" label="Latency" unit="ms" values="10,900,12" ids="r1,r2,r3" />
+  <button action="submit">Stage sample</button>
+</form>
+```
+
+For a read-only Pi dashboard use the series on its own, omitting `id`. See [the trend and bars example](examples/documents/series.tny.md). When samples outnumber columns, the top row shows each column's high and the bottom row its low. JSON card trends use the same reduction and print the positions of the overall extrema.
+
+Rust hosts can replace inline `values` and `ids` with `ref="requests"` and call `Document::bind_series("requests", ids, values)` before opening a session. The binding stays out of the serialized document. Supply a fresh document and higher revision to replace a snapshot. A missing binding displays a message and prevents submission of that field.
 
 ## Themes and images
 
@@ -142,6 +176,8 @@ When you own an alternate screen, set `theme.base_ansi()` before clearing a row 
 Build reusable recipes by composing the existing tags. For a new primitive, extend the trusted Rust registry in `src/document/components.rs`, the validation rules and the layout recipe in `src/ui/layout.rs`. Add typed state and events if interactive. Test narrow, wide and text presentations and regenerate the editor vocabulary. Hosts that cannot preserve the semantics must display a preview.
 
 ## Native forms with MCP
+
+Run `tny-ui check --target mcp --json review.tny.md` to predict eligibility for a client with form support. A valid document that requires a preview exits with status 1 and reports `T201`, a `reason` and a suggested `next` step. Charts, images and live outputs require a full viewer. At runtime the MCP server also checks client capabilities and prompt mode. A preview includes the reason and next step in its structured result.
 
 Configure `tny-ui mcp --prompt auto` as a stdio server. Call `tiny_ui` with `{"source":"..."}` containing the complete document. Simple input, check, choice and integer slider fields can use the client's native form if it advertises that capability. The server validates all returned values. It represents an empty choice explicitly. Dynamic bindings, images, ambiguous buttons, reset actions, display-only documents and unsupported clients produce a preview. The host decides how to display it.
 
@@ -207,7 +243,7 @@ Mobile terminals must forward taps as SGR mouse events. Dragging needs motion re
 ### Compose a JSON card
 
 * Use a short unique `id` and `title`. Add a `badge` and one `accent` from `sky`, `mint`, `lilac`, `amber` or `rose`. The viewer adapts its colors to terminals that answer the background query.
-* Compare same-unit numbers in `bars`. Negative values extend left of zero. Use `metrics` for label/value pairs and `units` to map metric labels to units. Use `trend` for an ordered series and `progress` for a known percentage from 0 through 100.
+* Compare same-unit numbers in `bars`. Negative values extend left of zero. Use `metrics` for label/value pairs and `units` to map metric labels to units. Use `trend` for an ordered series with optional `"units":{"trend":"ms"}` and `progress` for a known percentage from 0 through 100.
 * Show a sequence with `"steps":[["Compile","done"],["Test","active"],["Ship","pending"]]`. Use `blocked` to mark a problem. Put headers first in `table`. Use `text` for a short Markdown explanation.
 * Use `choices` for a single reply, `checks` for independent options and `slider` for a bounded integer. Use distinct labels and short literal replies.
 * Supply 1–12 cards of at most 32 KiB each. For an existing PNG, the host can add a sibling `image` object with `alt` text and a base64 `png` string up to 2 MiB. The tool accepts no image paths or URLs. The viewer shows the caption without graphics support.

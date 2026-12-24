@@ -9,7 +9,7 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
-tny-ui = { version = "=1.1.1", default-features = false }
+tny-ui = { path = "../../crates/ui", default-features = false }
 serde_json = "1"
 
 [profile.release]

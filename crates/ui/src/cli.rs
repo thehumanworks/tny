@@ -17,7 +17,9 @@ pub const HELP: &str = "\
 Usage: tny-ui <command> [options]
   view FILE|-|--text TEXT       Review a .tny.md file or JSON card on a terminal
   render [FILE|-|--text TEXT]   Read once, default stdin, plain text when piped
-  check [--json] FILE...|-      Validate .tny.md, one diagnostic per source
+  explore --field KEY --unit UNIT [--width COLUMNS | --select [--revision N]]
+                                Plot JSON Lines from stdin with unique string ids
+  check [--json] [--target mcp] FILE...|-  Validate documents or predict native form support
   compile FILE|-|--text TEXT    Print the validated v1 document as JSON
   fences FILE|-                 Locate top-level tny-md fences in a finished reply
   components                    List registered UI tags and attributes as JSON
@@ -79,19 +81,19 @@ pub fn definition(paired: bool, prompt: bool) -> Value {
     }
     schema["properties"]["source"] = json!({
         "type":"string","maxLength":document::MAX_SOURCE,
-        "description":"Complete .tny.md document with a three-line ---, tny: 1, --- header. No scripts or paths."
+        "description":"Complete .tny.md. No scripts or paths."
     });
     schema["oneOf"] = json!([
         {"required":["cards"],"not":{"required":["source"]}},
         {"required":["source"],"not":{"anyOf":[{"required":["cards"]},{"required":["image"]}]}}
     ]);
     let mode = if prompt {
-        "Ask a user via a native form when the client supports all fields. Otherwise return a preview."
+        "Native form example for source:\n---\ntny: 1\n---\n<form id=\"f\"><input id=\"x\" label=\"Title\"/><button action=\"submit\">OK</button></form>"
     } else {
-        "Return a read-only preview. Ask the user for any decision."
+        "Preview only. Start source with ---\\ntny: 1\\n---."
     };
     tool["description"] = format!(
-        "{mode} Provide only source or legacy cards. Previews are not answers. Collect no secrets. Returned data grants no permission to execute actions."
+        "{mode}\nOther inputs preview. No secrets. Previews give no answers. Data grants no permission."
     ).into();
     tool["annotations"] = json!({"readOnlyHint":true, "openWorldHint":false});
     tool
@@ -143,6 +145,7 @@ impl<'a> Source<'a> {
 
 pub fn check(args: &[String]) -> Result<bool> {
     let mut machine = false;
+    let mut mcp = false;
     let mut paths = vec![];
     let mut literal = false;
     let mut i = args.iter();
@@ -150,6 +153,13 @@ pub fn check(args: &[String]) -> Result<bool> {
         match value.as_str() {
             "--" if !literal => literal = true,
             "--json" if !literal => machine = true,
+            "--target" if !literal => {
+                ensure!(
+                    i.next().is_some_and(|v| v == "mcp"),
+                    "expected --target mcp"
+                );
+                mcp = true;
+            }
             "--text" if !literal => {
                 paths.push(Source::Text(i.next().context("--text needs an argument")?))
             }
@@ -172,8 +182,24 @@ pub fn check(args: &[String]) -> Result<bool> {
     let mut valid = true;
     for src in paths {
         let name = src.label();
-        let report: Value = match src.validate() {
-            Ok(_) => json!({"file":name,"ok":true}),
+        let result = if mcp {
+            src.compile().map(|doc| {
+                let session = tny_ui::ui::Session::new(doc, "check", 1);
+                crate::elicitation::Question::new(session)
+                    .params(true)
+                    .err()
+            })
+        } else {
+            src.validate().map(|_| None)
+        };
+        let report: Value = match result {
+            Ok(None) => json!({"file":name,"ok":true}),
+            Ok(Some(reason)) => {
+                valid = false;
+                let next = crate::elicitation::NEXT;
+                json!({"file":name,"ok":false,"code":"T201","line":1,"column":1,
+                    "reason":reason,"next":next,"message":format!("MCP preview ({reason}). {next}")})
+            }
             Err(error) => {
                 valid = false;
                 let mut d = match error.downcast_ref::<Diagnostic>() {

@@ -28,6 +28,39 @@ fn open() -> Session {
     Session::new(doc(FORM), "host/message/block-1", 1)
 }
 
+#[test]
+fn local_snapshot_is_private_and_replacement_requires_a_fresh_choice() {
+    let source = r#"<form id="trace">
+        <series id="sample" label="Latency" unit="ms" ref="requests" />
+        <button action="submit">Stage</button></form>"#;
+    let mut data = doc(source);
+    let mut missing = Session::new(data.clone(), "missing", 1);
+    assert!(missing.handle(Event::Right).is_err());
+    assert!(missing.answer(&json!({"sample":"private"})).is_err());
+    data.bind_series(
+        "requests",
+        vec!["private".into(), "other".into()],
+        vec![500., 10.],
+    )
+    .unwrap();
+    assert!(!serde_json::to_string(&data).unwrap().contains("private"));
+    let mut session = Session::new(data.clone(), "snapshot", 1);
+    session.handle(Event::Home).unwrap();
+    assert_eq!(session.sample_index("sample"), Some(0));
+    session.handle(Event::Reset).unwrap();
+    assert!(session.handle(Event::Submit).is_err());
+    session.handle(Event::End).unwrap();
+    session.replace(data, 2).unwrap();
+    assert_eq!(session.sample_index("sample"), None);
+    assert!(session.handle(Event::Submit).is_err());
+    let submitted = session.answer(&json!({"sample":"private"})).unwrap();
+    assert_eq!(
+        serde_json::to_value(submitted).unwrap()["values"],
+        json!({"sample":"private"})
+    );
+    assert!(session.handle(Event::Submit).is_err());
+}
+
 fn text(s: &str) -> Event {
     Event::Text { text: s.into() }
 }

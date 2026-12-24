@@ -178,8 +178,11 @@ function native($, e, r) {
         }}))
     } else if (kind === 'check') {
       lines.push(Button({...props, label: (value ? '☑ ' : '☐ ') + node.text, onPress: () => set(!value)}))
-    } else if (kind === 'choice') {
-      const options = node.children.map(n => ({value: n.attrs.value, label: n.text}))
+    } else if (kind === 'choice' || kind === 'series') {
+      const samples = attrs.values?.split(',')
+      const options = kind === 'series'
+        ? attrs.ids.split(',').map((id, i) => ({value: id.trim(), label: id.trim() + ' · ' + samples[i].trim() + ' ' + attrs.unit}))
+        : node.children.map(n => ({value: n.attrs.value, label: n.text}))
       lines.push(Select({...props, label: attrs.label, options, ...(value === null ? {} : {value}), onSelect: set}))
     } else if (kind === 'slider') {
       lines.push(group(

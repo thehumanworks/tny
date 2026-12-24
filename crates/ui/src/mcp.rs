@@ -50,7 +50,10 @@ fn preview(args: Value) -> Result<Value> {
     if let Some((_, image)) = doc.image {
         content.push(json!({"type":"image","data":image.base64(),"mimeType":"image/png"}));
     }
-    Ok(json!({"content":content,"structuredContent":{"status":"preview","text":text}}))
+    Ok(
+        json!({"content":content,"structuredContent":{"status":"preview","text":text,
+        "reason":"cards","next":"Use a simple source form or a paired viewer."}}),
+    )
 }
 
 async fn paired(args: Value, path: &Path) -> Result<Value> {
@@ -254,21 +257,25 @@ pub async fn serve(args: &[String]) -> Result<()> {
                                 continue;
                             }
                         };
-                        if can_prompt
-                            && let Some(seconds) = timeout
-                            && let Some(params) = question.params(modern)
-                        {
-                            write(json!({"jsonrpc":"2.0","id":occurrence,
-                                         "method":"elicitation/create","params":params}))?;
-                            active = Some(id);
-                            pending = Some(Prompt {
-                                id: occurrence.into(),
-                                question,
-                                expires: Instant::now() + Duration::from_secs(seconds),
-                            });
-                        } else {
-                            reply(&id, question.preview())?;
-                        }
+                        let Some(seconds) = timeout.filter(|_| can_prompt) else {
+                            reply(&id, question.preview("prompt_unavailable"))?;
+                            continue;
+                        };
+                        let params = match question.params(modern) {
+                            Ok(params) => params,
+                            Err(reason) => {
+                                reply(&id, question.preview(reason))?;
+                                continue;
+                            }
+                        };
+                        write(json!({"jsonrpc":"2.0","id":occurrence,
+                                     "method":"elicitation/create","params":params}))?;
+                        active = Some(id);
+                        pending = Some(Prompt {
+                            id: occurrence.into(),
+                            question,
+                            expires: Instant::now() + Duration::from_secs(seconds),
+                        });
                     } else {
                         finish(&id, preview(args))?;
                     }

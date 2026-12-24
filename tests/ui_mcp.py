@@ -119,9 +119,36 @@ def check():
             assert result["status"] == "preview" and "values" not in result
             assert "Title" in result["text"]
     with server(*AUTO, caps=forms) as c:
-        for name in ("cover", "build", "print", "submit"):
-            result = c.reply(c.call((DOCS / f"{name}.tny.md").read_text()))
-            assert result["structuredContent"]["status"] == "preview", name
+        tool = c.reply(c.send("tools/list"))["tools"][0]
+        assert len(json.dumps(tool, separators=(",", ":")).encode()) <= 4340
+        example = tool["description"].split("\n", 1)[1].split("</form>")[0] + "</form>"
+        for source in (FORM, example):
+            subprocess.run(
+                [UI, "check", "--target", "mcp", "-"],
+                input=source,
+                text=True,
+                check=True,
+                capture_output=True,
+            )
+        request = c.call(example)
+        prompt = c.receive()
+        assert prompt["method"] == "elicitation/create"
+        c.accept(prompt["id"], {"x": "A title"})
+        assert c.reply(request)["structuredContent"]["values"] == {"x": "A title"}
+        for name in ("cover", "build", "print", "submit", "series"):
+            path = DOCS / f"{name}.tny.md"
+            result = c.reply(c.call(path.read_text()))["structuredContent"]
+            assert result["status"] == "preview" and "values" not in result, name
+            check = subprocess.run(
+                [UI, "check", "--target", "mcp", "--json", path],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            assert check.returncode == 1
+            report = json.loads(check.stdout)
+            assert result["reason"] == report["reason"]
+            assert result["next"] == report["next"]
         assert c.reply(c.call("<script>"))["isError"]
         assert c.reply(c.call(FORM, cards=[]))["isError"]
         ident, q, params = c.prompt()

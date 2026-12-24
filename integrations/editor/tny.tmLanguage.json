@@ -34,7 +34,7 @@
     },
     {
       "name": "meta.tag.tny",
-      "begin": "(?<!\\\\)(</?)(box|button|check|choice|divider|form|image|input|option|output|progress|row|slider|stack|text|when)(?=\\s|/?>|$)",
+      "begin": "(?<!\\\\)(</?)(box|button|check|choice|divider|form|image|input|option|output|progress|row|series|slider|stack|text|when)(?=\\s|/?>|$)",
       "beginCaptures": {
         "1": {
           "name": "punctuation.definition.tag.begin.tny"
@@ -57,7 +57,7 @@
         },
         {
           "name": "entity.other.attribute-name.tny",
-          "match": "(?<=\\s|^)(action|alt|checked|for|gap|id|label|max|min|ref|required|title|tone|value|variant|weight)(?=[\\s=/>]|$)"
+          "match": "(?<=\\s|^)(action|alt|checked|for|gap|id|ids|label|max|min|mode|ref|required|title|tone|unit|value|values|variant|weight)(?=[\\s=/>]|$)"
         },
         {
           "name": "keyword.operator.assignment.tny",

@@ -11,7 +11,8 @@ impl Parser<'_> {
     pub(super) fn validate(&mut self, at: usize, node: &Node) -> Result<(), Diagnostic> {
         use Kind::*;
         let kind = node.kind;
-        let field = matches!(kind, Input | Check | Slider | Choice);
+        let field = matches!(kind, Input | Check | Slider | Choice)
+            || (kind == Series && node.attr("id").is_some());
         let in_form = self.parents.contains(&Form);
 
         if (kind == Option) != (self.parents.last() == Some(&Choice)) {
@@ -36,8 +37,29 @@ impl Parser<'_> {
                 .filter(|s| !s.trim().is_empty())
                 .ok_or_else(|| self.error(at, "T102", format!("Add a nonempty {name} attribute.")))
         };
-        if matches!(kind, Input | Choice | Slider | Progress) {
+        if matches!(kind, Input | Choice | Slider | Progress | Series) {
             required("label")?;
+        }
+        if kind == Series {
+            if required("unit")?.len() > 32 {
+                return Err(self.error(at, "T120", "Keep units within 32 bytes."));
+            }
+            if let Some(name) = node.attr("ref") {
+                if !identifier(name)
+                    || node.attr("mode") == Some("bars")
+                    || node.attr("values").is_some()
+                    || node.attr("ids").is_some()
+                {
+                    return Err(self.error(
+                        at,
+                        "T105",
+                        "Use a short host reference on a trend without inline data.",
+                    ));
+                }
+            } else {
+                crate::chart::Series::inline(node)
+                    .map_err(|message| self.error(at, "T107", message))?;
+            }
         }
         if kind == Image {
             required("alt")?;
@@ -60,6 +82,7 @@ impl Parser<'_> {
         }
         for (name, allowed) in [
             ("gap", &["0", "1", "2"][..]),
+            ("mode", &["trend", "bars"]),
             ("tone", &["normal", "muted", "accent"]),
             ("weight", &["normal", "bold"]),
             ("variant", &["primary", "secondary"]),
