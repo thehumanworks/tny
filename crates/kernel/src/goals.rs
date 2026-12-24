@@ -166,6 +166,9 @@ impl Goal {
         use Phase::*;
         let action = match self.phase {
             Queued | Sleeping => {
+                if self.phase == Sleeping {
+                    self.guidance.clear();
+                }
                 self.cycle += 1;
                 self.plan.clear();
                 self.completed = 0;
@@ -503,6 +506,7 @@ pub struct Job<'a> {
     owner: &'a mut Supervisor,
     goal: Goal,
     memories: Vec<Note>,
+    checked: Option<(u64, SystemTime)>,
 }
 
 impl Supervisor {
@@ -548,6 +552,7 @@ impl Supervisor {
             owner: self,
             goal,
             memories,
+            checked: None,
         }))
     }
 }
@@ -559,8 +564,17 @@ impl Job<'_> {
     pub fn session(&self) -> &str {
         &self.goal.runs.last().unwrap().session
     }
-    pub fn cancelled(&self) -> Result<bool> {
-        Ok(self.owner.ledger.read()?.goal(&self.goal.id)?.phase == Phase::Cancelled)
+    pub fn cancelled(&mut self) -> Result<bool> {
+        // During long turns, only read the full ledger after another edit.
+        let stamp = self.owner.ledger.stamp();
+        if stamp.is_some() && stamp == self.checked {
+            return Ok(false);
+        }
+        let cancelled = self.owner.ledger.read()?.goal(&self.goal.id)?.phase == Phase::Cancelled;
+        if !cancelled {
+            self.checked = stamp;
+        }
+        Ok(cancelled)
     }
 
     pub fn finish(self, result: Result<String>, metrics: Option<Metrics>) -> Result<Goal> {

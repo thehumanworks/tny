@@ -43,7 +43,7 @@ impl Job<'_> {
             .map(|r| json!({"session":r.session,"report":r.report}))
             .collect();
         let data = json!({
-            "goal":g.text, "user_guidance":g.guidance, "cycle":g.cycle,
+            "session":self.session(), "goal":g.text, "user_guidance":g.guidance, "cycle":g.cycle,
             "prior_review":g.update, "relevant_preferences":self.memories,
             "assignment":g.plan.get(g.completed), "reports_newest_first":reports
         });

@@ -51,13 +51,54 @@ fn exclusive_claim_recovery_and_late_completion() {
             .unwrap();
         finish(&mut owner, PLAN);
         finish(&mut owner, "done");
-        let job = owner.claim().unwrap().unwrap();
+        let mut job = owner.claim().unwrap().unwrap();
+        assert!(!job.cancelled().unwrap());
+        assert!(!job.cancelled().unwrap());
         ledger.request(Command::Cancel { id }).unwrap();
+        assert!(job.cancelled().unwrap());
         assert!(job.cancelled().unwrap());
         assert_eq!(
             job.finish(Ok(PASS.into()), None).unwrap().phase,
             Phase::Cancelled
         );
+        assert!(owner.claim().unwrap().is_none());
+    });
+}
+
+#[test]
+fn recurring_goal_wakes_once_and_leaves_resume_guidance_behind() {
+    fixture(|ledger| {
+        let mut owner = ledger.supervise().unwrap();
+        ledger.request(add("release")).unwrap();
+        ledger
+            .edit(|board, _| {
+                board.goal("release")?.every = Some(60);
+                Ok(())
+            })
+            .unwrap();
+        finish(&mut owner, "malformed plan");
+        ledger
+            .request(Command::Resume {
+                id: "release".into(),
+                guidance: "The release was already tagged.".into(),
+            })
+            .unwrap();
+        assert!(!finish(&mut owner, PLAN).guidance.is_empty());
+        finish(&mut owner, "tag checked");
+        let goal = finish(&mut owner, PASS);
+        assert_eq!(goal.phase, Phase::Sleeping);
+        assert!(owner.claim().unwrap().is_none());
+        ledger
+            .edit(|board, now| {
+                board.goal("release")?.due = now - 300;
+                Ok(())
+            })
+            .unwrap();
+        let next = finish(&mut owner, PLAN);
+        assert_eq!(next.cycle, goal.cycle + 1);
+        assert!(next.guidance.is_empty());
+        finish(&mut owner, "checked again");
+        finish(&mut owner, PASS);
         assert!(owner.claim().unwrap().is_none());
     });
 }

@@ -184,10 +184,17 @@ impl Runner<'_> {
             .map_or_else(String::new, |n| format!("Display width {n} columns. "));
         let ui = prompt.columns.map_or("", |_| tny_ui::GUIDE);
         let forms = prompt.columns.map_or("", |_| tny_ui::document::GUIDE);
+        // Goal sessions carry their unique ID in the stage prompt so identical
+        // workspace instructions can share a prefix across independent turns.
+        let session = if cfg.goal_worker {
+            "goal"
+        } else {
+            self.session.id()
+        };
         let policy = format!(
             "{}\nSession {} · {place}\n{}{ui}\n{forms}\n{}",
             control::GUIDE,
-            self.session.id(),
+            session,
             if append { "" } else { &width },
             &instructions[..instructions.floor_char_boundary(32768)]
         );

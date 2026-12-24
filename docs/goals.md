@@ -68,7 +68,8 @@ scale with ledger size, so this implementation targets a personal workspace.
   settings when present (also available as e.g. `OPENAI_STRONG_MODEL` and
   `OPENAI_STRONG_EFFORT`). The default OpenAI GPT-6 configuration raises
   effort to high for these stages. Routing stays fixed inside a turn. Goal data
-  goes into the stage prompt, outside the shared developer instructions.
+  and the stage session ID go into the stage prompt, so workers with the
+  same workspace instructions share a stable policy prefix.
   Separate sessions can incur cold cache reads. Inspect per-stage usage with
   `tny goals show ID --json`.
 - Pass `--goal-activity` when starting the supervisor to share the six most

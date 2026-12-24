@@ -43,7 +43,7 @@ fn configure(base: &Config, job: &Job<'_>) -> Config {
 }
 
 async fn execute(
-    job: Job<'_>,
+    mut job: Job<'_>,
     base: &Config,
     harness: Option<&str>,
     stop: &mut watch::Receiver<bool>,

@@ -5,6 +5,7 @@ import pathlib
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 from programmable import BIN, answer, ask, call, cli, service
@@ -53,6 +54,8 @@ def test_delegation():
             OPENAI_STRONG_MODEL="strong",
             OPENAI_STRONG_EFFORT="high",
         )
+        instructions = "Stable project instructions.\n" * 200
+        (root / "AGENTS.md").write_text(instructions)
         foreground = ask(root, env, "normal session")
         goal = goals(root, env, "add", "write a formal greeting")
         assert goal["phase"] == "queued"
@@ -65,6 +68,12 @@ def test_delegation():
         assert result["idea"] == "localize"
         assert (root / "greeting").read_text() == "Hello!\n"
         assert len({run["session"] for run in result["runs"]}) == 6
+        prefix = requests[1]["instructions"]
+        assert instructions.strip() in prefix
+        assert all(req["instructions"] == prefix for req in requests[1:])
+        for run, index in zip(result["runs"], [1, 2, 4, 5, 6, 8], strict=True):
+            assert run["session"] in json.dumps(requests[index]["input"])
+            assert run["session"] not in prefix
         assert [r["model"] for r in requests] == ["fast"] * 4 + ["strong"] * 6
         assert all(r["reasoning"]["effort"] == "high" for r in requests[4:])
         assert "created greeting" in json.dumps(requests[4])
@@ -99,6 +108,41 @@ def until(f):
             return
         time.sleep(0.03)
     raise AssertionError("goal did not reach expected state")
+
+
+def test_interrupted_worker():
+    waiting = threading.Event()
+    release = threading.Event()
+    requests = []
+
+    def fixture(h):
+        requests.append(h.body())
+        if len(requests) == 1:
+            answer(h, '{"steps":[{"task":"record one delivery"}]}')
+        elif len(requests) == 2:
+            call(h, "echo delivered >> deliveries")
+        else:
+            waiting.set()
+            release.wait(timeout=15)
+            h.close_connection = True
+
+    with service(fixture) as (root, env):
+        goal = goals(root, env, "add", "Deliver once")
+        with subprocess.Popen(
+            [BIN, "goals", "run"], env=env, cwd=root, stdout=subprocess.DEVNULL
+        ) as supervisor:
+            try:
+                assert waiting.wait(timeout=10)
+                assert (root / "deliveries").read_text() == "delivered\n"
+            finally:
+                supervisor.kill()
+                release.set()
+        cli(root, env, "goals", "run")
+        recovered = goals(root, env, "show", goal["id"])
+        assert recovered["phase"] == "blocked" and "unknown" in recovered["update"]
+        assert len(requests) == 3
+        assert (root / "deliveries").read_text() == "delivered\n"
+    print("ok  killing a supervisor after a terminal effect blocks replay on restart")
 
 
 def test_service():
@@ -164,5 +208,6 @@ def test_tui():
 
 if __name__ == "__main__":
     test_delegation()
+    test_interrupted_worker()
     test_service()
     test_tui()
