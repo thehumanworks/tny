@@ -57,6 +57,13 @@ class Request:
                 parts = item["content"]
                 if isinstance(parts, str):
                     parts = [{"type": "text", "text": parts}] if parts else []
+                if (
+                    self.wire == "messages"
+                    and item is self.body["messages"][-1]
+                    and role == "user"
+                ):
+                    assert parts[-1]["text"].startswith("tny context ~")
+                    parts = parts[:-1]  # transient budget hint, not a steering message
                 for part in parts:
                     kind = part["type"]
                     if kind == "tool_use":

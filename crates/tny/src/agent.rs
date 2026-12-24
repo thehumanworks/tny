@@ -1,5 +1,5 @@
 use crate::{
-    config::{Config, Credentials, Wire},
+    config::{Config, Credentials},
     control::{self, ContextState},
     metrics::{Meter, Usage},
     provider::{Reply, Request, Uploads},
@@ -229,11 +229,12 @@ impl Runner<'_> {
             .map_or_else(String::new, |n| format!("Display width {n} columns. "));
         let ui = prompt.columns.map_or("", |_| tny_ui::GUIDE);
         let forms = prompt.columns.map_or("", |_| tny_ui::document::GUIDE);
+        // Put the workspace's reusable policy before any session-specific
+        // text. Responses can keep the session identifier out of input entirely.
+        let session = format!("Session {}", self.session.id());
         let policy = format!(
-            "{}\nSession {} · {place}\n{}{ui}\n{forms}\n{}",
+            "{}\nWorkspace: {place}\n{ui}\n{forms}\n{}",
             control::GUIDE,
-            self.session.id(),
-            if append { "" } else { &width },
             &instructions[..instructions.floor_char_boundary(32768)]
         );
         loop {
@@ -281,17 +282,17 @@ impl Runner<'_> {
                     // Keep the replayed input append-only. Resizes, budget updates and
                     // controller decisions apply only to the current inference.
                     let (prefix, mut system, hint) = if append && !self.uploads.hosted() {
-                        (Some(policy.as_str()), format!("{width}{hint}"), "")
+                        (
+                            Some(policy.as_str()),
+                            format!("{session}\n{width}{hint}"),
+                            "",
+                        )
                     } else {
-                        (None, policy.clone(), hint.as_str())
+                        (None, format!("{policy}\n{session}\n{width}"), hint.as_str())
                     };
                     if !extra.is_empty() {
                         system.push('\n');
                         system.push_str(&extra);
-                    }
-                    if cfg.wire == Wire::Messages {
-                        system.push('\n');
-                        system.push_str(hint);
                     }
                     let history = self.session.history();
                     let req = Request {

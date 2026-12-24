@@ -59,6 +59,8 @@ Saving replaces the named Lua file in `~/.tny/agents/`, not your messages, memor
 
 The cache hit rate is the share of input tokens the provider reused across all model calls in one turn. A first request can show 0% while it writes a [reusable prefix](docs/adr/0229-openai-prompt-prefix.md). If any call lacks cache data, Tiny shows `cache n/a`. Use `tny ask --json` for the token counts.
 
+On OpenAI Responses models that append instructions (GPT-6.2 and later), Tiny keeps session IDs and changing hints outside the reusable developer message. A routing key derived from that message stays the same across sessions with the same policy. The Anthropic provider marks the last user or tool block for ephemeral caching and puts the budget hint after it. Short prompts, policy changes and cache expiry can still cause misses. Tiny reports the provider’s actual reads, not writes or estimated savings.
+
 ```sh
 nix flake check
 nix develop -c make quality

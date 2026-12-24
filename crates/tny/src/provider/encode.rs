@@ -162,6 +162,7 @@ pub fn body(request: &Request<'_>) -> Result<V> {
     }
     let mut b = match wire {
         Wire::Responses => {
+            let request_prefix = request.prefix;
             terminal["type"] = json!("function");
             let mut request = json!({"model":cfg.model,"instructions":system,"input":messages,"store":false,"stream":true});
             if uploads.hosted() {
@@ -172,6 +173,18 @@ pub fn body(request: &Request<'_>) -> Result<V> {
                 request["tools"] = json!([{"type":"video_read","execution":"server"}]);
                 request["text"] = json!({"format":{"type":"json_schema","name":"video","strict":true,"schema":{"type":"object","properties":{"handoff":{"type":"boolean"},"text":{"type":"string"}},"required":["handoff","text"],"additionalProperties":false}}});
             } else {
+                // Route matching policy prefixes together without exposing a
+                // raw workspace path in routing metadata. Only the official
+                // Responses layout supplies a prefix; leave gateways untouched.
+                if let Some(prefix) = request_prefix {
+                    use aws_lc_rs::digest::{SHA256, digest};
+                    let hash = digest(&SHA256, prefix.as_bytes());
+                    let key: String = hash.as_ref()[..16]
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect();
+                    request["prompt_cache_key"] = json!(format!("tny-{key}"));
+                }
                 request["tools"] = json!([terminal]);
             }
             request
@@ -180,6 +193,20 @@ pub fn body(request: &Request<'_>) -> Result<V> {
             json!({"model":cfg.model,"messages":messages,"tools":[{"type":"function","function":terminal}],"stream":true,"stream_options":{"include_usage":true}})
         }
         Wire::Messages => {
+            // Anthropic caches through the marked block. Keep the changing
+            // budget estimate after it, not in system or in replayed history.
+            let mut system = system.to_owned();
+            if cfg.provider == "anthropic"
+                && let Some(last) = messages.last_mut().filter(|m| m["role"] == "user")
+                && let Some(parts) = last["content"].as_array_mut()
+                && let Some(block) = parts.last_mut()
+            {
+                block["cache_control"] = json!({"type":"ephemeral"});
+                parts.push(json!({"type":"text","text":hint}));
+            } else {
+                system.push('\n');
+                system.push_str(hint);
+            }
             json!({"model":cfg.model,"system":system,"messages":messages,"tools":[terminal],"max_tokens":16384})
         }
     };

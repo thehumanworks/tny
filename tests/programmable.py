@@ -326,8 +326,15 @@ def test_messages():
             req["messages"][0]["content"][0]["source"]["data"]
             == base64.b64encode(PNG).decode()
         )
+        assert "tny context ~" not in req["system"]
+        parts = req["messages"][-1]["content"]
+        assert parts[-2]["cache_control"] == {"type": "ephemeral"}
+        assert parts[-1]["text"].startswith("tny context ~")
+        assert "cache_control" not in parts[-1]
         tool = len(rounds) == 1
         if not tool:
+            assert rounds[0]["system"] == req["system"]
+            assert "tny context ~" not in json.dumps(req["messages"][:-1])
             block = req["messages"][-1]["content"][0]
             assert (
                 block["type"] == "tool_result" and block["content"] == "exit: 0\nclaude"
