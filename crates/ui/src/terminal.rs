@@ -62,7 +62,20 @@ impl Screen {
                 .write(true)
                 .open("/dev/tty")
                 .context("open a controlling terminal for view or use render")?;
-            (tty.try_clone()?, tty)
+            // On Darwin /dev/tty may signal readiness with no input. Use
+            // a separate open file description: setting O_NONBLOCK on a
+            // clone would also make screen writes nonblocking.
+            #[cfg(target_os = "macos")]
+            let input = {
+                use std::os::unix::fs::OpenOptionsExt;
+                OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open("/dev/tty")?
+            };
+            #[cfg(not(target_os = "macos"))]
+            let input = tty.try_clone()?;
+            (input, tty)
         };
         let screen = Self::setup(input.try_clone()?, output, probe)?;
         Ok((screen, Input::from_file(input)?))

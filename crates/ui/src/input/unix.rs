@@ -84,6 +84,14 @@ impl Stdin {
                     Ok(n) if tx.blocking_send(buf[..n].to_vec()).is_err() => break,
                     Ok(_) => {}
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    // A spurious readiness notification must not strand Drop
+                    // in a blocking read or cause a tight poll loop.
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        // SAFETY: the wake pipe is open until this thread exits.
+                        if unsafe { libc::poll(&mut fds[1], 1, 10) } > 0 {
+                            break;
+                        }
+                    }
                     Err(e) if e.raw_os_error() == Some(libc::EIO) && tty && background() => {
                         continue;
                     }
