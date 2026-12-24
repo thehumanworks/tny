@@ -67,11 +67,23 @@ class Review:
 
         # Claim the new session's controlling terminal in a separate child
         # interpreter. No Python runs between fork and the first exec.
-        claim = (
-            "import os,sys,termios,fcntl; fd=int(sys.argv[1]); "
-            "fcntl.ioctl(fd,termios.TIOCSCTTY,0); os.close(fd); "
-            "os.execv(sys.argv[2],sys.argv[2:])"
-        )
+        # Darwin revokes the PTY on session leader exit. Check the line
+        # discipline in that leader *after* the viewer exits, before revoke.
+        claim = """
+import fcntl, os, signal, subprocess, sys, termios
+fd = int(sys.argv[1])
+fcntl.ioctl(fd, termios.TIOCSCTTY, 0)
+if sys.platform != "darwin":
+    os.close(fd)
+    os.execv(sys.argv[2], sys.argv[2:])
+before = termios.tcgetattr(fd)
+with subprocess.Popen(sys.argv[2:]) as viewer:
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, lambda signum, frame: viewer.send_signal(signum))
+    code = viewer.wait()
+    assert termios.tcgetattr(fd) == before
+    sys.exit(code)
+"""
         self.p = subprocess.Popen(
             [
                 sys.executable,
@@ -134,7 +146,8 @@ class Review:
         assert self.output.count(ENTER) == self.output.count(EXIT) == 1
         for code in (b"\x1b[?25h", b"\x1b[?7h"):
             assert code in self.output.split(EXIT)[-1]
-        assert termios.tcgetattr(self.slave) == self.before
+        if sys.platform != "darwin":  # checked in the session leader above
+            assert termios.tcgetattr(self.slave) == self.before
         return json.loads(response)
 
     def close(self):

@@ -195,10 +195,26 @@ end"""
         bad.write_text("return function() while true do end end")
         cli(root, env, "ask", *command, "--harness", bad, "health", status=1)
         assert "changed" in ask(root, env, *command, "health")["output"]
+        cli(root, env, "harness", "save", "doctor", *command)
+        cli(root, env, "harness", "save", "../escape", *command, status=1)
+        cli(root, env, "harness", "save", "doctor", "--harness", bad, status=1)
+        assert cli(root, env, "harness", "list").stdout.strip() == b"doctor"
+        other = root / "elsewhere"
+        other.mkdir()
+        named = ask(other, env, "--agent", "doctor", "health")
+        assert "changed" in named["output"]
+        cli(other, env, "ask", "--agent", "missing", "health", status=1)
         assert ask(root, env, *command, "fault")["output"] == "default again"
         assert ask(root, env, *command, "health")["output"] == "default again"
         assert len(seen) == 4
         assert "changed" not in str(ask(root, env, "unrelated session"))
+        with terminal(BIN, root, env) as t:
+            t.send("/harness load doctor\r")
+            t.expect("Controller installed")
+            t.send("/harness save global\r")
+            t.expect("Saved harness: global")
+        assert "changed" in ask(other, env, "health")["output"]
+        assert ask(root, env, *command, "health")["output"] == "default again"
     print(
         "ok  live controller install, parallel dependencies, resume, validation, fallback, isolation"
     )
@@ -310,8 +326,15 @@ def test_messages():
             req["messages"][0]["content"][0]["source"]["data"]
             == base64.b64encode(PNG).decode()
         )
+        assert "tny context ~" not in req["system"]
+        parts = req["messages"][-1]["content"]
+        assert parts[-2]["cache_control"] == {"type": "ephemeral"}
+        assert parts[-1]["text"].startswith("tny context ~")
+        assert "cache_control" not in parts[-1]
         tool = len(rounds) == 1
         if not tool:
+            assert rounds[0]["system"] == req["system"]
+            assert "tny context ~" not in json.dumps(req["messages"][:-1])
             block = req["messages"][-1]["content"][0]
             assert (
                 block["type"] == "tool_result" and block["content"] == "exit: 0\nclaude"

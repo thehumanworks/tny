@@ -4,8 +4,9 @@
 [0225 — Interactive CLI](0225-interactive-cli.md),
 [0226 — OpenRouter defaults](0226-openrouter.md),
 [0227 — Remote sign-in](0227-remote-sign-in.md),
-[0228 — Context budget](0228-context-budget.md) and
-[0229 — OpenAI prompt prefix](0229-openai-prompt-prefix.md) define the current architecture.
+[0228 — Context budget](0228-context-budget.md),
+[0229 — OpenAI prompt prefix](0229-openai-prompt-prefix.md) and
+[0230 — Steering](0230-steering.md) define the current architecture.
 Older paths and interfaces in these records refer to their historical revisions.
 
 Numbered, append-only. A new decision that changes an old one gets a new ADR

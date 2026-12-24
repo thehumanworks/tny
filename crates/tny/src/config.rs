@@ -17,7 +17,7 @@ use tny_kernel::store;
     args_override_self = true,
     version,
     about = "Tiny · a programmable terminal agent",
-    after_help = "tny login [NAME] [--new|--device|--no-browser]\ntny ask [--json] [PROMPT]\ntny goals add TEXT | every SECONDS TEXT | list | show ID | cancel ID | resume ID GUIDANCE\ntny goals serve [SOCKET] | run | api | memory | keep ID | forget ID | eval\ntny voice [--pcm] [--attach FILE]\ntny status | logout [--forget] | sessions | session ID | models\ntny harness show [--resume ID]\ntny rex [install]    Print the Rex extension or add it to init.lua\n\nIn Tiny   @ files   $ skills   / commands   ctrl-t agents   ctrl-r voice   ctrl-f fullscreen"
+    after_help = "tny login [NAME] [--new|--device|--no-browser]\ntny ask [--json] [PROMPT]\ntny goals add TEXT | every SECONDS TEXT | list | show ID | cancel ID | resume ID GUIDANCE\ntny goals serve [SOCKET] | run | api | memory | keep ID | forget ID | eval\ntny voice [--pcm] [--attach FILE]\ntny status | logout [--forget] | sessions | session ID | models\ntny harness show | list | save NAME [--resume ID | --harness FILE | --agent NAME]\nUse global as NAME to set the default for new sessions.\ntny rex [install]    Print the Rex extension or add it to init.lua\n\nIn Tiny   @ files   $ skills   / commands   ctrl-t agents   ctrl-r voice   ctrl-f fullscreen"
 )]
 pub struct Args {
     /// openai, anthropic or a compatible provider
@@ -29,6 +29,9 @@ pub struct Args {
     /// Validate and install a Lua controller for this session
     #[arg(long)]
     pub harness: Option<PathBuf>,
+    /// Start new sessions with a saved agent instead of the global harness
+    #[arg(long, conflicts_with_all = ["harness", "resume"])]
+    pub agent: Option<String>,
     #[arg(long,value_parser=["chat","responses","messages"])]
     pub wire_api: Option<String>,
     /// Set the model’s reasoning effort
@@ -128,6 +131,7 @@ pub struct Config {
     pub strong: tny_kernel::goals::Pins,
     pub home: PathBuf,
     pub root: PathBuf,
+    pub agent: Option<String>,
     pub cwd: PathBuf,
     pub provider: String,
     pub wire: Wire,
@@ -146,7 +150,7 @@ pub struct Config {
     pub remote: Option<String>,
     pub remote_cwd: Option<String>,
 }
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub enum Credentials {
     Key(String),
     Account(Registration),
@@ -253,6 +257,7 @@ impl Config {
             },
             home,
             root,
+            agent: args.agent.clone(),
             cwd,
             wire,
             base,

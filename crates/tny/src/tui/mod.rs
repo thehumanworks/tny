@@ -8,9 +8,9 @@ mod terminal;
 
 use crate::rex::State;
 use crate::{
-    agent::{self, Notice, Notify, Prompt},
+    agent::{self, Inputs, Notice, Notify, Prompt},
     assets::{Assets, FileIndex, Files},
-    config::{Args, Config},
+    config::{Args, Config, Credentials},
     control,
     input::{Input, Key, Mode},
     provider::{self, Model},
@@ -24,7 +24,7 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tny_kernel::journal::{Info, Media, Session};
 use tny_ui::*;
@@ -44,13 +44,16 @@ struct Worker {
     id: String,
     title: String,
     status: String,
+    waiting_since: Option<Instant>,
     editor: Editor,
     draft: Option<Editor>,
     media: Vec<Media>,
     attached: Option<String>,
     stop: Option<oneshot::Sender<()>>,
     confirm: Option<(String, oneshot::Sender<bool>)>,
-    pending: VecDeque<Prompt>,
+    waiting: Inputs,
+    // Set while the running turn accepts steering.
+    account: Option<Credentials>,
     unread: bool,
     failed: bool,
     backlog: VecDeque<String>,
@@ -76,13 +79,15 @@ impl Worker {
             id,
             title: format!("Agent {n}"),
             status: String::new(),
+            waiting_since: None,
             editor: Editor::default(),
             draft: None,
             media: vec![],
             attached: None,
             stop: None,
             confirm: None,
-            pending: VecDeque::new(),
+            waiting: Inputs::default(),
+            account: None,
             unread: false,
             failed: false,
             backlog: VecDeque::new(),
@@ -116,23 +121,42 @@ impl Worker {
         } else {
             "○ ready"
         };
-        let count = self.pending.len();
-        let queue = if count > 0 {
-            format!("  +{count} queued")
-        } else {
-            String::new()
-        };
-        format!("{status:<11}  {}{queue}", self.title)
+        let mut line = format!("{status:<11}  {}", self.title);
+        if let Some(waiting) = self.waiting() {
+            line.push_str(&format!("  +{waiting}"));
+        }
+        line
+    }
+
+    fn waiting(&self) -> Option<String> {
+        let (steering, queued) = self.waiting.lock().unwrap().counts();
+        let labels = [(steering, "steering"), (queued, "queued")]
+            .iter()
+            .filter(|(count, _)| *count > 0)
+            .map(|(count, label)| format!("{count} {label}"))
+            .collect::<Vec<_>>();
+        (!labels.is_empty()).then(|| labels.join(" · "))
     }
 
     fn busy(&self) -> bool {
         !self.status.is_empty()
     }
+    /// While a turn runs, a message steers it unless it asks to be queued or
+    /// needs a turn of its own.
+    fn wait(&self, prompt: Prompt, queue: bool) {
+        let mut waiting = self.waiting.lock().unwrap();
+        match &self.account {
+            Some(turn) if !queue && prompt.joins(turn) => waiting.steer(prompt),
+            _ => waiting.queue(prompt),
+        }
+    }
     fn stop(&mut self) {
         if let Some(tx) = self.stop.take() {
             let _ = tx.send(());
         }
-        self.pending.clear();
+        // The turn may run a little longer. What is sent now waits for the next.
+        self.account = None;
+        self.waiting.lock().unwrap().clear();
         self.confirm = None;
     }
 }
@@ -172,7 +196,6 @@ struct App {
     loading: bool,
     error: Option<String>,
     sessions: Vec<Info>,
-    frame: usize,
     alert: Option<String>,
     dirty: bool,
     exiting: bool,
@@ -181,17 +204,15 @@ struct App {
 }
 
 pub async fn start(cfg: Config, args: &Args) -> Result<()> {
-    let mut session = if args.resume.is_some() || args.harness.is_some() {
-        Some(control::open(&cfg, args.resume.as_deref())?)
+    let session = if args.resume.is_some() || args.harness.is_some() || args.agent.is_some() {
+        Some(control::open_with(
+            &cfg,
+            args.resume.as_deref(),
+            args.harness.as_deref(),
+        )?)
     } else {
         None
     };
-    if let Some(path) = &args.harness {
-        session
-            .as_mut()
-            .unwrap()
-            .install(&std::fs::read_to_string(path)?)?;
-    }
     let assets = Assets::scan(&cfg);
     let mut worker = Worker::new(cfg, session, 1);
     let (tx, mut rx) = mpsc::unbounded_channel();
@@ -223,7 +244,6 @@ pub async fn start(cfg: Config, args: &Args) -> Result<()> {
         loading: false,
         error: None,
         sessions: vec![],
-        frame: 0,
         alert: None,
         dirty: true,
         exiting: false,
@@ -242,6 +262,8 @@ pub async fn start(cfg: Config, args: &Args) -> Result<()> {
     let mut resize = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change())?;
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut hangup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
+    let mut streamed = false;
+    let mut elapsed = None;
     loop {
         if app.exiting && app.supervisor.is_none() && app.work.iter().all(|a| !a.busy()) {
             break;
@@ -262,20 +284,24 @@ pub async fn start(cfg: Config, args: &Args) -> Result<()> {
                 app.screen.dims=screen::size();app.dirty=true;
             }
             _=tick.tick()=>{
-                app.frame=app.frame.wrapping_add(1);
-                let a=&app.work[app.active];
-                if !app.screen.reading() && a.busy() && (app.frame.is_multiple_of(2) || !a.streaming.is_empty()){
-                    app.dirty=true;
-                }
+                let seconds = app.work[app.active].waiting_since.map(|t| t.elapsed().as_secs());
+                app.dirty |= !app.screen.reading() && (streamed || elapsed != seconds);
+                elapsed = seconds;
+                streamed = false;
             }
             Some(update)=rx.recv()=>{
                 let draw=!matches!(&update,Update::Worker(_,Event::Agent(Notice::Text(_))));
                 if let Err(e)=app.update(update).await{app.fail(e);}
+                streamed |= !draw;
                 app.dirty|=draw;
             }
             byte=app.input.byte(),if !app.exiting=>{
                 if let Some(c)=byte {
-                    let key=app.input.decode(c).await?;
+                    // Only the composer distinguishes raw Ctrl-J (LF) from Enter (CR).
+                    let key = match (c, app.input.decode(c).await?) {
+                        (b'\n', _) | (_, Key::Ctrl('j')) => Key::Newline,
+                        (_, key) => key,
+                    };
                     if let Key::Cursor(row) = key {
                         app.screen.position(row);
                         continue;
@@ -429,14 +455,8 @@ impl App {
     }
 
     fn start_job(&mut self, i: usize, prompt: Prompt) -> Result<()> {
-        if !self.work[i].busy() {
-            self.archive_card(i);
-        }
+        self.archive_card(i);
         let a = &mut self.work[i];
-        if a.busy() {
-            a.pending.push_back(prompt);
-            return Ok(());
-        }
         let mut session = if let Some(s) = a.session.take() {
             s
         } else {
@@ -448,6 +468,7 @@ impl App {
         a.id = session.id().into();
         let (cancel, rx) = oneshot::channel();
         a.stop = Some(cancel);
+        a.account = prompt.account();
         a.failed = false;
         a.status = "Starting".into();
         a.streaming = Stream::default();
@@ -458,15 +479,16 @@ impl App {
             prompt.columns = Some(self.screen.dims.0);
         }
         let cfg = a.cfg.clone();
+        let waiting = a.waiting.clone();
         let tx = self.tx.clone();
-        self.publish(i, State::Working, "Thinking");
+        self.publish(i, State::Working, "Starting");
         self.resume_record();
         tokio::spawn(async move {
             let sender = tx.clone();
             let on: Notify = Arc::new(move |event| {
                 let _ = sender.send(Update::Worker(key, Event::Agent(event)));
             });
-            let report = agent::turn(&cfg, &mut session, prompt, &on, async {
+            let report = agent::turn(&cfg, &mut session, prompt, &waiting, &on, async {
                 let _ = rx.await;
             })
             .await;
@@ -489,9 +511,23 @@ impl App {
             self.archive_card(i);
         }
         let a = &mut self.work[i];
+        if matches!(
+            notice,
+            Notice::Text(_)
+                | Notice::Message(_)
+                | Notice::Running(_)
+                | Notice::Confirm(..)
+                | Notice::Stats(_)
+        ) {
+            a.waiting_since = None;
+        }
         match notice {
             Notice::Text(s) => {
-                a.streaming.push(&s);
+                if a.status != "Writing" {
+                    a.status = "Writing".into();
+                    self.publish(i, State::Working, "Writing");
+                }
+                self.work[i].streaming.push(&s);
             }
             Notice::Message(s) => {
                 let w = self.screen.dims.0 - 1;
@@ -505,6 +541,7 @@ impl App {
             Notice::Image(image) => self.show_image(i, image),
             Notice::Info(s) => self.line(i, format!(" {AMBER}{}", clean(&s))),
             Notice::Thinking => {
+                a.waiting_since = Some(Instant::now());
                 a.status = "Thinking".into();
                 self.publish(i, State::Working, "Thinking");
             }
@@ -553,15 +590,23 @@ impl App {
     }
 }
 impl App {
+    /// Start the next turn with the oldest message that is still waiting.
+    fn start_waiting(&mut self, i: usize) -> Result<()> {
+        let next = self.work[i].waiting.lock().unwrap().start();
+        next.map_or(Ok(()), |prompt| self.start_job(i, prompt))
+    }
+
     fn deliver(&mut self, i: usize, event: Event) -> Result<()> {
         match event {
             Event::Agent(event) => self.report(i, event),
             Event::Finish(session, error) => {
                 let a = &mut self.work[i];
+                a.waiting_since = None;
                 a.session = Some(*session);
                 a.confirm = None;
                 a.status.clear();
                 a.stop = None;
+                a.account = None;
                 a.failed = error.is_some();
                 if let Some(e) = error {
                     a.reviews = review::Reviews::default();
@@ -570,9 +615,7 @@ impl App {
                 } else {
                     self.publish(i, State::Done, "Answer ready");
                 }
-                if let Some(p) = self.work[i].pending.pop_front() {
-                    self.start_job(i, p)?;
-                }
+                self.start_waiting(i)?;
             }
             Event::Shell(result) => {
                 let a = &mut self.work[i];
@@ -590,9 +633,7 @@ impl App {
                     Err(e) => self.line(i, format!(" {ROSE}{}", clean(&e.to_string()))),
                 }
                 self.publish(i, State::Idle, "Ready");
-                if let Some(p) = self.work[i].pending.pop_front() {
-                    self.start_job(i, p)?;
-                }
+                self.start_waiting(i)?;
             }
             Event::Pasted(media) => self.attach(i, media?)?,
             Event::Voice(epoch, event)
@@ -661,5 +702,30 @@ impl App {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    // The end of a stopped turn is too brief to hit reliably from a terminal.
+    #[test]
+    fn a_stopped_turn_takes_no_more_steering() {
+        let options = "tny --provider local --base-url http://localhost/v1 --model test";
+        let args = Args::parse_from(options.split(' '));
+        let cfg = Config::new(&args, std::env::temp_dir().join("tny-no-home")).unwrap();
+        let prompt = || Prompt::new(&cfg, "next".into(), vec![]);
+        let mut worker = Worker::new(cfg.clone(), None, 1);
+        let counts = |worker: &Worker| worker.waiting.lock().unwrap().counts();
+        worker.account = prompt().account();
+        worker.wait(prompt(), false);
+        worker.wait(prompt(), true);
+        assert_eq!(counts(&worker), (1, 1));
+        worker.stop();
+        assert_eq!(counts(&worker), (0, 0));
+        worker.wait(prompt(), false);
+        assert_eq!(counts(&worker), (0, 1));
     }
 }

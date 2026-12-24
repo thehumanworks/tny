@@ -5,7 +5,7 @@ BIN = $(CARGO_TARGET_DIR)/debug/tny
 UI = $(CARGO_TARGET_DIR)/debug/tny-ui
 
 .PHONY: all debug size install format lint test verify-dispatch test-ssh quality pre-commit hooks
-.PHONY: verify-panel verify-screen verify-verus test-ssh-pty test-rex test-intent test-media valgrind bench-composer
+.PHONY: verify-panel verify-screen verify-steer verify-verus test-ssh-pty test-rex test-intent test-media valgrind bench-composer
 .PHONY: ui-preflight ui-fast ui-host-prepare ui-host-check ui-emulators ui-cross ui-bench
 .PHONY: ui-package-check ui-release ui-release-resume ui-publish ui-publish-dry-run
 
@@ -109,6 +109,8 @@ verify-panel:
 	sh tests/formal/panel.sh
 verify-screen:
 	sh tests/formal/screen.sh
+verify-steer:
+	sh tests/formal/steer.sh
 verify-verus:
 	verus --crate-type lib crates/ui/src/card/navigation.rs
 
@@ -131,6 +133,7 @@ test: debug
 	python3 tests/kitty.py $(BIN)
 	python3 tests/workspace.py $(BIN)
 	python3 tests/streaming.py $(BIN)
+	python3 tests/steering.py $(BIN)
 test-ssh: debug
 	python3 tests/workspace.py $(BIN) --ssh
 	python3 tests/kitty.py $(BIN) --ssh
@@ -154,9 +157,10 @@ valgrind: debug
 	@set -eu; dir=$$(mktemp -d); trap 'cat "$$dir"/*.log 2>/dev/null || :; rm -rf "$$dir"' EXIT; \
 		export TNY_MEMCHECK="$(MEMCHECK) --log-file=$$dir/%p.log"; \
 		python3 tests/workspace.py $(BIN); \
-		python3 tests/streaming.py $(BIN)
+		python3 tests/streaming.py $(BIN); \
+		python3 tests/steering.py $(BIN)
 
-pre-commit: lint verify-dispatch verify-panel verify-screen test
+pre-commit: lint verify-dispatch verify-panel verify-screen verify-steer test
 quality: pre-commit test-ssh
 hooks:
 	@path=$$(git config --get core.hooksPath || true); \

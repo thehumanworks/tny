@@ -1,5 +1,5 @@
 use crate::{
-    config::{Config, Credentials, Wire},
+    config::{Config, Credentials},
     control::{self, ContextState},
     metrics::{Meter, Usage},
     provider::{Reply, Request, Uploads},
@@ -8,11 +8,12 @@ use anyhow::{Result, bail, ensure};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tny_kernel::{
     controller::{self, Decision, Event},
     journal::{self, Call, Media, Message, Session},
     terminal::Output,
+    waiting::Waiting,
 };
 use tokio::sync::oneshot;
 
@@ -29,6 +30,8 @@ pub enum Notice {
 }
 
 pub type Notify = Arc<dyn Fn(Notice) + Send + Sync>;
+/// Messages sent during a turn, shared with the task that runs it.
+pub type Inputs = Arc<Mutex<Waiting<Prompt>>>;
 
 pub struct Prompt {
     pub text: String,
@@ -47,6 +50,21 @@ impl Prompt {
             auth: cfg.credentials(),
         }
     }
+    pub fn account(&self) -> Option<Credentials> {
+        self.auth.as_ref().ok().cloned()
+    }
+    /// Steering is sent under the turn's account. Audio and video depend on
+    /// the endpoint or an upload and could fail work that is already underway.
+    pub fn joins(&self, turn: &Credentials) -> bool {
+        self.auth.as_ref().is_ok_and(|auth| auth == turn)
+            && self.media.iter().all(|m| m.mime.starts_with("image/"))
+    }
+}
+
+fn question(cfg: &Config, text: String) -> Result<String> {
+    let text = crate::assets::expand(cfg, text)?;
+    ensure!(text.len() <= 4 << 20, "prompt exceeds 4 MiB");
+    Ok(text)
 }
 
 #[derive(Serialize)]
@@ -65,6 +83,7 @@ struct Runner<'a> {
     session: &'a mut Session,
     meter: Meter,
     notify: &'a Notify,
+    waiting: &'a Inputs,
     uploads: Uploads,
     tools: Vec<Value>,
     context: ContextState,
@@ -74,6 +93,7 @@ pub async fn turn(
     cfg: &Config,
     session: &mut Session,
     prompt: Prompt,
+    waiting: &Inputs,
     notify: &Notify,
     stop: impl Future<Output = ()> + Send,
 ) -> Report {
@@ -82,6 +102,7 @@ pub async fn turn(
         cfg,
         session,
         notify,
+        waiting,
         meter: Meter::new(),
         uploads: Uploads::new(cfg),
         context,
@@ -159,19 +180,43 @@ impl Runner<'_> {
         })
     }
 
+    /// Record waiting steering just before a request that will carry it. Any
+    /// earlier and the controller could end the turn without an answer.
+    fn steer(&mut self) -> Result<()> {
+        let mut added = false;
+        loop {
+            // Release the lock before reading a skill or writing the journal.
+            let next = self.waiting.lock().unwrap().join();
+            let Some(prompt) = next else { break };
+            match question(self.cfg, prompt.text) {
+                Ok(text) => {
+                    self.session.message(Message::User {
+                        text,
+                        media: prompt.media,
+                    })?;
+                    added = true;
+                }
+                Err(e) => (self.notify)(Notice::Info(format!("steering not sent: {e:#}"))),
+            }
+        }
+        if added {
+            (self.notify)(Notice::Info("steering added to this turn".into()));
+        }
+        Ok(())
+    }
+
     async fn run(&mut self, prompt: Prompt) -> Result<String> {
         let cfg = self.cfg;
         let mut reply = Reply::default();
         let mut step = 0;
         let mut kind = "start";
         let mut outputs = Vec::new();
-        let question = crate::assets::expand(self.cfg, prompt.text)?;
+        let question = question(cfg, prompt.text)?;
         // A Lua controller can finish a turn entirely offline.
         let credentials = || prompt.auth.as_ref().map_err(|e| anyhow::anyhow!("{e:#}"));
         if self.session.source() == controller::DEFAULT {
             credentials()?;
         }
-        ensure!(question.len() <= 4 << 20, "prompt exceeds 4 MiB");
         self.session.message(Message::User {
             text: question.clone(),
             media: prompt.media,
@@ -191,11 +236,10 @@ impl Runner<'_> {
         } else {
             self.session.id()
         };
+        let session = format!("Session {session}");
         let policy = format!(
-            "{}\nSession {} · {place}\n{}{ui}\n{forms}\n{}",
+            "{}\nWorkspace: {place}\n{ui}\n{forms}\n{}",
             control::GUIDE,
-            session,
-            if append { "" } else { &width },
             &instructions[..instructions.floor_char_boundary(32768)]
         );
         loop {
@@ -235,21 +279,25 @@ impl Runner<'_> {
                     {
                         self.uploads.prepare(cfg, auth, media).await?;
                     }
+                    // A hosted video step answers only the message it came with.
+                    if !self.uploads.hosted() {
+                        self.steer()?;
+                    }
                     let hint = self.context.hint(self.session, cfg);
                     // Keep the replayed input append-only. Resizes, budget updates and
                     // controller decisions apply only to the current inference.
                     let (prefix, mut system, hint) = if append && !self.uploads.hosted() {
-                        (Some(policy.as_str()), format!("{width}{hint}"), "")
+                        (
+                            Some(policy.as_str()),
+                            format!("{session}\n{width}{hint}"),
+                            "",
+                        )
                     } else {
-                        (None, policy.clone(), hint.as_str())
+                        (None, format!("{policy}\n{session}\n{width}"), hint.as_str())
                     };
                     if !extra.is_empty() {
                         system.push('\n');
                         system.push_str(&extra);
-                    }
-                    if cfg.wire == Wire::Messages {
-                        system.push('\n');
-                        system.push_str(hint);
                     }
                     let history = self.session.history();
                     let req = Request {

@@ -294,36 +294,41 @@ try {
         const closed = once(pty, 'close')
         let screen = ''
         pty.stderr.on('data', chunk => { screen += chunk })
-        pty.stdin.write('/help\n/logi\ndefault\n')
+        let started = false
         let attempts = 0, signed = 0, picked = 0, abandoned, finished = false, resumed = false
         for await (const chunk of pty.stdout) {
             screen += chunk
+            // Wait for raw mode. Enter sends CR; LF is now Ctrl-J (newline).
+            if (!started && screen.includes('@ files')) {
+                started = true
+                pty.stdin.write('/help\r/logi\rdefault\r')
+            }
             // Do not send commands until sign-in has restored terminal echo.
             if ((screen.match(/Signed in with ChatGPT/g)?.length ?? 0) > signed) {
                 if (++signed === 1) {
                     expire()
                     expected = 'rotated-access'
-                    pty.stdin.write('/status\n/model\n')
+                    pty.stdin.write('/status\r/model\r')
                 } else if (signed === 2) {
                     expected = 'fixture-personal'
                     releaseTurn()
-                } else pty.stdin.write('/login default\n')
+                } else pty.stdin.write('/login default\r')
             }
             if (picked === 0 && screen.includes('Plan pick')) {
                 ++picked
-                pty.stdin.write('\n/effort high\ncheck\nqueued turn\n/login\n\n')
+                pty.stdin.write('\r/effort high\rcheck\r/queue queued turn\r/login\r\r')
             }
             if (!resumed && screen.split('answer?[2Jok').length === 3) {
                 resumed = true
-                pty.stdin.write('/sessions\n/new\n/resume last\n/model\n')
+                pty.stdin.write('/sessions\r/new\r/resume last\r/model\r')
             }
             if (picked === 1 && screen.includes('Second account pick')) {
                 ++picked
-                pty.stdin.write('\x15/login --device account-1\n')
+                pty.stdin.write('\x15/login --device account-1\r')
             }
             if (!finished && screen.includes('tny: ChatGPT denied workspace access')) {
                 finished = true
-                pty.stdin.end('/status\n/quit\n')
+                pty.stdin.end('/status\r/quit\r')
             }
             const link = screen.match(/http:.*\r?\n/g)?.[attempts]
             if (!link) continue
@@ -334,7 +339,7 @@ try {
                 // OpenAI can show a workspace denial without any callback.
                 abandoned = Object.fromEntries(new URL(link.trim()).searchParams)
                 assert.equal(abandoned.client_id, 'oaiapp_test')
-                pty.stdin.write('+\n')
+                pty.stdin.write('+\r')
             } else if (attempts === 5) {
                 fault = 'workspace'
                 await callback(link.trim(), false)

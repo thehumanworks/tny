@@ -77,7 +77,8 @@ async fn execute(
             text.push_str(&serde_json::to_string(&recent)?);
         }
         let prompt = Prompt::new(&cfg, text, vec![]);
-        let report = agent::turn(&cfg, &mut session, prompt, &notify, async {
+        let waiting = agent::Inputs::default();
+        let report = agent::turn(&cfg, &mut session, prompt, &waiting, &notify, async {
             loop {
                 if *stop.borrow() || job.cancelled().unwrap_or(true) {
                     break;
