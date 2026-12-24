@@ -37,6 +37,16 @@ The [tny-ui library and CLI](crates/ui/README.md) run independently. Try `nix ru
 
 Run `tny rex install && rex config reload` for Rex shortcuts and trusted resume. Tiny discovers skills and prompts in `.agents/skills` and `.agents/prompts` in your project and home directory. Type `/help` for more.
 
+## Tiny releases
+
+After the native and workspace checks pass on main, CI publishes the tested
+Linux x86-64, Linux ARM64 and macOS ARM64 archives with `SHA256SUMS` on
+[GitHub Releases](https://github.com/thehumanworks/tny/releases). Each first-parent
+commit after a change to `release.json` increments the patch number. For a
+new series, update that version, the workspace version and the lockfile together.
+Automatic patch tags include a version-only commit so source builds match the
+downloads. Re-run the failed release job to resume an interrupted upload.
+
 ```sh
 tny --remote dev@host --remote-cwd /work/app
 tny ask --json 'Run the smallest relevant test'
