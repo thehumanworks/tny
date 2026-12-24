@@ -5,7 +5,7 @@ BIN = $(CARGO_TARGET_DIR)/debug/tny
 UI = $(CARGO_TARGET_DIR)/debug/tny-ui
 
 .PHONY: all debug size install format lint test verify-dispatch test-ssh quality pre-commit hooks
-.PHONY: verify-panel verify-screen verify-verus test-ssh-pty test-rex test-intent test-media valgrind bench-composer
+.PHONY: verify-panel verify-screen verify-steer verify-verus test-ssh-pty test-rex test-intent test-media valgrind bench-composer
 .PHONY: ui-preflight ui-fast ui-host-prepare ui-host-check ui-emulators ui-cross ui-bench
 .PHONY: ui-package-check ui-release ui-release-resume ui-publish ui-publish-dry-run
 
@@ -95,19 +95,24 @@ lint:
 	cargo clippy --workspace --locked --all-targets -- -D warnings
 	ast-grep test --skip-snapshot-tests
 	ast-grep scan crates
-	ruff check tests nix
-	ruff format --check tests nix
+	ruff check tests nix .github/release-version.py
+	ruff format --check tests nix .github/release-version.py
 	ruff check integrations/handoff/tny-review
 	ruff format --check integrations/handoff/tny-review
-	shellcheck .githooks/pre-commit tests/formal/*.sh
-	actionlint
+	shellcheck .githooks/pre-commit tests/formal/*.sh .github/publish-tiny.sh
+	# The pinned actionlint predates GitHub's FIFO concurrency option.
+	grep -qx '      queue: max' .github/workflows/ci.yml
+	actionlint -ignore '^unexpected key "queue" for "concurrency" section\.'
 verify-dispatch:
 	sh tests/formal/dispatch.sh
+	sh tests/formal/goals.sh
 
 verify-panel:
 	sh tests/formal/panel.sh
 verify-screen:
 	sh tests/formal/screen.sh
+verify-steer:
+	sh tests/formal/steer.sh
 verify-verus:
 	verus --crate-type lib crates/ui/src/card/navigation.rs
 
@@ -126,10 +131,13 @@ test: debug
 	node tests/harness.mjs $(dir $(BIN))
 	node tests/signin.mjs $(dir $(BIN))
 	python3 tests/programmable.py $(BIN)
+	python3 -B tests/goals.py $(BIN)
 	python3 tests/kitty.py $(BIN)
 	python3 tests/workspace.py $(BIN)
 	python3 tests/streaming.py $(BIN)
+	python3 tests/steering.py $(BIN)
 test-ssh: debug
+	python3 -B tests/goals.py $(BIN) --ssh
 	python3 tests/workspace.py $(BIN) --ssh
 	python3 tests/kitty.py $(BIN) --ssh
 # This exercises the whole TUI through ssh -tt. It requires sshd to be able
@@ -152,9 +160,10 @@ valgrind: debug
 	@set -eu; dir=$$(mktemp -d); trap 'cat "$$dir"/*.log 2>/dev/null || :; rm -rf "$$dir"' EXIT; \
 		export TNY_MEMCHECK="$(MEMCHECK) --log-file=$$dir/%p.log"; \
 		python3 tests/workspace.py $(BIN); \
-		python3 tests/streaming.py $(BIN)
+		python3 tests/streaming.py $(BIN); \
+		python3 tests/steering.py $(BIN)
 
-pre-commit: lint verify-dispatch verify-panel verify-screen test
+pre-commit: lint verify-dispatch verify-panel verify-screen verify-steer test
 quality: pre-commit test-ssh
 hooks:
 	@path=$$(git config --get core.hooksPath || true); \

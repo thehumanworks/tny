@@ -525,6 +525,12 @@ pub struct Registration {
     path: PathBuf,
     client: String,
 }
+// Tokens refresh in place. The saved account and its client identify it.
+impl PartialEq for Registration {
+    fn eq(&self, other: &Self) -> bool {
+        self.path == other.path && self.client == other.client
+    }
+}
 impl Registration {
     pub async fn token(&self) -> Result<String> {
         let _lock = self.auth.lock().await?;

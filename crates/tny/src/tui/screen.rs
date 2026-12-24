@@ -647,18 +647,20 @@ impl App {
             }
             .into();
         } else if agent.busy() && e.menu.kind != Kind::Agent {
-            let spinner = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"][self.frame % 10];
-            if budget > 0 {
-                rows.push(format!(
-                    " {MINT}{spinner} {SOFT}{}{CLEAR}",
-                    clip(&agent.status, w - 4)
-                ));
+            if budget > 0 && agent.streaming.is_empty() {
+                let status = match agent.waiting_since {
+                    Some(t) => format!("Waiting for model · {}s", t.elapsed().as_secs()),
+                    None => agent.status.clone(),
+                };
+                rows.push(format!(" {SOFT}{}{CLEAR}", clip(&status, w - 2)));
             }
             if footer.is_empty() {
                 footer = if showing && w < 54 {
                     "tap · ctrl-g card · ctrl-c stop"
                 } else if showing {
                     "tap to draft · ctrl-g card · ctrl-c interrupt"
+                } else if agent.account.is_some() {
+                    "enter steer · ctrl-c interrupt · ctrl-t agents · /queue for later"
                 } else {
                     "ctrl-c interrupt · ctrl-t agents · /spawn in parallel"
                 }
@@ -760,13 +762,16 @@ impl App {
         let review = e
             .review
             .filter(|_| agent.confirm.is_none() && e.menu.kind == Kind::None);
-        let queued = (!agent.pending.is_empty()
-            && e.text.is_empty()
-            && !card.focused()
-            && agent.confirm.is_none()
-            && e.menu.kind == Kind::None)
-            .then_some("queued · ctrl-c stops and clears queue");
-        let style = if self.alert.is_some() || review.is_some() || queued.is_some() {
+        let waiting = agent
+            .waiting()
+            .filter(|_| {
+                e.text.is_empty()
+                    && !card.focused()
+                    && agent.confirm.is_none()
+                    && e.menu.kind == Kind::None
+            })
+            .map(|label| format!("{label} · ctrl-c stops and clears"));
+        let style = if self.alert.is_some() || review.is_some() || waiting.is_some() {
             AMBER
         } else {
             SOFT
@@ -775,7 +780,7 @@ impl App {
             .alert
             .as_deref()
             .or(review)
-            .or(queued)
+            .or(waiting.as_deref())
             .unwrap_or(&footer);
         rows.push(format!(" {style}{}{CLEAR}", clip(footer, w - 2)));
         self.screen.draw(rows, cursor, dx, agent.key, hits)

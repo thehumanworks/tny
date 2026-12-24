@@ -93,11 +93,16 @@ def test_live(full):
             BIN, root, env, *(["--fullscreen"] if full else []), cols=90, rows=26
         ) as t,
     ):
-        t.send("stream a long message\r")
-        t.expect("ctrl-c interrupt")
+        t.send("stream\na long\x1b[106;5umessage")
+        t.expect_all("stream", "a long", "message", "@ files")
+        assert not reply.requests
+        t.send("\r")
+        t.expect_all("ctrl-c interrupt", "Waiting for model")
         reply.rows(0, 14)
         reply.data.put("in progr")
         view = t.expect("in progr")
+        assert "Waiting for model" not in view and "Thinking" not in view, view
+        assert reply.requests[0]["input"][0]["content"] == "stream\na long\nmessage"
         assert "result-000" in view and "result-013\nin progr" in view, view
         lines(t, 14)
         reply.data.put("ess\n")
@@ -580,7 +585,7 @@ def test_live_invalidation():
         reply.data.put("~~~\nFinal text\n")
         reply.data.put(None)
         view = t.expect("Final text")
-        assert "queued" not in view and "> keep" in view and len(reply.requests) == 1
+        assert "steering" not in view and "> keep" in view and len(reply.requests) == 1
         assert not (root / "forbidden").exists()
     print("ok  changed reply clears selection and cannot redirect Enter into send")
 
@@ -596,7 +601,7 @@ def test_live_send():
         t.expect("> !touch from-card")
         assert len(reply.requests) == 1
         t.send("\r")
-        t.expect("queued")
+        t.expect("1 steering")
         assert len(reply.requests) == 1
         # Finish the original response and replace the payload after submission.
         replacement = {"id": "form", "choices": [dict(option, reply="Changed")]}
@@ -613,7 +618,7 @@ def test_live_send():
             -1
         ] == "!touch from-card", messages
         assert not (root / "from-card").exists()
-    print("ok  an explicit mid-stream send queues the exact literal reply once")
+    print("ok  an explicit mid-stream send delivers the exact literal reply once")
 
 
 def test_card_order():

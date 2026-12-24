@@ -257,7 +257,10 @@ impl App {
                     ) {
                         self.picker(&value);
                         return Ok(());
-                    } else if matches!(value.as_str(), "/rename" | "/attach" | "/spawn" | "/send") {
+                    } else if matches!(
+                        value.as_str(),
+                        "/rename" | "/attach" | "/spawn" | "/queue" | "/send" | "/goal"
+                    ) {
                         self.editor().set(format!("{value} "));
                         return Ok(());
                     } else {
@@ -300,6 +303,17 @@ impl App {
             return Ok(());
         }
         let literal = e.literal;
+        if literal
+            && let Some(prefix) = e.pasted_goal.take()
+            && (text == prefix
+                || (prefix.starts_with("/goals resume ")
+                    && text.starts_with(&format!("{prefix} "))))
+        {
+            e.literal = false;
+            self.screen
+                .print(" Press Enter again to run this goal command or Ctrl-C to discard");
+            return Ok(());
+        }
         if self.current().draft.is_some() {
             self.restore_draft();
             self.refresh();
@@ -330,12 +344,12 @@ impl App {
             if text.is_empty() && self.current().media.is_empty() {
                 return Ok(());
             }
-            self.send(text)?;
+            self.send(text, false)?;
         }
         Ok(())
     }
 
-    fn send(&mut self, mut text: String) -> Result<()> {
+    fn send(&mut self, mut text: String, queue: bool) -> Result<()> {
         let i = self.active;
         self.archive_card(i);
         self.line(i, format!("\n{MINT}> {}{CLEAR}", clean(&text)));
@@ -347,7 +361,11 @@ impl App {
             ));
         }
         let prompt = Prompt::new(&a.cfg, text, std::mem::take(&mut a.media));
-        self.start_job(i, prompt)
+        if !a.busy() {
+            return self.start_job(i, prompt);
+        }
+        a.wait(prompt, queue);
+        Ok(())
     }
 
     fn shell(&mut self, cmd: &str) -> Result<()> {
@@ -445,6 +463,10 @@ impl App {
 
     async fn change_workspace(&mut self, args: &str) -> Result<()> {
         ensure!(
+            self.supervisor.is_none(),
+            "use /goals stop before switching workspace"
+        );
+        ensure!(
             self.work.iter().all(|a| !a.busy()),
             "stop running jobs before switching"
         );
@@ -486,10 +508,11 @@ impl App {
         let i = self.active;
         match cmd {
             "/quit" => self.quit(),
+            "/goal" | "/goals" => self.goals(cmd, args)?,
             "/fullscreen" => self.fullscreen(),
             "/help" => {
                 self.screen.print(format!(
-                    " {LILAC}Tiny  {SOFT}enter runs the selection · tab fills it"
+                    " {LILAC}Tiny  {SOFT}enter runs the selection · ctrl-j newline · tab fills it"
                 ));
                 for &(name, help) in COMMANDS {
                     self.screen.print(format!(" {SKY}{name:<11} {SOFT}{help}"));
@@ -516,10 +539,12 @@ impl App {
             "/model" => {
                 ensure!(!args.contains(char::is_whitespace), "use one model id");
                 self.current().cfg.model = args.into();
+                self.current().cfg.pins.model = Some(args.into());
                 if let Some(e) = &self.cfg().effort
                     && !efforts(self.cfg(), &self.models).contains(&e.as_str())
                 {
                     self.current().cfg.effort = None;
+                    self.current().cfg.pins.effort = None;
                 }
                 self.label();
                 self.resume_record();
@@ -530,6 +555,7 @@ impl App {
                     "choose a listed /effort level"
                 );
                 self.current().cfg.effort = (args != "default").then(|| args.to_string());
+                self.current().cfg.pins.effort = Some(args.to_string());
                 self.label();
                 self.resume_record();
             }
@@ -554,6 +580,13 @@ impl App {
                     n + 1,
                     single(args)
                 ));
+            }
+            "/queue" => {
+                ensure!(
+                    !args.is_empty() || !self.current().media.is_empty(),
+                    "add a message to queue"
+                );
+                self.send(args.into(), true)?;
             }
             "/new" => {
                 if self.current().busy() {
@@ -598,7 +631,7 @@ impl App {
                 }
                 let info = list
                     .iter()
-                    .find(|s| s.id == args || args == "last")
+                    .find(|s| s.id == args || (args == "last" && s.goal.is_none()))
                     .context("unknown session")?;
                 if let Some(idx) = self.work.iter().position(|w| w.id == info.id) {
                     self.switch(idx)?;
@@ -645,28 +678,45 @@ impl App {
             "/attach" => self.attach(i, media::read(Path::new(args.trim_matches(['\'', '"'])))?)?,
             "/view" => self.focus_card()?,
             "/voice" => self.voice()?,
-            "/harness" if args.is_empty() || args == "show" => {
-                let src = self.work[i]
-                    .session
-                    .as_ref()
-                    .map_or(tny_kernel::controller::DEFAULT, |s| s.source());
-                self.screen.print(clean(src));
-            }
+            "/harness" if args == "list" => self.screen.print(control::agents(self.cfg())?),
             "/harness" | "/rollback" => {
                 ensure!(
                     !self.current().busy(),
-                    "wait for the current turn before editing the harness"
+                    "wait for the current turn before accessing the harness"
                 );
+                if cmd == "/harness"
+                    && (args.is_empty() || args == "show" || args.starts_with("save "))
+                {
+                    let source = match &self.work[i].session {
+                        Some(s) => s.source().to_owned(),
+                        None => control::initial(self.cfg(), None)?
+                            .unwrap_or_else(|| tny_kernel::controller::DEFAULT.into()),
+                    };
+                    if let Some(name) = args.strip_prefix("save ") {
+                        control::save(self.cfg(), name, &source)?;
+                        self.screen.print(format!(" {MINT}✓ Saved harness: {name}"));
+                    } else {
+                        self.screen.print(clean(&source));
+                    }
+                    return Ok(());
+                }
+                let source = if cmd == "/rollback" {
+                    None
+                } else if args == "reset" {
+                    Some(tny_kernel::controller::DEFAULT.to_owned())
+                } else if let Some(name) = args.strip_prefix("load ") {
+                    Some(control::load(self.cfg(), name)?)
+                } else {
+                    Some(std::fs::read_to_string(args)?)
+                };
                 if self.current().session.is_none() {
                     self.current().session = Some(control::open(self.cfg(), None)?);
                 }
                 let s = self.current().session.as_mut().unwrap();
-                if cmd == "/rollback" {
-                    s.rollback()?;
-                } else if args == "reset" {
-                    s.install(tny_kernel::controller::DEFAULT)?;
+                if let Some(source) = source {
+                    s.install(&source)?;
                 } else {
-                    s.install(&std::fs::read_to_string(args)?)?;
+                    s.rollback()?;
                 }
                 self.screen.print(format!(" {MINT}✓ Controller installed"));
             }

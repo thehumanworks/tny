@@ -13,6 +13,12 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/effort", "choose reasoning effort"),
     ("/agents", "switch between agents"),
     ("/spawn", "work on another task in parallel"),
+    ("/goal", "queue an outcome for Tiny"),
+    (
+        "/goals",
+        "list goals · start, stop, every, show, cancel, resume, memory, eval",
+    ),
+    ("/queue", "send a message after the current turn"),
     ("/new", "start a clean conversation"),
     ("/resume", "continue a saved chat"),
     ("/recall", "quote a previous chat"),
@@ -29,7 +35,10 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/view", "interact with the last card"),
     ("/inbox", "read messages from peers"),
     ("/send", "send a message to another session"),
-    ("/harness", "inspect or load a Lua controller"),
+    (
+        "/harness",
+        "show · FILE · save NAME/global · list · load NAME · reset",
+    ),
     ("/rollback", "restore the previous controller"),
     ("/login", "continue with ChatGPT"),
     ("/logout", "disconnect this ChatGPT account"),
@@ -89,6 +98,7 @@ pub struct Editor {
     pub text: String,
     pub at: usize,
     pub literal: bool,
+    pub pasted_goal: Option<String>,
     pub form: Option<Form>,
     pub menu: Menu,
     pub queued: Option<bool>,
@@ -101,6 +111,7 @@ pub struct Editor {
 
 impl Editor {
     pub fn set(&mut self, text: impl Into<String>) {
+        self.pasted_goal = None;
         self.browsing = None;
         self.review = None;
         self.card_reply = None;

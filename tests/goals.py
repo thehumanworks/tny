@@ -1,0 +1,360 @@
+"""Goals across the real CLI, terminal, supervisor and v1 socket."""
+
+import fcntl
+import json
+import pathlib
+import subprocess
+import sys
+import tempfile
+import time
+
+from loopback_ssh import loopback
+from programmable import BIN, answer, ask, call, cli, service
+from terminal import terminal
+
+sys.path.insert(
+    0, str(pathlib.Path(__file__).resolve().parents[1] / "integrations" / "goals")
+)
+from tiny import Tiny
+
+
+def goals(root, env, *args):
+    return json.loads(cli(root, env, "goals", "--json", *args).stdout)
+
+
+def test_delegation():
+    requests = []
+    replies = [
+        '{"steps":[{"task":"write greeting"},{"task":"inspect it","deep":true}]}',
+        ("echo Hello > greeting",),
+        '{"status":"complete","report":"created greeting"}',
+        '{"status":"complete","report":"read greeting"}',
+        '{"verdict":"repair","evidence":"include punctuation"}',
+        ("echo 'Hello!' > greeting",),
+        '{"status":"complete","report":"corrected punctuation"}',
+        ("cat greeting",),
+        '{"verdict":"pass","evidence":"verified greeting","idea":"localize","memory":{"key":"greeting","text":"Use formal greetings"}}',
+    ]
+
+    def fixture(h):
+        req = h.body()
+        requests.append(req)
+        assert [tool["name"] for tool in req["tools"]] == ["terminal"]
+        if len(requests) == 1:
+            answer(h, "foreground")
+            return
+        reply = replies.pop(0)
+        if isinstance(reply, tuple):
+            call(h, reply[0])
+        else:
+            answer(h, reply)
+
+    with service(fixture) as (root, env):
+        env.update(
+            OPENAI_MODEL="fast",
+            OPENAI_STRONG_MODEL="strong",
+            OPENAI_STRONG_EFFORT="high",
+        )
+        instructions = "Stable project instructions.\n" * 200
+        (root / "AGENTS.md").write_text(instructions)
+        foreground = ask(root, env, "normal session")
+        goal = goals(root, env, "add", "write a formal greeting")
+        assert goal["phase"] == "queued"
+        assert not goals(root.parent, env, "list")["goals"]
+        cli(root, env, "goals", "run", "--agent", "missing", status=1)
+        cli(root, env, "goals", "run", "--goal-activity")
+        assert "normal session" in json.dumps(requests[1])
+        assert "Hello!" in json.dumps(requests[-1])
+        result = goals(root, env, "show", goal["id"])
+        assert result["phase"] == "done" and result["repairs"] == 1
+        assert result["idea"] == "localize"
+        assert (root / "greeting").read_text() == "Hello!\n"
+        assert len({run["session"] for run in result["runs"]}) == 6
+        prefix = requests[1]["instructions"]
+        assert instructions.strip() in prefix
+        assert all(req["instructions"] == prefix for req in requests[1:])
+        shared = requests[1]["input"][0]["content"].split("</tny-context>")[0]
+        assert "write a formal greeting" in shared
+        assert all(
+            req["input"][0]["content"].startswith(shared) for req in requests[1:]
+        )
+        for run, index in zip(result["runs"], [1, 2, 4, 5, 6, 8], strict=True):
+            assert run["session"] in json.dumps(requests[index]["input"])
+            assert run["session"] not in prefix
+        assert [r["model"] for r in requests] == ["fast"] * 4 + ["strong"] * 6
+        assert all(r["reasoning"]["effort"] == "high" for r in requests[4:])
+        assert "created greeting" in json.dumps(requests[4])
+        assert "include punctuation" in json.dumps(requests[6])
+        assert not replies
+        assert goals(root, env, "eval")["reviews"] == 2
+        assert (
+            json.loads(cli(root, env, "session", "last").stdout)["session_id"]
+            == foreground["session_id"]
+        )
+        memory = goals(root, env, "memory")
+        assert not memory["saved"]
+        candidate = memory["pending"][0]["id"]
+        goals(root, env, "keep", candidate)
+        assert goals(root, env, "memory")["saved"][0]["goal"] == goal["id"]
+        goals(root, env, "forget", candidate)
+        assert goals(root, env, "memory") == {"pending": [], "saved": []}
+        for flag in [["--ephemeral"], ["--permission-mode", "ask"]]:
+            cli(root, env, *flag, "goals", "add", "forbidden", status=1)
+        lines = (
+            b'bad\n{"v":3,"command":{"op":"list"}}\n{"v":1,"command":{"op":"list"}}\n'
+        )
+        errors = cli(root, env, "goals", "api", data=lines).stdout.splitlines()
+        assert ["error" in json.loads(line) for line in errors] == [True, True, False]
+        lines = b'{"v":1,"command":{"op":"add","text":"no"}}\n{"v":1,"command":{"op":"list"}}\n'
+        replies = cli(root, env, "goals", "api", "--permission-mode", "ask", data=lines)
+        assert [
+            "error" in json.loads(line) for line in replies.stdout.splitlines()
+        ] == [True, False]
+    print("ok  delegation, repair, routing, scoped memory and protocol errors")
+
+
+def until(f):
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        if f():
+            return
+        time.sleep(0.03)
+    raise AssertionError("goal did not reach expected state")
+
+
+def test_interrupted_worker():
+    requests = []
+
+    def fixture(h):
+        requests.append(h.body())
+        if len(requests) == 1:
+            answer(h, '{"steps":[{"task":"record one delivery"}]}')
+        elif len(requests) == 2:
+            call(h, "echo delivered >> deliveries && sleep 2 && touch finished")
+        else:
+            answer(h, "unexpected replay")
+
+    with service(fixture) as (root, env):
+        goal = goals(root, env, "add", "Deliver once")
+        with subprocess.Popen(
+            [BIN, "goals", "run"], env=env, cwd=root, stdout=subprocess.DEVNULL
+        ) as supervisor:
+            try:
+                until((root / "deliveries").exists)
+                assert not (root / "finished").exists()
+            finally:
+                supervisor.kill()
+        second = goals(root, env, "add", "wait for reconciliation")
+        cli(root, env, "goals", "run")
+        assert goals(root, env, "list")["reconcile"] == goal["id"]
+        assert goals(root, env, "show", second["id"])["phase"] == "queued"
+        recovered = goals(root, env, "show", goal["id"])
+        assert recovered["phase"] == "blocked" and "unknown" in recovered["update"]
+        until((root / "finished").exists)
+        assert len(requests) == 2
+        assert (root / "deliveries").read_text() == "delivered\n"
+        goals(root, env, "cancel", goal["id"])
+        assert goals(root, env, "list")["reconcile"] is None
+    print("ok  killing a supervisor after a terminal effect blocks replay on restart")
+
+
+def test_unknown_remote():
+    requests = []
+
+    def fixture(h):
+        requests.append(h.body())
+        if len(requests) == 1:
+            answer(h, '{"steps":[{"task":"deliver"}]}')
+        else:
+            # OpenSSH reserves this status for an unknown remote outcome.
+            call(h, "echo delivered >> receipt; exit 255")
+
+    with service(fixture) as (root, env), loopback(env) as (client, target):
+
+        def remote(*args):
+            return goals(root, client, "--remote", target, "--remote-cwd", root, *args)
+
+        first = remote("add", "Deliver once")
+        second = remote("add", "Wait for reconciliation")
+        cli(root, client, "goals", "run", "--remote", target, "--remote-cwd", root)
+        assert remote("list")["reconcile"] == first["id"]
+        assert remote("show", first["id"])["phase"] == "blocked"
+        assert remote("show", second["id"])["phase"] == "queued"
+        assert len(requests) == 2 and (root / "receipt").read_text() == "delivered\n"
+        remote("cancel", first["id"])
+        assert remote("list")["reconcile"] is None
+    print("ok  unknown SSH outcome pauses the whole queue with a live supervisor")
+
+
+def test_effort():
+    requests = []
+
+    def fixture(h):
+        request = h.body()
+        requests.append(request)
+        content = json.dumps(request["input"])
+        if "Plan the requested" in content:
+            answer(h, '{"steps":[{"task":"report","deep":true}]}')
+        elif "Independently check" in content:
+            answer(h, '{"verdict":"pass","evidence":"checked"}')
+        else:
+            answer(h, '{"status":"complete","report":"ready"}')
+
+    with service(fixture, openai=True) as (root, env):
+        goals(root, env, "add", "legacy", "--model", "gpt-4.1")
+        cli(root, env, "goals", "run")
+        assert len(requests) == 3
+        assert all("reasoning" not in req for req in requests)
+        requests.clear()
+        intent = "release checklist " * 600
+        goals(root, env, "add", intent)
+        cli(root, env, "goals", "run")
+        assert len(requests) == 3
+        prefix = requests[0]["input"][:2]
+        assert prefix[0]["role"] == "developer"
+        shared = prefix[1]["content"].split("</tny-context>")[0]
+        assert intent in shared
+        for req in requests[1:]:
+            assert req["input"][0] == prefix[0]
+            assert req["input"][1]["content"].startswith(shared)
+            assert req["reasoning"]["effort"] == "high"
+        requests.clear()
+        env["OPENAI_EFFORT"] = "xhigh"
+        goals(root, env, "add", "deep work")
+        cli(root, env, "goals", "run")
+        assert len(requests) == 3
+        assert all(req["reasoning"]["effort"] == "xhigh" for req in requests)
+        with terminal(BIN, root, env, cols=110) as t:
+            t.expect_all("done", "deep work", "checked")
+        with terminal(BIN, root, env, cols=110) as t:
+            t.send("new draft")
+            assert "deep work" not in t.expect("new draft")
+    print("ok  model-aware effort and stable developer and goal prefixes")
+
+
+def test_service():
+    def fixture(h):
+        req = h.body()
+        assert req["model"] == "pinned" and req["reasoning"]["effort"] == "low"
+        content = json.dumps(req["input"])
+        if "Plan the requested" in content:
+            answer(h, '{"steps":[{"task":"report"}]}')
+        elif "Independently check" in content:
+            answer(h, '{"verdict":"pass","evidence":"check complete"}')
+        else:
+            answer(h, '{"status":"complete","report":"ready"}')
+
+    with (
+        service(fixture) as (root, env),
+        tempfile.TemporaryDirectory(dir="/tmp") as sockets,
+    ):
+        path = pathlib.Path(sockets) / "tiny.sock"
+        client = Tiny(path)
+        with subprocess.Popen(
+            [BIN, "goals", "serve", path], env=env, cwd=root, stdout=subprocess.DEVNULL
+        ) as server:
+            try:
+                until(path.exists)
+                assert path.stat().st_mode & 0o077 == 0
+                cli(root, env, "goals", "run", status=1)
+                options = {
+                    "id": "daily",
+                    "every": 3600,
+                    "model": "pinned",
+                    "effort": "low",
+                }
+                for _ in range(2):
+                    client.add("check periodically", **options)
+                assert len(client.list()["goals"]) == 1
+                until(lambda: client.show("daily")["phase"] == "sleeping")
+                assert client.show("daily")["cycle"] == 1
+                assert client.cancel("daily")["phase"] == "cancelled"
+            finally:
+                server.terminate()
+                assert server.wait(timeout=10) == 0
+        assert not path.exists()
+    print("ok  socket SDK, ownership, recurring goals and pinned routes")
+
+
+def test_previous_cycle():
+    replies = iter(
+        [
+            '{"steps":[{"task":"report"}]}',
+            '{"status":"complete","report":"ready"}',
+            '{"verdict":"pass","evidence":"release checked"}',
+            "invalid plan",
+        ]
+    )
+
+    def fixture(h):
+        h.body()
+        answer(h, next(replies))
+
+    with service(fixture) as (root, env):
+        goals(root, env, "every", "3600", "review releases")
+        cli(root, env, "goals", "run")
+        # Advance the schedule without waiting for the next hour.
+        path = next(root.glob(".tny/workspaces/*/goals-v1/ledger.json"))
+        board = json.loads(path.read_text())
+        board["goals"][0]["due"] = 0
+        path.write_text(json.dumps(board))
+        cli(root, env, "goals", "run")
+        with terminal(BIN, root, env, cols=110) as t:
+            t.expect_all("invalid plan", "Previous cycle 1", "release checked")
+        with terminal(BIN, root, env, cols=110) as t:
+            assert "release checked" not in t.expect("invalid plan")
+    print("ok  previous completion survives the next cycle and is shown once")
+
+
+def test_tui():
+    def fixture(h):
+        h.body()
+        answer(h, "no structured plan")
+
+    with service(fixture) as (root, env), terminal(BIN, root, env, cols=110) as t:
+        t.send("/goal verify docs\r")
+        t.expect("queued")
+        t.send("/goals start\r")
+        t.expect("Supervising workspace")
+        t.send("draft stays here")
+        t.expect_all("blocked", "invalid plan", "draft stays here")
+        t.send("\x03/goals stop\r")
+        t.expect("Goal supervisor stopped")
+    print("ok  proactive terminal notice preserves an unsent draft")
+
+
+def test_tui_reopen():
+    def fixture(h):
+        h.body()
+        answer(h, "invalid plan")
+
+    with service(fixture) as (root, env):
+        goal = goals(root, env, "add", "check outstanding question")
+        cli(root, env, "goals", "run")
+        lock = next(root.glob(".tny/workspaces/*/goals-v1/edit.lock"))
+        with terminal(BIN, root, env, cols=110) as t:
+            t.expect_all("blocked", "invalid plan")
+            t.send(f"/goals cancel \x1b[200~{goal['id']}\x1b[201~\r")
+            t.expect("Press Enter again")
+            with lock.open() as file:
+                fcntl.flock(file, fcntl.LOCK_EX)
+                t.send("\rstill typing")
+                t.expect("still typing")
+            t.expect_all("cancelled", "still typing")
+        assert goals(root, env, "show", goal["id"])["phase"] == "cancelled"
+    print(
+        "ok  offline question, pasted goal ID and responsive edits during lock contention"
+    )
+
+
+if __name__ == "__main__":
+    if "--ssh" in sys.argv:
+        test_unknown_remote()
+        sys.exit(0)
+    test_delegation()
+    test_interrupted_worker()
+    test_effort()
+    test_service()
+    test_previous_cycle()
+    test_tui()
+    test_tui_reopen()

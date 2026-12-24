@@ -78,6 +78,8 @@ enum Record {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Info {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<String>,
     pub id: String,
     pub workspace: String,
     pub title: String,
@@ -283,6 +285,7 @@ impl Session {
         let dir = root.join("runs").join(store::name(id)?);
         let mut state = State::default();
         let mut info = Info {
+            goal: None,
             id: id.into(),
             workspace: workspace.into(),
             title: String::new(),
@@ -394,6 +397,11 @@ impl Session {
         }
         Ok(())
     }
+    pub fn assign(&mut self, goal: &str, title: &str) -> Result<()> {
+        ensure!(self.state.turns == 0, "expected a new worker session");
+        self.info.goal = Some(goal.to_owned());
+        self.rename(title)
+    }
     pub fn turns(&self) -> usize {
         self.state.turns
     }
@@ -492,6 +500,7 @@ impl Session {
         let keep = self.select(indexes)?;
         let id = id()?;
         let mut child = Session::open(root, &self.info.workspace, &id, false)?;
+        child.info.goal.clone_from(&self.info.goal);
         child.message(Message::User {
             text: note,
             media: vec![],
@@ -524,6 +533,20 @@ impl Session {
 mod tests {
     use super::*;
     use std::fs::OpenOptions;
+
+    #[test]
+    fn fork_inherits_goal_before_first_publication() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("tny-test-{}", id()?));
+        let mut worker = Session::open(&root, "here", "worker", false)?;
+        worker.assign("release", "check tag")?;
+        let child = worker.fork(&root, "check version".into(), &[])?;
+        let sessions = list(&root, "here")?;
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].id, child);
+        assert_eq!(sessions[0].goal.as_deref(), Some("release"));
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
 
     #[test]
     fn single_writer_recovers_torn_tail_without_replaying_tools() -> Result<()> {
