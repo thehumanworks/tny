@@ -78,6 +78,8 @@ enum Record {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Info {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<String>,
     pub id: String,
     pub workspace: String,
     pub title: String,
@@ -283,6 +285,7 @@ impl Session {
         let dir = root.join("runs").join(store::name(id)?);
         let mut state = State::default();
         let mut info = Info {
+            goal: None,
             id: id.into(),
             workspace: workspace.into(),
             title: String::new(),
@@ -393,6 +396,11 @@ impl Session {
             )?;
         }
         Ok(())
+    }
+    pub fn assign(&mut self, goal: &str, title: &str) -> Result<()> {
+        ensure!(self.state.turns == 0, "expected a new worker session");
+        self.info.goal = Some(goal.to_owned());
+        self.rename(title)
     }
     pub fn turns(&self) -> usize {
         self.state.turns

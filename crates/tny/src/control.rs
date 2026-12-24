@@ -37,7 +37,7 @@ pub fn open(cfg: &Config, resume: Option<&str>) -> Result<Session> {
         ensure!(!cfg.ephemeral, "cannot resume in ephemeral mode");
         sessions(cfg)?
             .into_iter()
-            .find(|s| name == "last" || name == s.id)
+            .find(|s| (name == "last" && s.goal.is_none()) || name == s.id)
             .context("unknown session for this workspace")?
             .id
     } else {
@@ -46,7 +46,7 @@ pub fn open(cfg: &Config, resume: Option<&str>) -> Result<Session> {
     Session::open(&cfg.root, &cfg.workspace().key(), &id, cfg.ephemeral)
 }
 
-fn workspace_dir(cfg: &Config) -> PathBuf {
+pub fn workspace_dir(cfg: &Config) -> PathBuf {
     let hash =
         aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, cfg.workspace().key().as_bytes());
     cfg.root.join("workspaces").join(
@@ -194,6 +194,10 @@ impl ContextState {
                 let file = workspace_dir(cfg).join("memory").join(store::name(key)?);
                 match op {
                     "set" => {
+                        ensure!(
+                            !cfg.goal_worker,
+                            "propose a preference in the goal review instead"
+                        );
                         store::publish(&file, value)?;
                         Ok("saved".into())
                     }

@@ -13,6 +13,11 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/effort", "choose reasoning effort"),
     ("/agents", "switch between agents"),
     ("/spawn", "work on another task in parallel"),
+    ("/goal", "queue an outcome for Tiny"),
+    (
+        "/goals",
+        "list goals · start, stop, every, show, cancel, resume, memory, eval",
+    ),
     ("/new", "start a clean conversation"),
     ("/resume", "continue a saved chat"),
     ("/recall", "quote a previous chat"),

@@ -1,5 +1,6 @@
 mod commands;
 mod editor;
+mod goals;
 mod history;
 mod review;
 mod screen;
@@ -137,6 +138,8 @@ impl Worker {
 }
 
 enum Update {
+    GoalsStopped(Result<()>),
+    GoalNotice(u64, String),
     Files(u64, Result<Files>),
     Models(u64, Result<Vec<Model>>),
     Worker(WorkerId, Event),
@@ -151,6 +154,8 @@ enum Event {
 }
 
 struct App {
+    supervisor: Option<tokio::sync::watch::Sender<bool>>,
+    monitor: Option<tokio::task::JoinHandle<()>>,
     work: Vec<Worker>,
     active: usize,
     tx: UnboundedSender<Update>,
@@ -199,6 +204,8 @@ pub async fn start(cfg: Config, args: &Args) -> Result<()> {
         worker.title = worker.id.clone();
     }
     let mut app = App {
+        supervisor: None,
+        monitor: None,
         work: vec![worker],
         active: 0,
         tx,
@@ -233,7 +240,7 @@ pub async fn start(cfg: Config, args: &Args) -> Result<()> {
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut hangup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
     loop {
-        if app.exiting && app.work.iter().all(|a| !a.busy()) {
+        if app.exiting && app.supervisor.is_none() && app.work.iter().all(|a| !a.busy()) {
             break;
         }
         if app.dirty
@@ -288,6 +295,9 @@ pub async fn start(cfg: Config, args: &Args) -> Result<()> {
 
 impl App {
     fn quit(&mut self) {
+        if let Some(stop) = &self.supervisor {
+            let _ = stop.send(true);
+        }
         for a in &mut self.work {
             a.stop();
             a.voice.take();
@@ -313,6 +323,7 @@ impl App {
     fn reset_index(&mut self) {
         self.files = FileIndex::Cold;
         self.file_epoch += 1;
+        self.monitor_goals();
         let cfg = self.cfg();
         let home = if cfg.remote.is_some() {
             cfg.remote_cwd.is_none()
@@ -590,6 +601,14 @@ impl App {
 
     async fn update(&mut self, update: Update) -> Result<()> {
         match update {
+            Update::GoalsStopped(result) => {
+                self.supervisor = None;
+                result?;
+                self.screen.print(" Goal supervisor stopped");
+            }
+            Update::GoalNotice(epoch, notice) if epoch == self.file_epoch => {
+                self.screen.print(format!(" {MINT}Goal  {CLEAR}{notice}"));
+            }
             Update::Worker(key, event) => {
                 if let Some(i) = self.position(key) {
                     self.deliver(i, event)?;

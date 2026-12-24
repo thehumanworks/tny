@@ -103,6 +103,7 @@ lint:
 	actionlint
 verify-dispatch:
 	sh tests/formal/dispatch.sh
+	sh tests/formal/goals.sh
 
 verify-panel:
 	sh tests/formal/panel.sh
@@ -126,6 +127,7 @@ test: debug
 	node tests/harness.mjs $(dir $(BIN))
 	node tests/signin.mjs $(dir $(BIN))
 	python3 tests/programmable.py $(BIN)
+	python3 -B tests/goals.py $(BIN)
 	python3 tests/kitty.py $(BIN)
 	python3 tests/workspace.py $(BIN)
 	python3 tests/streaming.py $(BIN)

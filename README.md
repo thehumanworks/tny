@@ -1,6 +1,6 @@
 # Tiny
 
-Tiny is a terminal agent with a Rust kernel and a Lua controller the agent can change during a session. Use `/harness` to inspect it and `/rollback` to undo a change.
+Tiny is a programmable agent with a Rust kernel and a Lua controller the agent can change during a session. Use `/harness` to inspect it and `/rollback` to undo a change.
 
 ```sh
 nix run . -- login
@@ -16,10 +16,13 @@ Open a Kitty graphics terminal or Rex. Sign in with ChatGPT in the browser. Use 
 | Find files, skills or prompts | `@`, `$`, `/` |
 | Choose a model or reasoning effort | `/model`, `/effort` |
 | Run a task alongside the current one | `/spawn` then Ctrl-T to switch |
+| Delegate a persistent goal | `/goal TEXT` then `/goals start` |
 | Interact with an answer | Ctrl-G |
 | Paste an image or attach media | Ctrl-V, `/attach` |
 | Talk with the agent | Ctrl-R |
 | Resume or quote a previous session | `/resume`, `/recall` |
+
+For [persistent goals](docs/goals.md), run `tny goals serve` in a trusted workspace to keep working after closing the TUI. From another terminal, try `tny goals add 'Check the release checklist and report blockers'`. Use `/goals` or `tny goals list` to see progress, review evidence and questions. The same ledger is available over JSON lines and a local socket with a Python client.
 
 You can interact with an answer while Tiny is still writing it. Tap a control to draft a reply, or press Ctrl-G, navigate with Tab or the arrows, toggle with Space and press Enter to return to the composer. Only you send the draft. Tiny keeps your selection when a control moves. If an option disappears or its reply changes, review the draft before sending.
 

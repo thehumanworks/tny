@@ -257,7 +257,10 @@ impl App {
                     ) {
                         self.picker(&value);
                         return Ok(());
-                    } else if matches!(value.as_str(), "/rename" | "/attach" | "/spawn" | "/send") {
+                    } else if matches!(
+                        value.as_str(),
+                        "/rename" | "/attach" | "/spawn" | "/send" | "/goal"
+                    ) {
                         self.editor().set(format!("{value} "));
                         return Ok(());
                     } else {
@@ -445,6 +448,10 @@ impl App {
 
     async fn change_workspace(&mut self, args: &str) -> Result<()> {
         ensure!(
+            self.supervisor.is_none(),
+            "use /goals stop before switching workspace"
+        );
+        ensure!(
             self.work.iter().all(|a| !a.busy()),
             "stop running jobs before switching"
         );
@@ -486,6 +493,7 @@ impl App {
         let i = self.active;
         match cmd {
             "/quit" => self.quit(),
+            "/goal" | "/goals" => self.goals(cmd, args)?,
             "/fullscreen" => self.fullscreen(),
             "/help" => {
                 self.screen.print(format!(
@@ -516,10 +524,12 @@ impl App {
             "/model" => {
                 ensure!(!args.contains(char::is_whitespace), "use one model id");
                 self.current().cfg.model = args.into();
+                self.current().cfg.pins.model = Some(args.into());
                 if let Some(e) = &self.cfg().effort
                     && !efforts(self.cfg(), &self.models).contains(&e.as_str())
                 {
                     self.current().cfg.effort = None;
+                    self.current().cfg.pins.effort = None;
                 }
                 self.label();
                 self.resume_record();
@@ -530,6 +540,7 @@ impl App {
                     "choose a listed /effort level"
                 );
                 self.current().cfg.effort = (args != "default").then(|| args.to_string());
+                self.current().cfg.pins.effort = Some(args.to_string());
                 self.label();
                 self.resume_record();
             }
@@ -598,7 +609,7 @@ impl App {
                 }
                 let info = list
                     .iter()
-                    .find(|s| s.id == args || args == "last")
+                    .find(|s| s.id == args || (args == "last" && s.goal.is_none()))
                     .context("unknown session")?;
                 if let Some(idx) = self.work.iter().position(|w| w.id == info.id) {
                     self.switch(idx)?;

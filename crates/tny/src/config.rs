@@ -17,7 +17,7 @@ use tny_kernel::store;
     args_override_self = true,
     version,
     about = "Tiny · a programmable terminal agent",
-    after_help = "tny login [NAME] [--new|--device|--no-browser]\ntny ask [--json] [PROMPT]\ntny voice [--pcm] [--attach FILE]\ntny status | logout [--forget] | sessions | session ID | models\ntny harness show [--resume ID]\ntny rex [install]    Print the Rex extension or add it to init.lua\n\nIn Tiny   @ files   $ skills   / commands   ctrl-t agents   ctrl-r voice   ctrl-f fullscreen"
+    after_help = "tny login [NAME] [--new|--device|--no-browser]\ntny ask [--json] [PROMPT]\ntny goals add TEXT | every SECONDS TEXT | list | show ID | cancel ID | resume ID GUIDANCE\ntny goals serve [SOCKET] | run | api | memory | keep ID | forget ID | eval\ntny voice [--pcm] [--attach FILE]\ntny status | logout [--forget] | sessions | session ID | models\ntny harness show [--resume ID]\ntny rex [install]    Print the Rex extension or add it to init.lua\n\nIn Tiny   @ files   $ skills   / commands   ctrl-t agents   ctrl-r voice   ctrl-f fullscreen"
 )]
 pub struct Args {
     /// openai, anthropic or a compatible provider
@@ -61,6 +61,9 @@ pub struct Args {
     /// Limit model and controller steps. Zero leaves the loop open.
     #[arg(long, default_value_t = 0)]
     pub max_steps: usize,
+    /// Let goal planners see up to six recent foreground session titles
+    #[arg(long)]
+    pub goal_activity: bool,
     /// Review each command with ask. Defaults to auto.
     #[arg(long,value_parser=["ask","auto"])]
     pub permission_mode: Option<String>,
@@ -119,6 +122,10 @@ impl Http {
 
 #[derive(Clone)]
 pub struct Config {
+    pub goal_activity: bool,
+    pub goal_worker: bool,
+    pub pins: tny_kernel::goals::Pins,
+    pub strong: tny_kernel::goals::Pins,
     pub home: PathBuf,
     pub root: PathBuf,
     pub cwd: PathBuf,
@@ -234,6 +241,19 @@ impl Config {
             .unwrap_or(258000);
         ensure!(window > 0, "context window must be positive");
         Ok(Self {
+            goal_activity: args.goal_activity,
+            goal_worker: false,
+            pins: tny_kernel::goals::Pins {
+                model: args.model.clone(),
+                effort: args.effort.clone(),
+            },
+            strong: tny_kernel::goals::Pins {
+                model: setting("strong_model"),
+                effort: setting("strong_effort").or_else(|| {
+                    (provider == "openai" && base == OPENAI && model.starts_with("gpt-6"))
+                        .then(|| "high".into())
+                }),
+            },
             home,
             root,
             cwd,

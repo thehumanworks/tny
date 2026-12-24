@@ -336,6 +336,10 @@ impl Runner<'_> {
         self.tools.push(
             json!({"name":"terminal","call_id":id,"command":command,"status":status,"output":text}),
         );
+        ensure!(
+            !self.cfg.goal_worker || !result.unknown,
+            "terminal outcome unknown, inspect the worker session before resuming"
+        );
         Ok(text)
     }
 

@@ -3,6 +3,7 @@ mod assets;
 mod auth;
 mod config;
 mod control;
+mod goals;
 mod host;
 use tny_ui::input;
 mod media;
@@ -45,6 +46,7 @@ async fn start(args: Args) -> Result<u8> {
     let cfg = Config::new(&args, home)?;
     cfg.workspace().validate()?;
     match args.words.first().map(String::as_str) {
+        Some("goals") => goals::cli(cfg, &args).await?,
         Some("login") => {
             ensure!(
                 cfg.plan_eligible(),
