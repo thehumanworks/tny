@@ -33,12 +33,32 @@ impl Stdin {
         let (tx, chunks) = mpsc::channel(16);
         let (wake, stop) = io::pipe()?;
         let reader = thread::Builder::new().spawn(move || {
+            let tty = input.is_terminal();
+            if tty {
+                // A foreground handoff can race poll/read. Block SIGTTIN only
+                // on this dedicated reader so the kernel returns EIO instead
+                // of suspending the entire job. Children retain job control.
+                // SAFETY: sigemptyset initializes the local mask before use.
+                unsafe {
+                    let mut mask = std::mem::zeroed();
+                    libc::sigemptyset(&mut mask);
+                    libc::sigaddset(&mut mask, libc::SIGTTIN);
+                    libc::pthread_sigmask(libc::SIG_BLOCK, &mask, std::ptr::null_mut());
+                }
+            }
             let mut buf = [0; FRAME];
             let mut fds = [input.as_raw_fd(), wake.as_raw_fd()].map(|fd| libc::pollfd {
                 fd,
                 events: libc::POLLIN,
                 revents: 0,
             });
+            let fd = input.as_raw_fd();
+            let background = || {
+                // SAFETY: the input file stays open for the reader lifetime.
+                let owner = unsafe { libc::tcgetpgrp(fd) };
+                // A non-controlling PTY may have no foreground group.
+                owner > 0 && owner != unsafe { libc::getpgrp() }
+            };
             loop {
                 // SAFETY: the slice has two entries and both files outlive the poll.
                 if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, -1) } < 0 {
@@ -50,11 +70,23 @@ impl Stdin {
                 if fds[1].revents != 0 {
                     break;
                 }
+                // Do not consume another job's keystrokes or spin on a
+                // readable tty. Shutdown must still wake us immediately.
+                if tty && background() {
+                    // SAFETY: the wake pipe is open and the slice has one entry.
+                    if unsafe { libc::poll(&mut fds[1], 1, 100) } > 0 {
+                        break;
+                    }
+                    continue;
+                }
                 match input.read(&mut buf) {
                     Ok(0) => break,
                     Ok(n) if tx.blocking_send(buf[..n].to_vec()).is_err() => break,
                     Ok(_) => {}
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) if e.raw_os_error() == Some(libc::EIO) && tty && background() => {
+                        continue;
+                    }
                     Err(_) => break,
                 }
             }
@@ -542,6 +574,10 @@ fn raw_mode_preserves_linux_input_speed_selection() {
 
 #[test]
 fn kitty_modifiers_and_newline() {
+    assert_eq!(ascii(b'\n'), Key::Enter);
+    assert_eq!(ascii(b'\r'), Key::Enter);
+    assert_eq!(csi("106;5u"), Key::Ctrl('j'));
+    assert_eq!(csi("27;5;106~"), Key::Ctrl('j'));
     assert_eq!(csi("13;2u"), Key::Newline);
     assert_eq!(csi("118;5u"), Key::Ctrl('v'));
     assert_eq!(csi("9;2u"), Key::BackTab);

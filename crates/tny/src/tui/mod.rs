@@ -23,7 +23,7 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tny_kernel::journal::{Info, Media, Session};
 use tny_ui::*;
@@ -43,6 +43,7 @@ struct Worker {
     id: String,
     title: String,
     status: String,
+    waiting_since: Option<Instant>,
     editor: Editor,
     draft: Option<Editor>,
     media: Vec<Media>,
@@ -77,6 +78,7 @@ impl Worker {
             id,
             title: format!("Agent {n}"),
             status: String::new(),
+            waiting_since: None,
             editor: Editor::default(),
             draft: None,
             media: vec![],
@@ -187,7 +189,6 @@ struct App {
     loading: bool,
     error: Option<String>,
     sessions: Vec<Info>,
-    frame: usize,
     alert: Option<String>,
     dirty: bool,
     exiting: bool,
@@ -196,17 +197,15 @@ struct App {
 }
 
 pub async fn start(cfg: Config, args: &Args) -> Result<()> {
-    let mut session = if args.resume.is_some() || args.harness.is_some() {
-        Some(control::open(&cfg, args.resume.as_deref())?)
+    let session = if args.resume.is_some() || args.harness.is_some() || args.agent.is_some() {
+        Some(control::open_with(
+            &cfg,
+            args.resume.as_deref(),
+            args.harness.as_deref(),
+        )?)
     } else {
         None
     };
-    if let Some(path) = &args.harness {
-        session
-            .as_mut()
-            .unwrap()
-            .install(&std::fs::read_to_string(path)?)?;
-    }
     let assets = Assets::scan(&cfg);
     let mut worker = Worker::new(cfg, session, 1);
     let (tx, mut rx) = mpsc::unbounded_channel();
@@ -235,7 +234,6 @@ pub async fn start(cfg: Config, args: &Args) -> Result<()> {
         loading: false,
         error: None,
         sessions: vec![],
-        frame: 0,
         alert: None,
         dirty: true,
         exiting: false,
@@ -254,6 +252,8 @@ pub async fn start(cfg: Config, args: &Args) -> Result<()> {
     let mut resize = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change())?;
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut hangup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
+    let mut streamed = false;
+    let mut elapsed = None;
     loop {
         if app.exiting && app.work.iter().all(|a| !a.busy()) {
             break;
@@ -274,20 +274,24 @@ pub async fn start(cfg: Config, args: &Args) -> Result<()> {
                 app.screen.dims=screen::size();app.dirty=true;
             }
             _=tick.tick()=>{
-                app.frame=app.frame.wrapping_add(1);
-                let a=&app.work[app.active];
-                if !app.screen.reading() && a.busy() && (app.frame.is_multiple_of(2) || !a.streaming.is_empty()){
-                    app.dirty=true;
-                }
+                let seconds = app.work[app.active].waiting_since.map(|t| t.elapsed().as_secs());
+                app.dirty |= !app.screen.reading() && (streamed || elapsed != seconds);
+                elapsed = seconds;
+                streamed = false;
             }
             Some(update)=rx.recv()=>{
                 let draw=!matches!(&update,Update::Worker(_,Event::Agent(Notice::Text(_))));
                 if let Err(e)=app.update(update).await{app.fail(e);}
+                streamed |= !draw;
                 app.dirty|=draw;
             }
             byte=app.input.byte(),if !app.exiting=>{
                 if let Some(c)=byte {
-                    let key=app.input.decode(c).await?;
+                    // Only the composer distinguishes raw Ctrl-J (LF) from Enter (CR).
+                    let key = match (c, app.input.decode(c).await?) {
+                        (b'\n', _) | (_, Key::Ctrl('j')) => Key::Newline,
+                        (_, key) => key,
+                    };
                     if let Key::Cursor(row) = key {
                         app.screen.position(row);
                         continue;
@@ -460,7 +464,7 @@ impl App {
         let cfg = a.cfg.clone();
         let waiting = a.waiting.clone();
         let tx = self.tx.clone();
-        self.publish(i, State::Working, "Thinking");
+        self.publish(i, State::Working, "Starting");
         self.resume_record();
         tokio::spawn(async move {
             let sender = tx.clone();
@@ -490,9 +494,23 @@ impl App {
             self.archive_card(i);
         }
         let a = &mut self.work[i];
+        if matches!(
+            notice,
+            Notice::Text(_)
+                | Notice::Message(_)
+                | Notice::Running(_)
+                | Notice::Confirm(..)
+                | Notice::Stats(_)
+        ) {
+            a.waiting_since = None;
+        }
         match notice {
             Notice::Text(s) => {
-                a.streaming.push(&s);
+                if a.status != "Writing" {
+                    a.status = "Writing".into();
+                    self.publish(i, State::Working, "Writing");
+                }
+                self.work[i].streaming.push(&s);
             }
             Notice::Message(s) => {
                 let w = self.screen.dims.0 - 1;
@@ -506,6 +524,7 @@ impl App {
             Notice::Image(image) => self.show_image(i, image),
             Notice::Info(s) => self.line(i, format!(" {AMBER}{}", clean(&s))),
             Notice::Thinking => {
+                a.waiting_since = Some(Instant::now());
                 a.status = "Thinking".into();
                 self.publish(i, State::Working, "Thinking");
             }
@@ -565,6 +584,7 @@ impl App {
             Event::Agent(event) => self.report(i, event),
             Event::Finish(session, error) => {
                 let a = &mut self.work[i];
+                a.waiting_since = None;
                 a.session = Some(*session);
                 a.confirm = None;
                 a.status.clear();

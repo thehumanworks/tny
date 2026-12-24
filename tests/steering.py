@@ -96,7 +96,11 @@ class Model:
         if request.abandoned():
             h.close_connection = True
         else:
-            getattr(self, request.wire)(h, None if kind == "text" else kind, value)
+            # Ctrl-C may close the socket between the peek and the reply.
+            try:
+                getattr(self, request.wire)(h, None if kind == "text" else kind, value)
+            except (BrokenPipeError, ConnectionResetError):
+                h.close_connection = True
 
     def responses(self, h, tag, value):
         arguments = json.dumps({"command": value})

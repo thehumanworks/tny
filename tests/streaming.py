@@ -93,11 +93,16 @@ def test_live(full):
             BIN, root, env, *(["--fullscreen"] if full else []), cols=90, rows=26
         ) as t,
     ):
-        t.send("stream a long message\r")
-        t.expect("ctrl-c interrupt")
+        t.send("stream\na long\x1b[106;5umessage")
+        t.expect_all("stream", "a long", "message", "@ files")
+        assert not reply.requests
+        t.send("\r")
+        t.expect_all("ctrl-c interrupt", "Waiting for model")
         reply.rows(0, 14)
         reply.data.put("in progr")
         view = t.expect("in progr")
+        assert "Waiting for model" not in view and "Thinking" not in view, view
+        assert reply.requests[0]["input"][0]["content"] == "stream\na long\nmessage"
         assert "result-000" in view and "result-013\nin progr" in view, view
         lines(t, 14)
         reply.data.put("ess\n")

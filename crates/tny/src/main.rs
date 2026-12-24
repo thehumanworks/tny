@@ -107,14 +107,31 @@ async fn start(args: Args) -> Result<u8> {
                 println!("{}  {}", safe(&m.id), safe(&m.label));
             }
         }
-        Some("harness") if args.words.get(1).is_none_or(|s| s == "show") => {
-            if args.resume.is_some() {
-                println!(
-                    "{}",
-                    safe(control::open(&cfg, args.resume.as_deref())?.source())
-                );
+        Some("harness") => {
+            let action = args.words.get(1).map_or("show", String::as_str);
+            if action == "list" {
+                println!("{}", control::agents(&cfg)?);
             } else {
-                print!("{}", tny_kernel::controller::DEFAULT);
+                let source = if let Some(id) = &args.resume {
+                    ensure!(args.harness.is_none(), "choose --resume or --harness");
+                    control::open(&cfg, Some(id))?.source().to_owned()
+                } else {
+                    control::initial(&cfg, args.harness.as_deref())?
+                        .unwrap_or_else(|| tny_kernel::controller::DEFAULT.into())
+                };
+                match (action, args.words.len()) {
+                    ("show", 1 | 2) => print!("{}", safe(&source)),
+                    ("save", 3) => {
+                        ensure!(
+                            args.resume.is_some() || args.harness.is_some() || args.agent.is_some(),
+                            "specify --resume ID, --agent NAME or --harness FILE"
+                        );
+                        let name = &args.words[2];
+                        control::save(&cfg, name, &source)?;
+                        println!("Saved harness: {name}");
+                    }
+                    _ => bail!("use harness show, list or save NAME"),
+                }
             }
         }
         Some("ask") | None if !io::stdin().is_terminal() || !args.words.is_empty() => {
@@ -137,10 +154,8 @@ async fn start(args: Args) -> Result<u8> {
                 .iter()
                 .map(|p| media::read(p))
                 .collect::<Result<Vec<_>>>()?;
-            let mut session = control::open(&cfg, args.resume.as_deref())?;
-            if let Some(file) = &args.harness {
-                session.install(&std::fs::read_to_string(file)?)?;
-            }
+            let mut session =
+                control::open_with(&cfg, args.resume.as_deref(), args.harness.as_deref())?;
             let json = args.json;
             let notify: Notify = Arc::new(move |n| match n {
                 Notice::Confirm(command, tx) => {

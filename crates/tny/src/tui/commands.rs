@@ -496,7 +496,7 @@ impl App {
             "/fullscreen" => self.fullscreen(),
             "/help" => {
                 self.screen.print(format!(
-                    " {LILAC}Tiny  {SOFT}enter runs the selection · tab fills it"
+                    " {LILAC}Tiny  {SOFT}enter runs the selection · ctrl-j newline · tab fills it"
                 ));
                 for &(name, help) in COMMANDS {
                     self.screen.print(format!(" {SKY}{name:<11} {SOFT}{help}"));
@@ -659,28 +659,45 @@ impl App {
             "/attach" => self.attach(i, media::read(Path::new(args.trim_matches(['\'', '"'])))?)?,
             "/view" => self.focus_card()?,
             "/voice" => self.voice()?,
-            "/harness" if args.is_empty() || args == "show" => {
-                let src = self.work[i]
-                    .session
-                    .as_ref()
-                    .map_or(tny_kernel::controller::DEFAULT, |s| s.source());
-                self.screen.print(clean(src));
-            }
+            "/harness" if args == "list" => self.screen.print(control::agents(self.cfg())?),
             "/harness" | "/rollback" => {
                 ensure!(
                     !self.current().busy(),
-                    "wait for the current turn before editing the harness"
+                    "wait for the current turn before accessing the harness"
                 );
+                if cmd == "/harness"
+                    && (args.is_empty() || args == "show" || args.starts_with("save "))
+                {
+                    let source = match &self.work[i].session {
+                        Some(s) => s.source().to_owned(),
+                        None => control::initial(self.cfg(), None)?
+                            .unwrap_or_else(|| tny_kernel::controller::DEFAULT.into()),
+                    };
+                    if let Some(name) = args.strip_prefix("save ") {
+                        control::save(self.cfg(), name, &source)?;
+                        self.screen.print(format!(" {MINT}✓ Saved harness: {name}"));
+                    } else {
+                        self.screen.print(clean(&source));
+                    }
+                    return Ok(());
+                }
+                let source = if cmd == "/rollback" {
+                    None
+                } else if args == "reset" {
+                    Some(tny_kernel::controller::DEFAULT.to_owned())
+                } else if let Some(name) = args.strip_prefix("load ") {
+                    Some(control::load(self.cfg(), name)?)
+                } else {
+                    Some(std::fs::read_to_string(args)?)
+                };
                 if self.current().session.is_none() {
                     self.current().session = Some(control::open(self.cfg(), None)?);
                 }
                 let s = self.current().session.as_mut().unwrap();
-                if cmd == "/rollback" {
-                    s.rollback()?;
-                } else if args == "reset" {
-                    s.install(tny_kernel::controller::DEFAULT)?;
+                if let Some(source) = source {
+                    s.install(&source)?;
                 } else {
-                    s.install(&std::fs::read_to_string(args)?)?;
+                    s.rollback()?;
                 }
                 self.screen.print(format!(" {MINT}✓ Controller installed"));
             }

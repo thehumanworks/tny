@@ -280,10 +280,7 @@ pub fn start(
     stop
 }
 pub async fn cli(cfg: Config, args: &crate::config::Args) -> Result<()> {
-    let mut session = control::open(&cfg, args.resume.as_deref())?;
-    if let Some(path) = &args.harness {
-        session.install(&std::fs::read_to_string(path)?)?;
-    }
+    let mut session = control::open_with(&cfg, args.resume.as_deref(), args.harness.as_deref())?;
     let mut media = args
         .attach
         .iter()

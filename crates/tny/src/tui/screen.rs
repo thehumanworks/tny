@@ -647,12 +647,12 @@ impl App {
             }
             .into();
         } else if agent.busy() && e.menu.kind != Kind::Agent {
-            let spinner = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"][self.frame % 10];
-            if budget > 0 {
-                rows.push(format!(
-                    " {MINT}{spinner} {SOFT}{}{CLEAR}",
-                    clip(&agent.status, w - 4)
-                ));
+            if budget > 0 && agent.streaming.is_empty() {
+                let status = match agent.waiting_since {
+                    Some(t) => format!("Waiting for model · {}s", t.elapsed().as_secs()),
+                    None => agent.status.clone(),
+                };
+                rows.push(format!(" {SOFT}{}{CLEAR}", clip(&status, w - 2)));
             }
             if footer.is_empty() {
                 footer = if showing && w < 54 {

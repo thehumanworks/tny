@@ -30,7 +30,10 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/view", "interact with the last card"),
     ("/inbox", "read messages from peers"),
     ("/send", "send a message to another session"),
-    ("/harness", "inspect or load a Lua controller"),
+    (
+        "/harness",
+        "show · FILE · save NAME/global · list · load NAME · reset",
+    ),
     ("/rollback", "restore the previous controller"),
     ("/login", "continue with ChatGPT"),
     ("/logout", "disconnect this ChatGPT account"),
