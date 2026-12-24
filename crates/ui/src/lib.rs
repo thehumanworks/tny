@@ -1,6 +1,7 @@
 #![doc = include_str!("../README.md")]
 
 mod card;
+mod chart;
 pub mod document;
 #[cfg(feature = "terminal")]
 pub mod driver;

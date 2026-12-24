@@ -17,6 +17,14 @@ assert.ok(!result.includes('<box') && !result.includes('tny-md'));
 assert.ok(result.indexOf("Zürich 界")<result.indexOf("75%") && result.indexOf("75%")<result.indexOf("One suite"));
 assert.notEqual(result,show(md,{availableWidth:26}));
 assert.equal(result,show(md));
+const series=readFileSync('../../crates/ui/examples/documents/series.tny.md','utf8');
+const chart='~~~tny-md\n'+series+'\n~~~\n';
+for (const availableWidth of [24,80]) {
+  const rendered=show(chart,{availableWidth});
+  assert.match(rendered,/▁▁█▁/);
+  assert.match(rendered,/Max 900 ms r3/);
+  assert.match(rendered,/API  -3/);
+}
 assert.equal(show(md,{messageType:'user'}),md);
 assert.equal(show(md,{isStreaming:true}),md);
 assert.equal(show(md,{availableWidth:8}),md);

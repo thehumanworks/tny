@@ -42,6 +42,7 @@ tny: 1
 <option value="matte">Matte</option>
 <option value="gloss">Gloss</option>
 </choice>
+<series id="sample" label="Latency" unit="ms" ids="r1,r2,r3" values="10,900,12" />
 <check id="rush">Express delivery</check>
 <when for="rush"><text>Arrives tomorrow</text></when>
 <row><button action="submit">Review</button><button action="reset">Reset</button></row>
@@ -106,6 +107,7 @@ try {
     await page.evaluate(() => window.paint("editor", true));
     assert.equal(await page.getByLabel("Name").inputValue(), "Café 界");
     await page.getByLabel("Paper").selectOption("gloss");
+    await page.getByLabel("Latency").selectOption("r2");
     await page.getByLabel("Express delivery").check();
     await page.getByText("Arrives tomorrow", { exact: true }).waitFor();
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
@@ -118,7 +120,7 @@ try {
       await button("Review").click();
       assert.equal(
         await page.getByLabel(/Private draft/).inputValue(),
-        "Name = Café 界 · Paper = Gloss · Express delivery = yes",
+        "Name = Café 界 · Paper = Gloss · Latency = r2 · 900 ms (2/3) · Express delivery = yes",
       );
       await page.evaluate(() => window.paint("editor", false));
       await page.getByText(/Preview only/).waitFor();
@@ -126,7 +128,7 @@ try {
       await page.evaluate(() => window.paint("editor", true));
       assert.equal(
         await page.getByLabel(/Private draft/).inputValue(),
-        "Name = Café 界 · Paper = Gloss · Express delivery = yes",
+        "Name = Café 界 · Paper = Gloss · Latency = r2 · 900 ms (2/3) · Express delivery = yes",
       );
       await page.evaluate(() => window.paint("other", true));
       await button("Open review").waitFor();

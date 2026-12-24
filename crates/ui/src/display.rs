@@ -222,7 +222,7 @@ impl<'a> Options<'a> {
     }
 }
 
-fn dimensions(tty: bool) -> (usize, usize) {
+pub fn dimensions(tty: bool) -> (usize, usize) {
     #[cfg(unix)]
     if tty {
         return tny_ui::input::size_on(&io::stdout());
@@ -297,6 +297,7 @@ pub fn run(args: &[String], view: bool) -> Result<()> {
                 theme,
                 options.mode,
                 !options.assets.0.is_empty(),
+                None,
             ))?;
             return Ok(output(&result.to_string())?);
         }

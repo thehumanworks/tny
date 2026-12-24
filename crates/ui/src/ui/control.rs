@@ -20,6 +20,7 @@ impl Review {
 }
 
 pub(super) struct Control {
+    pub series: Option<std::sync::Arc<crate::chart::Series>>,
     pub node: Node,
     pub value: Value,
     // Byte offset, always a grapheme boundary, including after pasted marks.
@@ -30,20 +31,22 @@ pub(super) struct Control {
 }
 
 pub(super) fn collect(document: &Document) -> Vec<Control> {
-    fn visit(nodes: &[Node], controls: &mut Vec<Control>) {
+    fn visit(document: &Document, nodes: &[Node], controls: &mut Vec<Control>) {
         for node in nodes {
             let value = match node.kind {
                 Kind::Input => node.attr("value").unwrap_or("").into(),
                 Kind::Check => node.attr("checked").is_some().into(),
                 Kind::Choice => node.attr("value").into(),
+                Kind::Series if node.attr("id").is_some() => Value::Null,
                 Kind::Slider => number(node, "value").into(),
                 Kind::Button => Value::Null,
                 _ => {
-                    visit(&node.children, controls);
+                    visit(document, &node.children, controls);
                     continue;
                 }
             };
             controls.push(Control {
+                series: document.series(node),
                 node: node.clone(),
                 caret: value.as_str().map_or(0, str::len),
                 value,
@@ -54,7 +57,7 @@ pub(super) fn collect(document: &Document) -> Vec<Control> {
         }
     }
     let mut controls = Vec::new();
-    visit(document.nodes(), &mut controls);
+    visit(document, document.nodes(), &mut controls);
     controls
 }
 
@@ -97,6 +100,9 @@ impl Control {
     }
 
     pub fn summary(&self) -> String {
+        if let Some(sample) = self.sample_summary() {
+            return format!("{} = {sample}", self.label());
+        }
         let label = self.label();
         let answer = self
             .option(&self.value)
@@ -104,8 +110,50 @@ impl Control {
         format!("{label} = {answer}")
     }
 
+    pub fn sample_index(&self) -> Option<usize> {
+        let id = self.value.as_str()?;
+        self.series.as_ref()?.ids.iter().position(|s| s == id)
+    }
+
+    pub fn sample_summary(&self) -> Option<String> {
+        let data = self.series.as_ref()?;
+        let index = self.sample_index()?;
+        Some(format!(
+            "{} · {} {} ({}/{})",
+            data.ids[index],
+            data.values[index],
+            self.node.attrs["unit"],
+            index + 1,
+            data.values.len()
+        ))
+    }
+
+    pub fn move_sample(&mut self, event: super::Event) -> Result<(), String> {
+        let data = self.series.as_ref().ok_or("Missing local samples.")?;
+        let last = data.values.len() - 1;
+        let next = match event {
+            super::Event::Toggle => {
+                let range = crate::chart::Range::of(&data.values, 0, data.values.len());
+                if self.sample_index() == Some(range.high) {
+                    range.low
+                } else {
+                    range.high
+                }
+            }
+            super::Event::Home => 0,
+            super::Event::End => last,
+            super::Event::Left => self.sample_index().map_or(last, |i| i.saturating_sub(1)),
+            _ => self.sample_index().map_or(0, |i| (i + 1).min(last)),
+        };
+        self.set(data.ids[next].clone().into())
+    }
+
     /// Return whether focus can follow this control to its new position.
     pub fn reconcile(&mut self, old: &Self) -> bool {
+        if self.node.kind == Kind::Series {
+            // Any new revision requires a fresh selection, even if IDs recur.
+            return old.node.kind == Kind::Series;
+        }
         if self.node.kind == Kind::Button {
             return old.node.kind == Kind::Button
                 && self.node.attr("action") == old.node.attr("action")
@@ -195,6 +243,12 @@ impl Control {
                 true
             }
             Kind::Choice => value.is_null() || self.option(value).is_some(),
+            Kind::Series => {
+                let id = value.as_str().ok_or("Select a sample.")?;
+                self.series
+                    .as_ref()
+                    .is_some_and(|s| s.ids.iter().any(|item| item == id))
+            }
             Kind::Check => value.is_boolean(),
             Kind::Slider => {
                 let (lo, hi) = self.bounds();

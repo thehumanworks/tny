@@ -15,6 +15,12 @@ Write a [versioned document](../crates/ui/README.md), let the active host collec
 
 A preview never implies a decision. Only share data suitable for the destination. A tool submission can be visible to a model and retained in a host's history. Never use form data as code or authorization. Host applications must apply their own approval and effect-deduplication rules.
 
+## Inspect a series
+
+Use [a portable series](../crates/ui/README.md#plot-and-inspect-measurements) for a small inline chart. Pi displays read-only charts inline. A form with a series field opens in a review surface. The terminal and bridge support direct sample navigation. Claude and Roam offer labelled choices. Run `tny-ui check --target mcp review.tny.md` to predict whether a form-capable MCP client will get a preview.
+
+For larger data, pipe JSON Lines into `tny-ui explore --field latency --unit ms --select` on a Unix terminal. The user can open the original record locally before submitting its ID. Keep the receipt's revision with the corresponding input snapshot.
+
 ## Install once
 
 Run `tny-ui install --agent pi`, `tny-ui install --agent claude` or `tny-ui install --agent codex` with the desired CLI on PATH. See [installation, preview and removal](../crates/ui/README.md#install-for-an-agent). Pi gets an [inline dashboard renderer](../integrations/pi-inline/README.md) and MCP. Claude Code and Codex get MCP. The optional Claude mod, interactive Pi review tool, Pi Roam server plugin and same-screen launcher below are separate integrations.

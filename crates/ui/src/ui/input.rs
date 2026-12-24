@@ -193,6 +193,10 @@ impl Session {
                 c.set(Value::Bool(c.value != true))?
             }
             (Kind::Choice, Event::Left) => c.choose(false)?,
+            (
+                Kind::Series,
+                key @ (Event::Left | Event::Right | Event::Home | Event::End | Event::Toggle),
+            ) => c.move_sample(key)?,
             (Kind::Choice, Event::Right | Event::Activate | Event::Toggle) => c.choose(true)?,
             (Kind::Choice, Event::Delete | Event::Backspace) if !c.value.is_null() => {
                 c.set(Value::Null)?
@@ -268,7 +272,7 @@ impl Session {
                         }
                     }
                 }
-                Kind::Choice => {
+                Kind::Choice | Kind::Series => {
                     if let Some(value) = hit.option {
                         c.set(value.into())?;
                     }

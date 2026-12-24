@@ -47,6 +47,27 @@ impl Session {
                 Kind::Divider => lines.push(String::new()),
                 Kind::Text => lines.push(node.text.clone()),
                 Kind::Image => lines.push(format!("Image - {}", node.attrs["alt"])),
+                Kind::Series => {
+                    let unit = &node.attrs["unit"];
+                    lines.push(format!("{} ({unit})", node.attrs["label"]));
+                    let Some(data) = self.document.series(node) else {
+                        lines.push("Missing local samples".into());
+                        continue;
+                    };
+                    let range = crate::chart::Range::of(&data.values, 0, data.values.len());
+                    lines.push(data.summary(range, unit));
+                    if let Some(field) = node.attr("id").and_then(|id| self.control(id)) {
+                        lines.push(
+                            field
+                                .sample_summary()
+                                .unwrap_or_else(|| "No selection".into()),
+                        );
+                    } else if node.attr("ref").is_none() {
+                        for (id, value) in data.ids.iter().zip(&data.values) {
+                            lines.push(format!("{id} = {value} {unit}"));
+                        }
+                    }
+                }
                 Kind::Progress => lines.push(format!(
                     "{} = {}%",
                     node.attrs["label"], node.attrs["value"]

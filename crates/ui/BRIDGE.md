@@ -26,6 +26,8 @@ Only send the next request when the user actually activates the focused control.
 
 A completed form returns `result.outcome` containing `status:"submitted"`, a form `id` and a typed `values` object. `result.draft` is a human-readable string for an editable composer. Cancellation returns `{"status":"cancelled"}` with no answers and a null draft. A live result has a null outcome. Reading `values` or displaying a preview never consumes a decision.
 
+For a `series` field, `values` starts at null and submission requires a sample ID from the current revision. Keep the result's instance and revision with that ID. A `series` hit carries the sample ID in `option`. High and low rows point to their respective extrema. Selecting a dense column shows nearby exact samples. Use `left` and `right` to step, `home` and `end` for the endpoints, or `toggle` to alternate maximum and minimum. Resizing preserves the selection. Replacement always clears it, even if the same ID recurs. The bridge accepts inline data. Use the Rust binding or `tny-ui explore` for a local snapshot.
+
 ## Requests
 
 | Operation | Additional fields | Effect |

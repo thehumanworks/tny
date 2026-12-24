@@ -59,6 +59,7 @@ pub(super) fn compile(raw: &str, header: bool) -> Result<Document, Diagnostic> {
     }
     parser.finish()?;
     Ok(Document {
+        snapshot: None,
         version: 1,
         form_id: parser.form_id.unwrap_or_else(|| "reply".to_owned()),
         nodes,

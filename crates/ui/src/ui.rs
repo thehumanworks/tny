@@ -117,6 +117,14 @@ impl Session {
         self.control(id)?.notice()
     }
 
+    /// Zero-based position in the current snapshot, for local inspection.
+    pub fn sample_index(&self, id: &str) -> Option<usize> {
+        if !self.interactive() {
+            return None;
+        }
+        self.control(id)?.sample_index()
+    }
+
     fn control(&self, id: &str) -> Option<&Control> {
         self.controls.iter().find(|c| c.id() == id)
     }

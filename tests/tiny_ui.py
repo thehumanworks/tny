@@ -66,6 +66,30 @@ def test_edit():
     print("ok  ordered reply, paste, resize, explicit submit and separate send")
 
 
+def test_series_draft():
+    stream = Stream()
+    source = """~~~tny-md
+---
+tny: 1
+---
+<form id="trace">
+  <series id="sample" label="Latency" unit="ms" ids="r1,r2,r3" values="10,900,11" />
+  <button action="submit">Stage sample</button>
+</form>
+~~~
+"""
+    with service(stream) as (root, env), terminal(BIN, root, env) as t:
+        t.send("plot latency\r")
+        stream.data.put(source)
+        stream.data.put(None)
+        t.expect("ctrl-g form")
+        t.send("\x07")
+        t.expect("esc cancel")
+        t.send(" \t\r")
+        t.expect("> Latency = r2 · 900 ms (2/3)")
+        assert len(stream.requests) == 1
+
+
 def test_cancel_and_replay():
     stream = Stream()
     with service(stream) as (root, env):
@@ -163,6 +187,7 @@ def test_button_is_literal(label, previous="", *, history_roundtrip=False):
 
 if __name__ == "__main__":
     test_edit()
+    test_series_draft()
     test_cancel_and_replay()
     test_legacy_replay()
     test_button_is_literal("!touch never")

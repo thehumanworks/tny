@@ -1,6 +1,8 @@
 //! Lossless projection of a simple review into the MCP form subset.
 //! A capability declaration means the client can ask. It is never an answer.
-use anyhow::{Result, bail, ensure};
+use anyhow::Result;
+#[cfg(unix)]
+use anyhow::{bail, ensure};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use tny_ui::{
@@ -8,6 +10,9 @@ use tny_ui::{
     ui::Session,
 };
 
+pub const NEXT: &str = "Use tny-ui view for a full review.";
+
+#[cfg(unix)]
 pub fn negotiated(version: &str, capabilities: &Value) -> bool {
     matches!(version, "2025-06-18" | "2025-11-25")
         && capabilities["elicitation"]
@@ -15,6 +20,7 @@ pub fn negotiated(version: &str, capabilities: &Value) -> bool {
             .is_some_and(|opts| opts.is_empty() || opts.get("form").is_some_and(Value::is_object))
 }
 
+#[cfg(unix)]
 pub fn receipt(outcome: Value) -> Value {
     json!({"content":[{"type":"text","text":outcome.to_string()}],"structuredContent":outcome})
 }
@@ -28,7 +34,7 @@ struct Schema {
 }
 
 impl Schema {
-    fn visit(&mut self, nodes: &[Node]) -> Option<()> {
+    fn visit(&mut self, nodes: &[Node]) -> Result<(), &'static str> {
         for node in nodes {
             let title = node.attr("label").unwrap_or(&node.text);
             let field = match node.kind {
@@ -46,23 +52,25 @@ impl Schema {
                 Kind::Divider => continue,
                 Kind::Progress => {
                     self.context
-                        .push(format!("{title} {}%", node.attr("value")?));
+                        .push(format!("{title} {}%", node.attrs["value"]));
                     continue;
                 }
                 Kind::Button => {
-                    match node.attr("action")? {
+                    match node.attrs["action"].as_str() {
                         "submit" => {
                             self.submits += 1;
                             self.context.push(format!("Action · {}", node.text));
                         }
                         "cancel" => {}
-                        _ => return None,
+                        _ => return Err("reset"),
                     }
                     continue;
                 }
                 // Do not turn images, live mirrors or conditional information
                 // into a static question that a user might misunderstand.
-                Kind::Image | Kind::Output | Kind::When | Kind::Option => return None,
+                Kind::Image | Kind::Output | Kind::When | Kind::Option | Kind::Series => {
+                    return Err(node.kind.as_str());
+                }
                 Kind::Check => json!({
                     "title":title, "type":"boolean","default":node.attr("checked").is_some()
                 }),
@@ -80,15 +88,16 @@ impl Schema {
                     spec
                 }
                 Kind::Slider => {
-                    let number = |key| node.attr(key)?.parse::<i32>().ok();
-                    json!({"type":"integer","title":title,"minimum":number("min")?,
-                        "maximum":number("max")?, "default":number("value")?})
+                    let number =
+                        |key: &str| node.attrs[key].parse::<i32>().expect("validated slider");
+                    json!({"type":"integer","title":title,"minimum":number("min"),
+                        "maximum":number("max"), "default":number("value")})
                 }
                 Kind::Choice => {
                     let mut values = Vec::new();
                     let mut labels = Vec::new();
                     for option in &node.children {
-                        values.push(option.attr("value")?);
+                        values.push(option.attrs["value"].as_str());
                         labels.push(option.text.as_str());
                     }
                     // The native control can be cleared. MCP enums cannot be
@@ -98,16 +107,16 @@ impl Schema {
                         empty.push('·');
                     }
                     self.optional
-                        .insert(node.attr("id")?.to_owned(), empty.clone());
+                        .insert(node.attrs["id"].clone(), empty.clone());
                     values.push(&empty);
                     labels.push(&empty);
                     json!({"type":"string","title":title,"enum":values,"enumNames":labels,
                            "default":node.attr("value").unwrap_or(&empty)})
                 }
             };
-            self.fields.insert(node.attr("id")?.into(), field);
+            self.fields.insert(node.attrs["id"].clone(), field);
         }
-        Some(())
+        Ok(())
     }
 }
 
@@ -127,15 +136,22 @@ impl Question {
         }
     }
 
-    pub fn preview(&self) -> Value {
-        json!({"content":[{"type":"text","text":self.text}],
-            "structuredContent":{"status":"preview","text":self.text}})
+    #[cfg(unix)]
+    pub fn preview(&self, reason: &str) -> Value {
+        json!({"content":[{"type":"text","text":format!("Preview ({reason}). {NEXT}\n{}",self.text)}],
+            "structuredContent":{"status":"preview","text":self.text,"reason":reason,"next":NEXT}})
     }
 
-    pub fn params(&mut self, modern: bool) -> Option<Value> {
+    pub fn params(&mut self, modern: bool) -> Result<Value, &'static str> {
         self.schema.visit(self.session.document().nodes())?;
-        if self.schema.submits != 1 || self.schema.fields.is_empty() || self.text.len() > 4096 {
-            return None;
+        if self.schema.fields.is_empty() {
+            return Err("no_fields");
+        }
+        if self.schema.submits != 1 {
+            return Err("need_one_submit");
+        }
+        if self.text.len() > 4096 {
+            return Err("transcript_too_long");
         }
         let mut params = json!({
             "message":format!("{}\nOnly return data. Never enter secrets.",self.schema.context.join("\n")),
@@ -145,14 +161,15 @@ impl Question {
         if modern {
             params["mode"] = "form".into();
         }
-        Some(params)
+        Ok(params)
     }
 
     /// Take by value so neither a rejected response nor a repeated response
     /// can be accepted under the identity of a completed request.
+    #[cfg(unix)]
     pub fn finish(mut self, response: &Value) -> Result<Value> {
         if response.get("error").is_some() {
-            return Ok(self.preview());
+            return Ok(self.preview("client_error"));
         }
         let result = &response["result"];
         match result["action"].as_str() {

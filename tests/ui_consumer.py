@@ -37,7 +37,7 @@ def check(crate, cli, lock):
         assert names.isdisjoint({"tny", "tny-kernel", "tokio", "image"}), names
         cargo("build", "--frozen")
         binary = target / "debug/standalone-import"
-        cases = ["submit", "build", "cover", "print"]
+        cases = ["submit", "build", "cover", "print", "series"]
         for case in cases:
             data = (crate / f"examples/documents/{case}.tny.md").read_bytes()
             expected = subprocess.check_output(
@@ -46,7 +46,7 @@ def check(crate, cli, lock):
             external = subprocess.check_output([binary], cwd=root, input=data)
             assert expected == external and b"\x1b" not in external, case
         print(
-            "Independent Rust consumer matches all four CLI transcripts without Tiny or terminal dependencies"
+            "Independent Rust consumer matches all CLI transcripts without Tiny or terminal dependencies"
         )
 
 

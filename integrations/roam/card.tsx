@@ -161,6 +161,27 @@ function Body({ summary, route }: { summary: string; route?: Route }) {
             />
           </label>
         );
+      case "series": {
+        if (a.ref) return <span key={index}>{label} · Missing local samples</span>;
+        const ids = a.ids?.split(",");
+        const samples = a.values.split(",").map((sample, i) => {
+          const id = ids?.[i].trim() ?? `#${i + 1}`;
+          return {id, text: `${id} · ${sample.trim()} ${a.unit}`};
+        });
+        if (!a.id) {
+          return <div key={index} style={stack}>{label}{samples.map(s => <span key={s.id}>{s.text}</span>)}</div>;
+        }
+        return (
+          <label key={index} style={stack}>
+            {label}
+            <select style={control} value={String(val ?? "")} disabled={busy}
+              onChange={(e) => set(e.target.value || null)}>
+              <option value="">Choose…</option>
+              {samples.map(s => <option key={s.id} value={s.id}>{s.text}</option>)}
+            </select>
+          </label>
+        );
+      }
       case "choice":
         return (
           <label key={index} style={stack}>

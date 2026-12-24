@@ -58,7 +58,9 @@ def plain(home, *args, data=None, ok=True, **env):
 
 
 class Review:
-    def __init__(self, home, args, data, environment, width=76, height=20):
+    def __init__(
+        self, home, args, data, environment, width=76, height=20, command="view"
+    ):
         self.master, self.slave = pty.openpty()
         self.before = termios.tcgetattr(self.slave)
         self.resize(width, height)
@@ -79,7 +81,7 @@ class Review:
                 claim,
                 str(self.slave),
                 UI,
-                "view",
+                command,
                 *args,
             ],
             cwd=home,
@@ -146,12 +148,71 @@ class Review:
 
 
 @contextlib.contextmanager
-def review(home, *args, data=None, width=76, height=20, **env):
-    session = Review(home, args, data, environment(home, **env), width, height)
+def review(home, *args, data=None, width=76, height=20, command="view", **env):
+    session = Review(home, args, data, environment(home, **env), width, height, command)
     try:
         yield session
     finally:
         session.close()
+
+
+def explore(home):
+    args = ["--field", "latency", "--unit", "ms"]
+    for count in [100, 10000]:
+        data = b"".join(
+            json.dumps(
+                {
+                    "id": f"r{i}",
+                    "latency": 900 if i == 42 else 10,
+                    "extra": "local-only",
+                }
+            ).encode()
+            + b"\n"
+            for i in range(count)
+        )
+        chart = plain(home, "explore", *args, data=data)
+        assert b"Max 900 ms r42" in chart and b"local-only" not in chart
+        assert len(chart) < 600 and f"{count} samples".encode() in chart
+    for bad, message in [
+        (b"", b"expected 1"),
+        (b"bad", b"row 1"),
+        (b'{"id":"r","latency":"3"}', b"finite number"),
+        (b'{"id":"r","latency":2}\n' * 2, b"row 2: duplicate"),
+        (data + b"{}\n", b"10000 sample limit"),
+        (b"x" * 16385, b"16384 bytes"),
+        (b"x" * ((4 << 20) + 1), b"4194304 bytes"),
+    ]:
+        assert message in plain(home, "explore", *args, data=bad, ok=False)
+    reader, writer = os.pipe()
+    os.close(reader)
+    with os.fdopen(writer, "wb") as closed:
+        subprocess.run([UI, "explore", *args], input=data, stdout=closed, check=True)
+    for cancel in (True, False):
+        with review(
+            home, *args, "--select", "--revision", "7", command="explore", data=data
+        ) as t:
+            t.expect(ENTER, b"Max 900 ms r42")
+            t.send(b" ")
+            t.expect(b"Samples", b"r42", b"r43")
+            t.send(b"\r")
+            t.expect(b"local-only")
+            if cancel:
+                t.send(b"\x1b")
+                assert t.finish() == {"status": "cancelled"}
+                continue
+            t.send(b"\r")
+            t.expect(b"Submit sample")
+            t.resize(32, 20)
+            t.expect(b"r42")
+            t.send(b"\t\r")
+            result = t.finish()
+            assert result == {
+                "status": "submitted",
+                "dataset": "stdin",
+                "revision": 7,
+                "values": {"sample": "r42"},
+            }
+            assert len(json.dumps(result).encode()) < 200
 
 
 def basics(home):
@@ -343,6 +404,7 @@ tny: 1
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as home:
         basics(home)
+        explore(home)
         actions(home)
         canvas(home)
         images(home)

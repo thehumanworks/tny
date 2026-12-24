@@ -1,6 +1,23 @@
 use tny_ui::document::{Kind, MAX_SOURCE, Node, fences, parse, registry, safe_text, snippet};
 
 #[test]
+fn series_require_finite_data_and_unambiguous_ids() {
+    for attrs in [
+        "values=\"NaN\"",
+        "values=\"1e400\"",
+        "values=\"1,2\" ids=\"one\"",
+        "values=\"1,2\" ids=\"a,a\"",
+        "values=\"1,2\" mode=\"bars\"",
+        "values=\"1\" ref=\"local\"",
+        "ref=\"/tmp/file\"",
+        "values=\"1\" id=\"pick\"",
+    ] {
+        let source = format!(r#"<form id="f"><series label="Latency" unit="ms" {attrs}/></form>"#);
+        assert!(snippet(&source).is_err(), "{source}");
+    }
+}
+
+#[test]
 fn explicit_form_and_ordered_prose() {
     let source = COVER;
     let doc = parse(source).unwrap();
@@ -56,6 +73,11 @@ fn examples_cover_the_entire_serialized_vocabulary() {
         (COVER, "cover", "cover.tny.md"),
         (PRINT, "proof", "print.tny.md"),
         (BUILD, "retry", "build.tny.md"),
+        (
+            include_str!("../examples/documents/series.tny.md"),
+            "reply",
+            "series.tny.md",
+        ),
     ] {
         let doc = parse(source).unwrap();
         assert_eq!(doc, parse(&source.replace('\n', "\r\n")).unwrap());
@@ -92,7 +114,7 @@ fn examples_cover_the_entire_serialized_vocabulary() {
             }
         }
     }
-    assert_eq!(covered.len(), 16);
+    assert_eq!(covered.len(), 17);
     assert_eq!(covered.len(), registry.as_object().unwrap().len());
 }
 

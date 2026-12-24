@@ -16,6 +16,7 @@ use std::{collections::BTreeMap, fmt, ops::Range};
 pub const MAX_SOURCE: usize = 16_384;
 pub const MAX_LABEL: usize = 512;
 pub const MAX_ANSWER: usize = 1024;
+pub const MAX_SAMPLES: usize = 10_000;
 
 /// Optional authoring instructions. Include only when the host supports
 /// finished Markdown responses and has a user-owned interaction surface.
@@ -35,14 +36,59 @@ tny: 1
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Document {
+    #[serde(skip)]
+    snapshot: Option<(String, std::sync::Arc<crate::chart::Series>)>,
     version: u8,
     nodes: Vec<Node>,
     form_id: String,
 }
 
 impl Document {
+    /// Bind one local trend before opening or replacing a session. Only the
+    /// reference is serialized. A host must supply fresh data for a new source.
+    pub fn bind_series(
+        &mut self,
+        name: &str,
+        ids: Vec<String>,
+        values: Vec<f64>,
+    ) -> Result<(), &'static str> {
+        fn references(nodes: &[Node], name: &str) -> usize {
+            nodes
+                .iter()
+                .map(|node| {
+                    usize::from(node.kind == Kind::Series && node.attr("ref") == Some(name))
+                        + references(&node.children, name)
+                })
+                .sum()
+        }
+        if self.snapshot.is_some() || references(self.nodes(), name) != 1 {
+            return Err("Bind one snapshot to a single matching series field.");
+        }
+        if values.len() > MAX_SAMPLES {
+            return Err("Use at most 10000 local samples.");
+        }
+        self.snapshot = Some((name.into(), crate::chart::Series::new(ids, values)?.into()));
+        Ok(())
+    }
+
     pub fn version(&self) -> u8 {
         self.version
+    }
+
+    pub(crate) fn series(&self, node: &Node) -> Option<std::sync::Arc<crate::chart::Series>> {
+        match (node.kind, node.attr("ref")) {
+            (Kind::Series, Some(name)) => self
+                .snapshot
+                .as_ref()
+                .filter(|(key, _)| key == name)
+                .map(|(_, data)| data.clone()),
+            (Kind::Series, None) => Some(
+                crate::chart::Series::inline(node)
+                    .expect("validated series")
+                    .into(),
+            ),
+            _ => None,
+        }
     }
 
     pub fn nodes(&self) -> &[Node] {
