@@ -1,11 +1,11 @@
 """Goals across the real CLI, terminal, supervisor and v1 socket."""
 
+import fcntl
 import json
 import pathlib
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 
 from programmable import BIN, answer, ask, call, cli, service
@@ -26,11 +26,11 @@ def test_delegation():
     replies = [
         '{"steps":[{"task":"write greeting"},{"task":"inspect it","deep":true}]}',
         ("echo Hello > greeting",),
-        "created greeting",
-        "read greeting",
+        '{"status":"complete","report":"created greeting"}',
+        '{"status":"complete","report":"read greeting"}',
         '{"verdict":"repair","evidence":"include punctuation"}',
         ("echo 'Hello!' > greeting",),
-        "corrected punctuation",
+        '{"status":"complete","report":"corrected punctuation"}',
         ("cat greeting",),
         '{"verdict":"pass","evidence":"verified greeting","idea":"localize","memory":{"key":"greeting","text":"Use formal greetings"}}',
     ]
@@ -71,6 +71,11 @@ def test_delegation():
         prefix = requests[1]["instructions"]
         assert instructions.strip() in prefix
         assert all(req["instructions"] == prefix for req in requests[1:])
+        shared = requests[1]["input"][0]["content"].split("</tny-context>")[0]
+        assert "write a formal greeting" in shared
+        assert all(
+            req["input"][0]["content"].startswith(shared) for req in requests[1:]
+        )
         for run, index in zip(result["runs"], [1, 2, 4, 5, 6, 8], strict=True):
             assert run["session"] in json.dumps(requests[index]["input"])
             assert run["session"] not in prefix
@@ -98,6 +103,11 @@ def test_delegation():
         )
         errors = cli(root, env, "goals", "api", data=lines).stdout.splitlines()
         assert ["error" in json.loads(line) for line in errors] == [True, True, False]
+        lines = b'{"v":1,"command":{"op":"add","text":"no"}}\n{"v":1,"command":{"op":"list"}}\n'
+        replies = cli(root, env, "goals", "api", "--permission-mode", "ask", data=lines)
+        assert [
+            "error" in json.loads(line) for line in replies.stdout.splitlines()
+        ] == [True, False]
     print("ok  delegation, repair, routing, scoped memory and protocol errors")
 
 
@@ -111,8 +121,6 @@ def until(f):
 
 
 def test_interrupted_worker():
-    waiting = threading.Event()
-    release = threading.Event()
     requests = []
 
     def fixture(h):
@@ -120,11 +128,9 @@ def test_interrupted_worker():
         if len(requests) == 1:
             answer(h, '{"steps":[{"task":"record one delivery"}]}')
         elif len(requests) == 2:
-            call(h, "echo delivered >> deliveries")
+            call(h, "echo delivered >> deliveries && sleep 2 && touch finished")
         else:
-            waiting.set()
-            release.wait(timeout=15)
-            h.close_connection = True
+            answer(h, "unexpected replay")
 
     with service(fixture) as (root, env):
         goal = goals(root, env, "add", "Deliver once")
@@ -132,17 +138,68 @@ def test_interrupted_worker():
             [BIN, "goals", "run"], env=env, cwd=root, stdout=subprocess.DEVNULL
         ) as supervisor:
             try:
-                assert waiting.wait(timeout=10)
-                assert (root / "deliveries").read_text() == "delivered\n"
+                until((root / "deliveries").exists)
+                assert not (root / "finished").exists()
             finally:
                 supervisor.kill()
-                release.set()
+        second = goals(root, env, "add", "wait for reconciliation")
         cli(root, env, "goals", "run")
+        assert goals(root, env, "list")["reconcile"] == goal["id"]
+        assert goals(root, env, "show", second["id"])["phase"] == "queued"
         recovered = goals(root, env, "show", goal["id"])
         assert recovered["phase"] == "blocked" and "unknown" in recovered["update"]
-        assert len(requests) == 3
+        until((root / "finished").exists)
+        assert len(requests) == 2
         assert (root / "deliveries").read_text() == "delivered\n"
+        goals(root, env, "cancel", goal["id"])
+        assert goals(root, env, "list")["reconcile"] is None
     print("ok  killing a supervisor after a terminal effect blocks replay on restart")
+
+
+def test_effort():
+    requests = []
+
+    def fixture(h):
+        request = h.body()
+        requests.append(request)
+        content = json.dumps(request["input"])
+        if "Plan the requested" in content:
+            answer(h, '{"steps":[{"task":"report","deep":true}]}')
+        elif "Independently check" in content:
+            answer(h, '{"verdict":"pass","evidence":"checked"}')
+        else:
+            answer(h, '{"status":"complete","report":"ready"}')
+
+    with service(fixture, openai=True) as (root, env):
+        goals(root, env, "add", "legacy", "--model", "gpt-4.1")
+        cli(root, env, "goals", "run")
+        assert len(requests) == 3
+        assert all("reasoning" not in req for req in requests)
+        requests.clear()
+        intent = "release checklist " * 600
+        goals(root, env, "add", intent)
+        cli(root, env, "goals", "run")
+        assert len(requests) == 3
+        prefix = requests[0]["input"][:2]
+        assert prefix[0]["role"] == "developer"
+        shared = prefix[1]["content"].split("</tny-context>")[0]
+        assert intent in shared
+        for req in requests[1:]:
+            assert req["input"][0] == prefix[0]
+            assert req["input"][1]["content"].startswith(shared)
+            assert req["reasoning"]["effort"] == "high"
+        requests.clear()
+        env["OPENAI_EFFORT"] = "xhigh"
+        goals(root, env, "add", "deep work")
+        cli(root, env, "goals", "run")
+        assert len(requests) == 3
+        assert all(req["reasoning"]["effort"] == "xhigh" for req in requests)
+        with terminal(BIN, root, env, cols=110) as t:
+            t.expect_all("done", "deep work", "checked")
+        with terminal(BIN, root, env, cols=110) as t:
+            t.send("new draft")
+            assert "deep work" not in t.expect("new draft")
+    print("ok  model-aware effort and stable developer and goal prefixes")
 
 
 def test_service():
@@ -155,7 +212,7 @@ def test_service():
         elif "Independently check" in content:
             answer(h, '{"verdict":"pass","evidence":"check complete"}')
         else:
-            answer(h, "ready")
+            answer(h, '{"status":"complete","report":"ready"}')
 
     with (
         service(fixture) as (root, env),
@@ -206,8 +263,34 @@ def test_tui():
     print("ok  proactive terminal notice preserves an unsent draft")
 
 
+def test_tui_reopen():
+    def fixture(h):
+        h.body()
+        answer(h, "invalid plan")
+
+    with service(fixture) as (root, env):
+        goal = goals(root, env, "add", "check outstanding question")
+        cli(root, env, "goals", "run")
+        lock = next(root.glob(".tny/workspaces/*/goals-v1/edit.lock"))
+        with terminal(BIN, root, env, cols=110) as t:
+            t.expect_all("blocked", "invalid plan")
+            t.send(f"/goals cancel \x1b[200~{goal['id']}\x1b[201~\r")
+            t.expect("Press Enter again")
+            with lock.open() as file:
+                fcntl.flock(file, fcntl.LOCK_EX)
+                t.send("\rstill typing")
+                t.expect("still typing")
+            t.expect_all("cancelled", "still typing")
+        assert goals(root, env, "show", goal["id"])["phase"] == "cancelled"
+    print(
+        "ok  offline question, pasted goal ID and responsive edits during lock contention"
+    )
+
+
 if __name__ == "__main__":
     test_delegation()
     test_interrupted_worker()
+    test_effort()
     test_service()
     test_tui()
+    test_tui_reopen()

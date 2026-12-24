@@ -249,10 +249,7 @@ impl Config {
             },
             strong: tny_kernel::goals::Pins {
                 model: setting("strong_model"),
-                effort: setting("strong_effort").or_else(|| {
-                    (provider == "openai" && base == OPENAI && model.starts_with("gpt-6"))
-                        .then(|| "high".into())
-                }),
+                effort: setting("strong_effort"),
             },
             home,
             root,

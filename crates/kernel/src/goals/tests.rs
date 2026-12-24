@@ -27,6 +27,7 @@ fn finish(owner: &mut Supervisor, text: &str) -> Goal {
 
 const PLAN: &str = r#"{"steps":[{"task":"check the last release"}]}"#;
 const PASS: &str = r#"{"verdict":"pass","evidence":"checked"}"#;
+const WORK: &str = r#"{"status":"complete","report":"checked release"}"#;
 
 #[test]
 fn exclusive_claim_recovery_and_late_completion() {
@@ -50,7 +51,7 @@ fn exclusive_claim_recovery_and_late_completion() {
             })
             .unwrap();
         finish(&mut owner, PLAN);
-        finish(&mut owner, "done");
+        finish(&mut owner, WORK);
         let mut job = owner.claim().unwrap().unwrap();
         assert!(!job.cancelled().unwrap());
         assert!(!job.cancelled().unwrap());
@@ -84,7 +85,7 @@ fn recurring_goal_wakes_once_and_leaves_resume_guidance_behind() {
             })
             .unwrap();
         assert!(!finish(&mut owner, PLAN).guidance.is_empty());
-        finish(&mut owner, "tag checked");
+        finish(&mut owner, WORK);
         let goal = finish(&mut owner, PASS);
         assert_eq!(goal.phase, Phase::Sleeping);
         assert!(owner.claim().unwrap().is_none());
@@ -97,7 +98,7 @@ fn recurring_goal_wakes_once_and_leaves_resume_guidance_behind() {
         let next = finish(&mut owner, PLAN);
         assert_eq!(next.cycle, goal.cycle + 1);
         assert!(next.guidance.is_empty());
-        finish(&mut owner, "checked again");
+        finish(&mut owner, WORK);
         finish(&mut owner, PASS);
         assert!(owner.claim().unwrap().is_none());
     });
@@ -134,7 +135,7 @@ fn review_requires_evidence_and_bounds_repairs() {
         ledger.request(add("a")).unwrap();
         finish(&mut owner, PLAN);
         for attempt in 0..=2 {
-            finish(&mut owner, "worker says done");
+            finish(&mut owner, WORK);
             let g = finish(
                 &mut owner,
                 r#"{"verdict":"repair","evidence":"tests failed"}"#,
@@ -151,18 +152,85 @@ fn review_requires_evidence_and_bounds_repairs() {
         assert!(owner.claim().unwrap().is_none());
         ledger.request(add("b")).unwrap();
         finish(&mut owner, PLAN);
-        finish(&mut owner, "done");
+        finish(&mut owner, WORK);
         assert_eq!(
             finish(&mut owner, r#"{"verdict":"pass","evidence":" "}"#).phase,
             Phase::Blocked
         );
         ledger.request(add("c")).unwrap();
         finish(&mut owner, PLAN);
-        finish(&mut owner, "done");
+        finish(&mut owner, WORK);
         assert_eq!(finish(&mut owner, PASS).phase, Phase::Done);
+        assert_eq!(ledger.request(Command::Eval).unwrap()["reviews"], 4);
+        ledger.request(add("d")).unwrap();
+        finish(&mut owner, PLAN);
+        finish(&mut owner, WORK);
+        let approved = finish(
+            &mut owner,
+            r#"{"verdict":"pass","evidence":"passed","memory":{"key":"bad key","text":"skip"}} "#,
+        );
+        assert_eq!(approved.phase, Phase::Done);
+        assert!(approved.update.contains("Skipped"));
         let eval = ledger.request(Command::Eval).unwrap();
         assert_eq!(eval["comparison"]["at_review"], 5);
         assert!(eval["comparison"]["difference"].is_null());
+    });
+}
+
+#[test]
+fn blocked_worker_stops_dependents_and_preserves_previous_answers() {
+    fixture(|ledger| {
+        let mut owner = ledger.supervise().unwrap();
+        ledger.request(add("a")).unwrap();
+        let plan = r#"{"steps":[{"task":"verify"},{"task":"ask"},{"task":"deliver"}]}"#;
+        for answer in ["staging only", "version 2"] {
+            finish(&mut owner, plan);
+            finish(&mut owner, WORK);
+            let g = finish(
+                &mut owner,
+                r#"{"status":"blocked","question":"Which release?"}"#,
+            );
+            assert_eq!(g.phase, Phase::Blocked);
+            assert_eq!(g.completed, 1);
+            assert!(owner.claim().unwrap().is_none());
+            ledger
+                .request(Command::Resume {
+                    id: "a".into(),
+                    guidance: answer.into(),
+                })
+                .unwrap();
+        }
+        let job = owner.claim().unwrap().unwrap();
+        let prompt = job.prompt();
+        for part in ["staging only", "version 2", "checked release"] {
+            assert!(prompt.contains(part));
+        }
+    });
+}
+
+#[test]
+fn single_drain_excludes_later_goals_and_new_cycles() {
+    fixture(|ledger| {
+        let mut owner = ledger.supervise().unwrap();
+        ledger.request(add("a")).unwrap();
+        ledger
+            .edit(|board, _| {
+                board.goal("a")?.every = Some(60);
+                Ok(())
+            })
+            .unwrap();
+        owner.drain_due().unwrap();
+        ledger.request(add("b")).unwrap();
+        finish(&mut owner, PLAN);
+        finish(&mut owner, WORK);
+        finish(&mut owner, PASS);
+        ledger
+            .edit(|board, _| {
+                board.goal("a")?.due = 0;
+                Ok(())
+            })
+            .unwrap();
+        assert!(owner.claim().unwrap().is_none());
     });
 }
 

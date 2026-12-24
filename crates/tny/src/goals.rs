@@ -89,7 +89,11 @@ pub fn display(result: &Value, detail: bool) -> Result<String> {
         if list.is_empty() {
             return Ok("No goals in this workspace".into());
         }
-        return Ok(list.iter().map(summary).collect::<Vec<_>>().join("\n"));
+        let mut lines = list.iter().map(summary).collect::<Vec<_>>();
+        if let Some(id) = result["reconcile"].as_str() {
+            lines.insert(0, recovery_notice(id));
+        }
+        return Ok(lines.join("\n"));
     }
     if result["phase"].is_string() {
         let mut output = summary(result);
@@ -118,6 +122,12 @@ pub fn display(result: &Value, detail: bool) -> Result<String> {
     Ok(clean(&serde_json::to_string_pretty(result)?))
 }
 
+pub fn recovery_notice(id: &str) -> String {
+    format!(
+        "Workspace paused. Inspect any surviving commands for {id}, then resume or cancel that goal."
+    )
+}
+
 pub async fn cli(cfg: Config, args: &Args) -> Result<()> {
     let ledger = ledger(&cfg)?;
     let words = args
@@ -128,8 +138,13 @@ pub async fn cli(cfg: Config, args: &Args) -> Result<()> {
         .collect::<Vec<_>>();
     match words.as_slice() {
         ["api"] => {
-            require_auto(&cfg)?;
-            api::exchange(ledger, tokio::io::stdin(), tokio::io::stdout()).await
+            api::exchange(
+                ledger,
+                !cfg.confirm,
+                tokio::io::stdin(),
+                tokio::io::stdout(),
+            )
+            .await
         }
         ["run"] | ["serve"] | ["serve", _] => {
             require_auto(&cfg)?;
@@ -143,6 +158,9 @@ pub async fn cli(cfg: Config, args: &Args) -> Result<()> {
                 controller::validate(source)?;
             }
             let owner = ledger.supervise()?;
+            if let Some(id) = owner.interrupted()? {
+                eprintln!("{}", recovery_notice(&id));
+            }
             let socket = words
                 .get(1)
                 .map(|path| api::Endpoint::bind(path))

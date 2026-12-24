@@ -12,34 +12,33 @@ use tokio::sync::watch;
 
 fn configure(base: &Config, job: &Job<'_>) -> Config {
     let mut cfg = base.clone();
-    let route = job.route(
-        &Pins {
-            model: Some(cfg.model.clone()),
-            effort: cfg.effort.clone(),
-        },
-        &cfg.strong,
-    );
-    cfg.model = job
-        .goal()
-        .pins
-        .model
-        .clone()
-        .or_else(|| cfg.pins.model.clone())
-        .or(route.model)
-        .unwrap();
+    let defaults = Pins {
+        model: Some(cfg.model.clone()),
+        effort: cfg.effort.clone(),
+    };
+    let mut upgrades = cfg.strong.clone();
+    if cfg.pins.model.is_some() {
+        upgrades.model = None;
+    }
+    cfg.model = job.route(&defaults, &upgrades).model.unwrap();
+    if cfg.pins.effort.is_some() {
+        upgrades.effort.clone_from(&cfg.pins.effort);
+    } else if upgrades.effort.is_none() && cfg.plan_eligible() {
+        upgrades.effort = automatic_effort(&cfg.model, cfg.effort.as_deref());
+    }
     cfg.effort = job
-        .goal()
-        .pins
+        .route(&defaults, &upgrades)
         .effort
-        .clone()
-        .or_else(|| cfg.pins.effort.clone())
-        .or(route.effort)
         .filter(|s| s != "default");
     cfg.goal_worker = true;
     if cfg.max_steps == 0 {
         cfg.max_steps = 16;
     }
     cfg
+}
+
+fn automatic_effort(model: &str, base: Option<&str>) -> Option<String> {
+    (model.starts_with("gpt-6") && !matches!(base, Some("xhigh" | "max"))).then(|| "high".into())
 }
 
 async fn execute(
@@ -123,6 +122,9 @@ pub async fn drive(
         !cfg.confirm && !cfg.ephemeral,
         "background execution requires a saved workspace in auto permission mode"
     );
+    if !continuous {
+        owner.drain_due()?;
+    }
     while !*stop.borrow() {
         if let Some(job) = owner.claim()? {
             let goal = execute(job, &cfg, harness.as_deref(), &mut stop).await?;

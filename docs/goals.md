@@ -21,8 +21,12 @@ tny goals resume ID 'I checked the interrupted run. The branch already exists. C
 
 In the TUI, use `/goal TEXT` and `/goals`. The same subcommands work after
 `/goals`, including `/goals every 3600 TEXT`. New results and questions appear
-in the terminal while you type. Use `/goals start` to supervise from a TUI
-until `/goals stop` or exit. Use `tny goals run` for a single drain of due work.
+in the terminal while you type. When you reopen Tiny, it shows outstanding
+questions and completed cycles since the last terminal check. Type
+`/goals cancel ` and paste an ID, then confirm with a second Enter. Pasting
+a whole command keeps it literal. Use `/goals start` to supervise from a TUI
+until `/goals stop` or exit. `tny goals run` handles one cycle per goal due
+at startup, including any repairs.
 Stopping during a turn can leave effects in the workspace. Inspect the recorded
 session before resuming. Cancel closes a goal permanently and requests interruption
 of its current turn. It cannot undo effects.
@@ -39,7 +43,10 @@ inspect and cancel, while submission and supervision require auto mode.
 1. A planner returns one to six ordered assignments. Each has an optional
    `deep` flag for harder reasoning.
 2. Each assignment gets a new saved session. Workers share the workspace,
-   run serially and receive reports from earlier steps in this cycle. A
+   run serially and receive reports from earlier steps, including retries.
+   A worker returns `{"status":"complete","report":"evidence"}` or
+   `{"status":"blocked","question":"what the user needs to decide"}`.
+   A blocked worker stops dependent assignments immediately. A
    foreground chat remains available. Use `tny session SESSION_ID` for the
    full journal of a stage. `--resume last` selects a foreground conversation.
 3. A fresh reviewer sees the goal and worker reports and can inspect the
@@ -50,13 +57,18 @@ inspect and cancel, while submission and supervision require auto mode.
    (60 seconds to 365 days) after the pass. Missed intervals coalesce into one
    cycle. The previous result is available to the next planner. A malformed
    response, execution error, exhausted repairs or uncertain interruption
-   blocks the goal until someone provides guidance.
+   blocks the goal until someone provides guidance. Resume instructions
+   accumulate in order through retries (16 KiB total). A successful routine
+   starts its next scheduled cycle with fresh guidance.
 
 The kernel stores a versioned snapshot under the workspace's `goals-v1`
 directory. Each edit takes a short exclusive lock and publishes via fsync and
 rename. A separate supervisor lock spans turns. Each stage records its unique
-session before dispatch. The next supervisor blocks abandoned claims instead
-of repeating a possibly completed operation. The ledger retains the last 32
+session before dispatch. An abrupt exit can leave shell commands running.
+The next supervisor pauses the entire workspace queue. Check the goal shown
+in `tny goals list`, inspect any surviving processes and their effects, then
+resume or cancel the interrupted goal to release the queue. If the interruption
+occurred during cancellation, confirm with another cancel. The ledger retains the last 32
 stage records per goal. Saved sessions have their own journals. Snapshot edits
 scale with ledger size, so this implementation targets a personal workspace.
 
@@ -67,9 +79,9 @@ scale with ledger size, so this implementation targets a personal workspace.
   reviews and resumed work use the provider's `strong_model` and `strong_effort`
   settings when present (also available as e.g. `OPENAI_STRONG_MODEL` and
   `OPENAI_STRONG_EFFORT`). The default OpenAI GPT-6 configuration raises
-  effort to high for these stages. Routing stays fixed inside a turn. Goal data
-  and the stage session ID go into the stage prompt, so workers with the
-  same workspace instructions share a stable policy prefix.
+  effort to high for these stages when the selected model is in that family
+  and effort is below high. Routing stays fixed inside a turn. Workspace
+  instructions and goal text precede the role, assignment and session ID.
   Separate sessions can incur cold cache reads. Inspect per-stage usage with
   `tny goals show ID --json`.
 - Pass `--goal-activity` when starting the supervisor to share the six most
@@ -90,7 +102,7 @@ scale with ledger size, so this implementation targets a personal workspace.
   local to the worker session. `tny goals eval` lists the last 40 reviews, worker
   controller hashes, requests and elapsed time. Every five reviews Tiny compares
   pass rates for work with and without a net controller edit. A rate needs
-  three observations in its group. Different task difficulty can affect the
+  three observations in its group. Only valid verdicts count. Different task difficulty can affect the
   difference, so Tiny leaves promotion of a controller to the user.
 
 ## Client and plugin contract
@@ -121,7 +133,7 @@ same client-generated goal ID and payload when retrying add after disconnect.
 | Operation | Fields | Result |
 | --- | --- | --- |
 | add | text, optional id, every (seconds), pins | goal |
-| list | | revision and goal summaries, newest first |
+| list | | revision, reconcile (interrupted goal ID or null), goal summaries newest first |
 | show, cancel | id | goal with plan and runs |
 | resume | id, guidance | requeued blocked goal |
 | memory | | pending and saved entries |
@@ -157,10 +169,11 @@ Muse's shared computer informed the persistent workspace and client boundary.
 
 Memory tests cover updates, stale candidates, abstention and expiration.
 The periodic comparison uses observed outcomes. The quality gate runs a
-bounded TLA+ model against transitions generated from Rust, including a
-negative control for replay. It checks ordering, finality, recovery and
-the requirement for review. Model judgment and filesystem durability are
-outside the proof. Offline fixtures exercise terminal execution, recovery,
+bounded TLA+ model against transitions generated from Rust, including
+negative controls for replay and dispatch with an unresolved command. It checks
+ordering, finality, crash recovery and the requirement for review. Model
+judgment and filesystem durability are outside the proof. Offline fixtures
+exercise terminal execution, recovery,
 the socket SDK and the TUI.
 [LongMemEval](https://arxiv.org/abs/2410.10813) ·
 [OpenAI evaluation guide](https://developers.openai.com/blog/eval-skills)

@@ -416,6 +416,21 @@ impl App {
         }
         ensure!(text.len() <= 4 << 20, "clipboard text exceeds 4 MiB");
         let e = &mut self.work[i].editor;
+        if !e.literal
+            && e.at == e.text.len()
+            && e.form.is_none()
+            && matches!(
+                e.text.as_str(),
+                "/goals cancel "
+                    | "/goals show "
+                    | "/goals resume "
+                    | "/goals keep "
+                    | "/goals forget "
+            )
+            && tny_kernel::store::name(text.trim()).is_ok()
+        {
+            e.pasted_goal = Some(format!("{}{}", e.text, text.trim()));
+        }
         e.literal = true;
         e.insert(&ui::clean(&text.replace("\r\n", "\n").replace('\r', "\n")).replace('\t', "    "));
         e.hidden = true;

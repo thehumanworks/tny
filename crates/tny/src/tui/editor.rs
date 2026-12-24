@@ -94,6 +94,7 @@ pub struct Editor {
     pub text: String,
     pub at: usize,
     pub literal: bool,
+    pub pasted_goal: Option<String>,
     pub form: Option<Form>,
     pub menu: Menu,
     pub queued: Option<bool>,
@@ -106,6 +107,7 @@ pub struct Editor {
 
 impl Editor {
     pub fn set(&mut self, text: impl Into<String>) {
+        self.pasted_goal = None;
         self.browsing = None;
         self.review = None;
         self.card_reply = None;

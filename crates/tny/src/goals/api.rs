@@ -8,6 +8,7 @@ use tokio::{
 
 pub(super) async fn exchange(
     ledger: Ledger,
+    allow_execution: bool,
     input: impl AsyncRead + Unpin,
     mut output: impl AsyncWrite + Unpin,
 ) -> Result<()> {
@@ -27,7 +28,7 @@ pub(super) async fn exchange(
             line.pop() == Some(b'\n'),
             "expected newline-terminated request up to 64 KiB"
         );
-        let reply = ledger.exchange(&line);
+        let reply = ledger.exchange_with_permission(&line, allow_execution);
         output.write_all(format!("{reply}\n").as_bytes()).await?;
         output.flush().await?;
     }
@@ -69,7 +70,7 @@ pub(super) async fn listen(endpoint: Option<Endpoint>, ledger: Ledger) -> Result
         let ledger = ledger.clone();
         tokio::spawn(async move {
             let (read, write) = stream.into_split();
-            let _ = exchange(ledger, read, write).await;
+            let _ = exchange(ledger, true, read, write).await;
         });
     }
 }

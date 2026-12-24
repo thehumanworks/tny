@@ -303,6 +303,17 @@ impl App {
             return Ok(());
         }
         let literal = e.literal;
+        if literal
+            && let Some(prefix) = e.pasted_goal.take()
+            && (text == prefix
+                || (prefix.starts_with("/goals resume ")
+                    && text.starts_with(&format!("{prefix} "))))
+        {
+            e.literal = false;
+            self.screen
+                .print(" Press Enter again to run this goal command or Ctrl-C to discard");
+            return Ok(());
+        }
         if self.current().draft.is_some() {
             self.restore_draft();
             self.refresh();

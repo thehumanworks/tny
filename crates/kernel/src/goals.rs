@@ -73,6 +73,13 @@ impl Phase {
     fn running(self) -> bool {
         matches!(self, Self::Planning | Self::Working | Self::Verifying)
     }
+
+    fn runnable(self) -> bool {
+        matches!(
+            self,
+            Self::Queued | Self::Ready | Self::Checking | Self::Sleeping
+        )
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -90,6 +97,13 @@ struct Plan {
 }
 
 #[derive(Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+enum WorkResult {
+    Complete { report: String },
+    Blocked { question: String },
+}
+
+#[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Verdict {
     Pass,
@@ -103,7 +117,7 @@ struct Review {
     verdict: Verdict,
     evidence: String,
     idea: Option<String>,
-    memory: Option<Note>,
+    memory: Option<Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
@@ -115,6 +129,8 @@ pub struct Pins {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Run {
+    #[serde(default)]
+    pub passed: bool,
     pub session: String,
     pub stage: Phase,
     pub started: u64,
@@ -181,6 +197,7 @@ impl Goal {
         };
         self.phase = self.phase.next(action)?;
         self.runs.push(Run {
+            passed: false,
             session: journal::id()?,
             stage: self.phase,
             started: now,
@@ -203,7 +220,7 @@ impl Goal {
         Ok(())
     }
 
-    fn accept(&mut self, now: u64, output: String, memory: &mut Memory) -> Result<()> {
+    fn accept(&mut self, now: u64, mut output: String, memory: &mut Memory) -> Result<()> {
         use Phase::*;
         check(&output, 32 * 1024)?;
         let action = match self.phase {
@@ -217,6 +234,16 @@ impl Goal {
                 Action::Planned
             }
             Working => {
+                match serde_json::from_str(&output).context("invalid worker result")? {
+                    WorkResult::Complete { report } => {
+                        check(&report, 32 * 1024)?;
+                        output = report;
+                    }
+                    WorkResult::Blocked { question } => {
+                        check(&question, 4096)?;
+                        return self.block(now, &question);
+                    }
+                }
                 self.completed += 1;
                 if self.completed == self.plan.len() {
                     Action::Last
@@ -234,8 +261,13 @@ impl Goal {
                 self.idea = review.idea;
                 match review.verdict {
                     Verdict::Pass => {
-                        if let Some(note) = review.memory {
-                            memory.propose(note, &self.id, now)?;
+                        if let Some(value) = review.memory {
+                            let suggestion = serde_json::from_value(value)
+                                .map_err(anyhow::Error::from)
+                                .and_then(|note| memory.propose(note, &self.id, now));
+                            if suggestion.is_err() {
+                                self.update.push_str("\nSkipped invalid memory suggestion.");
+                            }
                         }
                         if let Some(interval) = self.every {
                             self.due = now.saturating_add(interval);
@@ -260,6 +292,7 @@ impl Goal {
         self.phase = self.phase.next(action)?;
         let run = self.runs.last_mut().context("missing active run")?;
         run.finished = Some(now);
+        run.passed = matches!(self.phase, Done | Sleeping);
         run.report = if run.stage == Phase::Verifying {
             self.update.clone()
         } else {
@@ -302,6 +335,11 @@ pub enum Command {
 
 #[derive(Default, Deserialize, Serialize)]
 struct Board {
+    // Survives abrupt process death, including a cancellation still in flight.
+    #[serde(default)]
+    executing: Option<String>,
+    #[serde(default)]
+    reconcile: Option<String>,
     revision: u64,
     goals: Vec<Goal>,
     memory: Memory,
@@ -367,6 +405,7 @@ impl Board {
             }
             List => Ok(json!({
                 "revision": self.revision,
+                "reconcile": self.reconcile,
                 "goals": self.goals.iter().rev().map(|g| json!({
                     "id":g.id,"text":g.text,"phase":g.phase,"due":g.due,"every":g.every,
                     "cycle":g.cycle,"completed":g.completed,"steps":g.plan.len(),
@@ -375,6 +414,9 @@ impl Board {
             })),
             Show { id } => Ok(json!(self.goal(&id)?)),
             Cancel { id } => {
+                if self.reconcile.as_ref() == Some(&id) {
+                    self.reconcile = None;
+                }
                 let goal = self.goal(&id)?;
                 if goal.phase.running() {
                     goal.block(
@@ -389,9 +431,19 @@ impl Board {
             }
             Resume { id, guidance } => {
                 check(&guidance, 4096)?;
+                if self.reconcile.as_ref() == Some(&id) {
+                    self.reconcile = None;
+                }
                 let goal = self.goal(&id)?;
                 goal.phase = goal.phase.next(Action::Resume)?;
-                goal.guidance = guidance;
+                if !goal.guidance.is_empty() {
+                    goal.guidance.push('\n');
+                }
+                goal.guidance.push_str(&guidance);
+                ensure!(
+                    goal.guidance.len() <= 16384,
+                    "guidance full, start a new goal"
+                );
                 goal.due = now;
                 Ok(json!(goal))
             }
@@ -420,6 +472,10 @@ impl Ledger {
 
     /// One request per line. Keep parse and domain errors local to each request.
     pub fn exchange(&self, line: &[u8]) -> Value {
+        self.exchange_with_permission(line, true)
+    }
+
+    pub fn exchange_with_permission(&self, line: &[u8], allow_execution: bool) -> Value {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Request {
@@ -430,6 +486,14 @@ impl Ledger {
             ensure!(line.len() <= 65536, "request exceeds 64 KiB");
             let request: Request = serde_json::from_slice(line)?;
             ensure!(request.v == 1, "unsupported protocol version");
+            ensure!(
+                allow_execution
+                    || !matches!(
+                        request.command,
+                        Command::Add { .. } | Command::Resume { .. }
+                    ),
+                "unattended goals require auto permission mode"
+            );
             self.request(request.command)
         })();
         match reply {
@@ -475,9 +539,12 @@ impl Ledger {
         owner
             .try_lock()
             .context("another goal supervisor is running")?;
-        if self.read()?.goals.iter().any(|g| g.phase.running()) {
+        let snapshot = self.read()?;
+        if snapshot.executing.is_some() || snapshot.goals.iter().any(|g| g.phase.running()) {
             self.edit(|board, now| {
+                board.reconcile = board.executing.take();
                 for goal in board.goals.iter_mut().filter(|g| g.phase.running()) {
+                    board.reconcile = Some(goal.id.clone());
                     goal.block(now, "Supervisor interrupted. Inspect the session before resuming. Outcome unknown.")?;
                 }
                 Ok(())
@@ -487,6 +554,7 @@ impl Ledger {
             ledger: self.clone(),
             _owner: owner,
             idle: None,
+            drain: None,
         })
     }
 }
@@ -495,6 +563,7 @@ pub struct Supervisor {
     ledger: Ledger,
     _owner: File,
     idle: Option<Idle>,
+    drain: Option<std::collections::HashSet<String>>,
 }
 
 struct Idle {
@@ -510,6 +579,26 @@ pub struct Job<'a> {
 }
 
 impl Supervisor {
+    pub fn interrupted(&self) -> Result<Option<String>> {
+        Ok(self.ledger.read()?.reconcile)
+    }
+
+    /// Limit this supervisor to one cycle of each goal currently due.
+    pub fn drain_due(&mut self) -> Result<()> {
+        let time = now()?;
+        let snapshot = self.ledger.read()?;
+        self.drain = Some(
+            snapshot
+                .goals
+                .into_iter()
+                .filter(|g| g.due <= time && g.phase.runnable())
+                .map(|g| g.id)
+                .collect(),
+        );
+        self.idle = None;
+        Ok(())
+    }
+
     pub fn claim(&mut self) -> Result<Option<Job<'_>>> {
         let time = now()?;
         let stamp = self.ledger.stamp();
@@ -519,16 +608,16 @@ impl Supervisor {
         {
             return Ok(None);
         }
-        let next = self
-            .ledger
-            .read()?
+        let board = self.ledger.read()?;
+        if board.reconcile.is_some() || board.executing.is_some() {
+            self.idle = Some(Idle { stamp, wake: None });
+            return Ok(None);
+        }
+        let next = board
             .goals
             .into_iter()
             .filter(|g| {
-                matches!(
-                    g.phase,
-                    Phase::Queued | Phase::Ready | Phase::Checking | Phase::Sleeping
-                )
+                g.phase.runnable() && self.drain.as_ref().is_none_or(|ids| ids.contains(&g.id))
             })
             .min_by_key(|g| g.due)
             .map(|g| (g.id, g.due));
@@ -545,6 +634,7 @@ impl Supervisor {
             }
             goal.claim(now)?;
             let goal = goal.clone();
+            board.executing = Some(id);
             let memories = board.memory.recall(&goal.text);
             Ok(Some((goal, memories)))
         })?;
@@ -578,7 +668,8 @@ impl Job<'_> {
     }
 
     pub fn finish(self, result: Result<String>, metrics: Option<Metrics>) -> Result<Goal> {
-        self.owner.ledger.edit(|board, now| {
+        let finished = self.owner.ledger.edit(|board, now| {
+            board.executing = None;
             let goal = board
                 .goals
                 .iter_mut()
@@ -595,11 +686,16 @@ impl Job<'_> {
             run.metrics = metrics;
             if let Err(error) = result.and_then(|text| goal.accept(now, text, &mut board.memory)) {
                 goal.block(now, &format!("{error:#}"))?;
-            }
-            if self.goal.phase == Phase::Verifying {
+            } else if self.goal.phase == Phase::Verifying {
                 board.evaluation.record(goal);
             }
             Ok(goal.clone())
-        })
+        })?;
+        if !matches!(finished.phase, Phase::Ready | Phase::Checking)
+            && let Some(ids) = &mut self.owner.drain
+        {
+            ids.remove(&finished.id);
+        }
+        Ok(finished)
     }
 }

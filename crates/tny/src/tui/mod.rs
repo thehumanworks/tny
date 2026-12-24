@@ -139,6 +139,7 @@ impl Worker {
 
 enum Update {
     GoalsStopped(Result<()>),
+    GoalReply(u64, Result<(String, bool)>),
     GoalNotice(u64, String),
     Files(u64, Result<Files>),
     Models(u64, Result<Vec<Model>>),
@@ -155,6 +156,7 @@ enum Event {
 
 struct App {
     supervisor: Option<tokio::sync::watch::Sender<bool>>,
+    goal_requests: Option<tokio::task::JoinHandle<()>>,
     monitor: Option<tokio::task::JoinHandle<()>>,
     work: Vec<Worker>,
     active: usize,
@@ -205,6 +207,7 @@ pub async fn start(cfg: Config, args: &Args) -> Result<()> {
     }
     let mut app = App {
         supervisor: None,
+        goal_requests: None,
         monitor: None,
         work: vec![worker],
         active: 0,
@@ -283,6 +286,9 @@ pub async fn start(cfg: Config, args: &Args) -> Result<()> {
                 app.dirty=true;
             }
         }
+    }
+    if let Some(pending) = app.goal_requests.take() {
+        pending.await?;
     }
     for i in 0..app.work.len() {
         app.publish(i, State::Clear, "");
@@ -605,6 +611,14 @@ impl App {
                 self.supervisor = None;
                 result?;
                 self.screen.print(" Goal supervisor stopped");
+            }
+            Update::GoalReply(epoch, result) if epoch == self.file_epoch => {
+                let (text, queued) = result?;
+                self.screen.print(format!(" {SKY}Goals{CLEAR}\n{text}"));
+                if queued && self.supervisor.is_none() {
+                    self.screen
+                        .print(format!(" {SOFT}If no service is running, use /goals start"));
+                }
             }
             Update::GoalNotice(epoch, notice) if epoch == self.file_epoch => {
                 self.screen.print(format!(" {MINT}Goal  {CLEAR}{notice}"));
