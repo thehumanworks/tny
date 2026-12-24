@@ -161,7 +161,7 @@ After verifying that commit, confirm the name, version and publishing
 rights on crates.io. Authenticate with Cargo or supply the standard
 `CARGO_REGISTRY_TOKEN` through your environment. Keep tokens out of the
 flake and shell history. The following command publishes only `tny-ui`
-to crates.io at the workspace version. A published version cannot be replaced.
+to crates.io at the version in `crates/ui/Cargo.toml`. Tiny keeps its own workspace version. A published version cannot be replaced.
 
 ```sh
 nix develop -c make ui-publish

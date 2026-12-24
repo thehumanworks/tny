@@ -31,6 +31,8 @@ jobs:
       - name: Test the standalone executable
         run: |
           make size
+          ui_version=$(cargo metadata --locked --no-deps --format-version 1 | node -p 'JSON.parse(require("fs").readFileSync(0)).packages.find(p => p.name === "tny-ui").version')
+          test "$(build/tny-ui --version)" = "tny-ui $ui_version"
           python3 tests/ui.py build/tny-ui
           node tests/harness.mjs build
           node tests/signin.mjs build

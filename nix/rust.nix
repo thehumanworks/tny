@@ -4,8 +4,10 @@ let
   flags = if uiOnly then [ "-p" "tny-ui" ] else [ "--workspace" ];
   manifest = builtins.fromTOML (builtins.readFile ../Cargo.toml);
   tools = [ openssh ] ++ lib.optionals stdenv.hostPlatform.isLinux [ sox wl-clipboard xclip ];
-  version = (builtins.fromJSON (builtins.readFile ../release.json)).version;
-in assert manifest.workspace.package.version == version;
+  tinyVersion = (builtins.fromJSON (builtins.readFile ../release.json)).version;
+  uiVersion = (builtins.fromTOML (builtins.readFile ../crates/ui/Cargo.toml)).package.version;
+  version = if uiOnly then uiVersion else tinyVersion;
+in assert manifest.workspace.package.version == tinyVersion;
 rustPlatform.buildRustPackage {
   inherit pname version;
   src = lib.fileset.toSource {

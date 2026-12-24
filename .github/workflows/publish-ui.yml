@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Released tny-ui version without a prefix (for example 1.1.1)'
+        description: 'Released tny-ui version without a prefix (for example 1.1.2)'
         required: true
         type: string
       sha256:
@@ -43,7 +43,8 @@ jobs:
           echo "RUSTFLAGS=-C linker=/usr/bin/cc" >> "$GITHUB_ENV"
       - name: Test and compare the tagged crate without credentials
         run: |
-          test "$(node -p 'require("./release.json").version')" = "$VERSION"
+          actual=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "tny-ui") | .version')
+          test "$actual" = "$VERSION"
           cargo test --locked -p tny-ui
           cargo test --locked -p tny-ui --no-default-features
           cargo package --locked --registry crates-io -p tny-ui

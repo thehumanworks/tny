@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 REPORT = ROOT / ".cache/ui/package"
 TARGET = ROOT / ".cache/ui/package-target"
 NAME = "tny-ui"
-VERSION = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"][
+VERSION = tomllib.loads((ROOT / "crates/ui/Cargo.toml").read_text())["package"][
     "version"
 ]
 STEM = f"{NAME}-{VERSION}"

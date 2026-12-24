@@ -4,6 +4,8 @@ Write a short Markdown document with native controls. Render it in a terminal, p
 
 ## Install for an agent
 
+Install the CLI with `cargo install tny-ui --locked` (Rust 1.94.1 or newer). Agent installation is available from 1.1.2.
+
 Choose one command after installing this CLI at a stable path. The selected agent must be on PATH for MCP registration. Add `--dry-run` to preview the command and paths without writing files or running an agent.
 
 ```sh
