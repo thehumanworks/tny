@@ -32,7 +32,9 @@ Send(kind) ==
      THEN /\ phase' = "Start" /\ prompt' = sent' /\ accepts' = TRUE
           /\ lane' = [lane EXCEPT ![sent'] = "Prompt"]
           /\ UNCHANGED <<waiting, late>>
-     ELSE LET to == IF kind = "Steer" /\ accepts THEN "Steer" ELSE "Queue"
+     ELSE LET redirect == stop /\ waiting = Empty
+              to == IF redirect \/ (kind = "Steer" /\ (accepts \/ stop))
+                    THEN "Steer" ELSE "Queue"
           IN /\ waiting' = Step(waiting, to, sent')[1]
              /\ lane' = [lane EXCEPT ![sent'] = to]
              /\ late' = IF stop THEN late \cup {sent'} ELSE late
@@ -81,7 +83,7 @@ Answer ==
 Take(at, next, carried) ==
   /\ phase = at
   /\ LET step == Step(waiting, "Join", 0) IN
-     IF step[2] = 0
+     IF step[2] = 0 \/ (stop /\ Design # "Open")
      THEN phase' = next /\ asked' = carried /\ UNCHANGED <<waiting, journal, joined>>
      ELSE /\ waiting' = step[1] /\ journal' = Append(journal, step[2])
           /\ joined' = joined \cup {step[2]} /\ UNCHANGED <<phase, asked>>
@@ -112,7 +114,7 @@ Turn == Record \/ Decide("Join") \/ Decide("Tools") \/ Answer \/ Join
 Next == Send("Steer") \/ Send("Queue") \/ Stop \/ Finish \/ Turn \/ Fail
 \* Each task keeps running and commands return. A turn that infers again and
 \* again need not end.
-Endless == Init /\ [][Next]_vars /\ WF_vars(Finish) /\ WF_vars(Turn)
+Endless == Init /\ [][Next]_vars /\ WF_vars(Finish) /\ WF_vars(Turn) /\ SF_vars(Cancel)
            /\ SF_vars(Decide("Join"))
 Spec == Endless /\ SF_vars(Answer)
 

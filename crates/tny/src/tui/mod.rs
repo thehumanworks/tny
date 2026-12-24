@@ -52,7 +52,7 @@ struct Worker {
     stop: Option<oneshot::Sender<()>>,
     confirm: Option<(String, oneshot::Sender<bool>)>,
     waiting: Inputs,
-    // Set while the running turn accepts steering.
+    // Account accepting steering for the running turn or its redirect.
     account: Option<Credentials>,
     unread: bool,
     failed: bool,
@@ -143,8 +143,15 @@ impl Worker {
     }
     /// While a turn runs, a message steers it unless it asks to be queued or
     /// needs a turn of its own.
-    fn wait(&self, prompt: Prompt, queue: bool) {
+    fn wait(&mut self, prompt: Prompt, queue: bool) {
         let mut waiting = self.waiting.lock().unwrap();
+        // During cancellation the first input starts the next turn, exactly
+        // as if Finish had already arrived. Later steering must stay behind it.
+        if self.stop.is_none() && waiting.counts() == (0, 0) {
+            self.account = prompt.account();
+            waiting.steer(prompt);
+            return;
+        }
         match &self.account {
             Some(turn) if !queue && prompt.joins(turn) => waiting.steer(prompt),
             _ => waiting.queue(prompt),
@@ -154,9 +161,10 @@ impl Worker {
         if let Some(tx) = self.stop.take() {
             let _ = tx.send(());
         }
-        // The turn may run a little longer. What is sent now waits for the next.
+        // Detach the old turn before accepting steering for its replacement.
         self.account = None;
         self.waiting.lock().unwrap().clear();
+        self.waiting = Inputs::default();
         self.confirm = None;
     }
 }
@@ -724,13 +732,28 @@ mod tests {
         let prompt = || Prompt::new(&cfg, "next".into(), vec![]);
         let mut worker = Worker::new(cfg.clone(), None, 1);
         let counts = |worker: &Worker| worker.waiting.lock().unwrap().counts();
+        let stopped = worker.waiting.clone();
+        worker.stop = Some(oneshot::channel().0);
         worker.account = prompt().account();
         worker.wait(prompt(), false);
         worker.wait(prompt(), true);
         assert_eq!(counts(&worker), (1, 1));
         worker.stop();
         assert_eq!(counts(&worker), (0, 0));
-        worker.wait(prompt(), false);
-        assert_eq!(counts(&worker), (0, 1));
+        let send = |text: &str| Prompt::new(&cfg, text.into(), vec![]);
+        worker.wait(send("redirect"), false);
+        worker.wait(send("first"), false);
+        worker.wait(send("later"), true);
+        assert!(stopped.lock().unwrap().join().is_none());
+        let next = worker.waiting.lock().unwrap().start().unwrap();
+        assert_eq!(next.text, "redirect");
+        worker.stop = Some(oneshot::channel().0);
+        worker.account = next.account();
+        worker.wait(send("second"), false);
+        let mut waiting = worker.waiting.lock().unwrap();
+        assert_eq!(waiting.join().unwrap().text, "first");
+        assert_eq!(waiting.join().unwrap().text, "second");
+        assert!(waiting.join().is_none());
+        assert_eq!(waiting.start().unwrap().text, "later");
     }
 }

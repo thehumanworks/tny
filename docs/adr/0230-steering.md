@@ -16,8 +16,9 @@ just before the next model request. `/queue` keeps a message for its own turn.
   after the results, so recording it there could leave it unanswered.
 - **Leftovers.** The UI and the turn share one pair of lanes. Whatever a turn did
   not take starts the next turn, steering first. Nothing is handed back.
-- **Ctrl-C** discards both lanes. The stopped turn accepts no more steering, so
-  a message sent right after Ctrl-C always gets the next turn.
+- **Ctrl-C** clears and detaches both lanes. The first message after Ctrl-C
+  starts the next turn. Its steering uses fresh lanes so messages sent during
+  shutdown keep their order with messages sent after the new turn starts.
 - **Account.** Steering must have been sent under the account the turn uses.
   After a switch, a message waits for its own turn and its own account.
 - **Attachments.** Images steer. Audio and video wait for their own turn, since an
