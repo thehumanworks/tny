@@ -13,7 +13,7 @@ runCommand "tny-tested-${tny.version}" {
   node ${../tests/harness.mjs} ${tny}/bin
   node ${../tests/signin.mjs} ${tny}/bin
   export SSL_CERT_FILE="$PWD/missing-ca-bundle"
-  ${tny}/bin/tny --ephemeral harness show >/dev/null
+  ${tny}/bin/tny --ephemeral agent show >/dev/null
   cmp ${tny}/share/tny/tny.lua <(${tny}/bin/tny rex)
   touch "$out"
 ''

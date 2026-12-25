@@ -259,8 +259,8 @@ def adapt(binary, cwd, env, key, model):
     with provider(key, model) as (auth, server):
         turn = run(
             {**env, **auth},
-            "Teach yourself one new behavior in this session. Use tny harness show to inspect "
-            "your controller and then tny harness apply to install your Lua replacement. "
+            "Teach yourself one new behavior in this session. Use tny agent show to inspect "
+            "your controller and then tny agent apply to install your Lua replacement. "
             "For a future start event with an exact prompt of the form 'mirror HEX' "
             "(HEX is a nonempty string of lowercase hex digits), answer with the digits "
             "in reverse order, directly in Lua, without inference or terminal calls. "
@@ -268,9 +268,9 @@ def adapt(binary, cwd, env, key, model):
             "commands. After installation reply briefly.",
         )
         tools = turn["tool_calls"]
-        assert any(item["command"].strip() == "tny harness show" for item in tools)
+        assert any(item["command"].strip() == "tny agent show" for item in tools)
         assert any(
-            item["command"].startswith("tny harness apply")
+            item["command"].startswith("tny agent apply")
             and item["status"] == "success"
             for item in tools
         )

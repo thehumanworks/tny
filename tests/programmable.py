@@ -175,10 +175,10 @@ end"""
         assert [x["name"] for x in req["tools"]] == ["terminal"]
         seen.append(req)
         if len(seen) == 1:
-            call(h, "tny harness show")
+            call(h, "tny agent show")
         elif len(seen) == 2:
             assert "return function(e)" in req["input"][-2]["output"]
-            call(h, "tny harness apply <<'LUA'\n" + code + "\nLUA", "terminal_2")
+            call(h, "tny agent apply <<'LUA'\n" + code + "\nLUA", "terminal_2")
         else:
             answer(h, "default again")
 
@@ -195,24 +195,40 @@ end"""
         bad.write_text("return function() while true do end end")
         cli(root, env, "ask", *command, "--harness", bad, "health", status=1)
         assert "changed" in ask(root, env, *command, "health")["output"]
-        cli(root, env, "harness", "save", "doctor", *command)
-        cli(root, env, "harness", "save", "../escape", *command, status=1)
-        cli(root, env, "harness", "save", "doctor", "--harness", bad, status=1)
-        assert cli(root, env, "harness", "list").stdout.strip() == b"doctor"
+        help_text = cli(root, env, "--help").stdout
+        assert b"--agent <NAME|FILE>" in help_text and b"harness" not in help_text
+        cli(root, env, "agent", "save", "doctor", *command)
+        cli(root, env, "agent", "save", "../escape", *command, status=1)
+        cli(root, env, "agent", "save", "doctor", "--agent", bad, status=1)
+        assert cli(root, env, "agent", "list").stdout.strip() == b"doctor"
+        cli(root, env, "ask", *command, "--agent", "doctor", "health", status=2)
         other = root / "elsewhere"
         other.mkdir()
+        local = """return function(e)
+  if #e.commands > 0 then return {run=e.commands} end
+  return {answer="local"}
+end"""
+        (other / "doctor").write_text(local)
+        (other / "local.lua").write_text(local)
         named = ask(other, env, "--agent", "doctor", "health")
         assert "changed" in named["output"]
+        assert ask(other, env, "--agent", "./doctor", "health")["output"] == "local"
+        cli(other, env, "agent", "save", "copy", "--agent", "local.lua")
+        assert ask(other, env, "--agent", "copy", "health")["output"] == "local"
+        legacy = cli(other, env, "harness", "show", "--harness", "doctor")
+        assert legacy.stdout.decode() == local
         cli(other, env, "ask", "--agent", "missing", "health", status=1)
         assert ask(root, env, *command, "fault")["output"] == "default again"
         assert ask(root, env, *command, "health")["output"] == "default again"
         assert len(seen) == 4
         assert "changed" not in str(ask(root, env, "unrelated session"))
         with terminal(BIN, root, env) as t:
-            t.send("/harness load doctor\r")
+            t.send("/agent load doctor\r")
             t.expect("Controller installed")
-            t.send("/harness save global\r")
-            t.expect("Saved harness: global")
+            t.send("/agent save global\r")
+            t.expect("Saved agent: global")
+            t.send("/harness load copy\r")
+            t.expect("Controller installed")
         assert "changed" in ask(other, env, "health")["output"]
         assert ask(root, env, *command, "health")["output"] == "default again"
     print(

@@ -167,7 +167,7 @@ async function promptCache() {
       return {infer=true, context="Current step: " .. e.kind}
     end`)
     writeFileSync(cwd + '/AGENTS.md', 'Workspace policy')
-    const first = await ask(['printf receipt'], ['--harness', harness], 0, [2048, 2304])
+    const first = await ask(['printf receipt'], ['--agent', harness], 0, [2048, 2304])
     const [start, tool] = requests
     assert.equal(start.input[0].role, 'developer')
     assert.match(start.input[0].content, /You are Tiny/)

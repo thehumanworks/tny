@@ -109,13 +109,13 @@ async fn start(args: Args) -> Result<u8> {
                 println!("{}  {}", safe(&m.id), safe(&m.label));
             }
         }
-        Some("harness") => {
+        Some("agent" | "harness") => {
             let action = args.words.get(1).map_or("show", String::as_str);
             if action == "list" {
                 println!("{}", control::agents(&cfg)?);
             } else {
                 let source = if let Some(id) = &args.resume {
-                    ensure!(args.harness.is_none(), "choose --resume or --harness");
+                    ensure!(args.harness.is_none(), "choose --resume or an agent file");
                     control::open(&cfg, Some(id))?.source().to_owned()
                 } else {
                     control::initial(&cfg, args.harness.as_deref())?
@@ -126,13 +126,13 @@ async fn start(args: Args) -> Result<u8> {
                     ("save", 3) => {
                         ensure!(
                             args.resume.is_some() || args.harness.is_some() || args.agent.is_some(),
-                            "specify --resume ID, --agent NAME or --harness FILE"
+                            "specify --resume ID or --agent NAME|FILE"
                         );
                         let name = &args.words[2];
                         control::save(&cfg, name, &source)?;
-                        println!("Saved harness: {name}");
+                        println!("Saved agent: {name}");
                     }
-                    _ => bail!("use harness show, list or save NAME"),
+                    _ => bail!("use tny agent show, list or save NAME"),
                 }
             }
         }

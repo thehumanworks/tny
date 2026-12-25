@@ -341,7 +341,7 @@ def test_controller():
 
     def setup(root, env):
         (root / "offline.lua").write_text(OFFLINE)
-        return ["--harness", "offline.lua"]
+        return ["--agent", "offline.lua"]
 
     with tiny(setup=setup) as (model, t, root):
         t.send("measure\r")
