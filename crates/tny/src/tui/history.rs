@@ -1,32 +1,74 @@
 use crate::input::Key;
 use std::{collections::VecDeque, sync::Arc};
-use tny_ui::{CLEAR, MINT, SOFT, cells, clip};
+use tny_ui::{CLEAR, CopyButton, MINT, SOFT, Section, cells, clip};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
+
+#[derive(Default)]
+pub(super) struct Entry {
+    pub text: String,
+    pub copies: Vec<CopyButton>,
+    pub section: Option<Section>,
+}
+
+impl Entry {
+    pub fn bytes(&self) -> usize {
+        self.text.len() + self.copies.iter().map(|b| b.text.len()).sum::<usize>()
+    }
+}
+
+#[derive(Clone)]
+struct Line {
+    text: Arc<str>,
+    copies: Vec<CopyButton>,
+    section: Option<Section>,
+}
 
 // The terminal keeps its own scrollback. This bounded copy supports keys that
 // tmux or a terminal forwards to Tiny instead of scrolling its own history.
 #[derive(Default)]
 pub struct History {
-    lines: VecDeque<Arc<str>>,
+    lines: VecDeque<Line>,
     bytes: usize,
 }
 
 impl History {
-    pub fn push(&mut self, text: &str) {
+    pub fn push(&mut self, text: &str, mut copies: Vec<CopyButton>, section: Option<Section>) {
         // A Kitty transmission must never be replayed as a control sequence.
         let text = if text.starts_with("\x1b_G") {
             " ◈ image"
         } else {
             text
         };
-        for line in text.split('\n') {
+        // Side-by-side components are placed in column order.
+        copies.sort_by_key(|button| button.row);
+        let mut copies = copies.into_iter().peekable();
+        for (row, line) in text.split('\n').enumerate() {
+            let mut buttons = Vec::new();
+            while let Some(button) = copies.next_if(|b| b.row == row) {
+                self.bytes += button.text.len();
+                buttons.push(button);
+            }
             self.bytes += line.len();
-            self.lines.push_back(Arc::from(line));
+            self.lines.push_back(Line {
+                text: Arc::from(line),
+                copies: buttons,
+                section: section.clone(),
+            });
             while self.bytes > 8 << 20 || self.lines.len() > 16384 {
-                self.bytes -= self.lines.pop_front().unwrap().len();
+                let old = self.lines.pop_front().unwrap();
+                self.bytes -=
+                    old.text.len() + old.copies.iter().map(|b| b.text.len()).sum::<usize>();
             }
         }
+    }
+
+    pub fn has_buttons(&self, height: usize) -> bool {
+        self.lines
+            .iter()
+            .rev()
+            .take(height)
+            .any(|line| !line.copies.is_empty())
     }
 
     fn layout(&self, width: usize, visible: usize, skip: usize) -> Reader {
@@ -37,6 +79,8 @@ impl History {
             top: 0,
             visible,
             restore: String::new(),
+            expanded: None,
+            notice: None,
         };
         reader.layout(width);
         reader.top = reader.lines.len().saturating_sub(visible);
@@ -53,30 +97,87 @@ impl History {
             .collect()
     }
 
-    pub fn reader(&self, width: usize, visible: usize) -> Option<Reader> {
+    pub fn reader(&self, width: usize, visible: usize) -> Reader {
         let mut reader = self.layout(width, visible, 0);
-        if reader.top == 0 {
-            return None;
-        }
         for (_, line) in &reader.lines[reader.top..] {
             reader.restore.push_str(line);
             reader.restore.push_str(CLEAR);
             reader.restore.push_str("\r\n");
         }
-        Some(reader)
+        reader
     }
 }
 
 pub struct Reader {
-    source: VecDeque<Arc<str>>,
+    source: VecDeque<Line>,
     width: usize,
     lines: Vec<(usize, Arc<str>)>,
     top: usize,
     visible: usize,
     restore: String,
+    expanded: Option<usize>,
+    pub notice: Option<&'static str>,
 }
 
 impl Reader {
+    pub fn toggle(&mut self, id: usize) {
+        self.expanded = (self.expanded != Some(id)).then_some(id);
+        let width = std::mem::take(&mut self.width);
+        self.layout(width);
+        self.top = self.lines.partition_point(|(index, _)| *index < id);
+    }
+
+    pub fn latest(&mut self) -> bool {
+        let Some(id) = self.source.iter().rposition(|line| line.section.is_some()) else {
+            return false;
+        };
+        self.toggle(id);
+        true
+    }
+
+    pub fn expanded(&self) -> bool {
+        self.expanded.is_some()
+    }
+
+    /// A live click counts back from the measured composer. In scrollback
+    /// the same source rows are addressed from the top of the viewport.
+    pub fn click(&mut self, x: usize, y: usize, bottom: Option<usize>) -> Option<Arc<str>> {
+        self.notice = None;
+        let row = match bottom {
+            Some(end) => self.lines.len().checked_sub(end.checked_sub(y)?)?,
+            None => self.top + y,
+        };
+        let (id, line) = self.lines.get(row)?;
+        let source = &self.source[*id];
+        let first = self.lines.partition_point(|(index, _)| index < id);
+        if self.expanded == Some(*id) {
+            if row != first {
+                return None;
+            }
+            let section = source.section.as_ref()?;
+            let (_, button) = section.header(self.width - 1, true);
+            if button.at(x, 0) {
+                return Some(button.text);
+            }
+        } else {
+            // A wide grapheme can wrap early and leave the last cell empty.
+            if x >= cells(line) {
+                return None;
+            }
+            let col = x + self.lines[first..row]
+                .iter()
+                .map(|(_, part)| cells(part))
+                .sum::<usize>();
+            if let Some(button) = source.copies.iter().find(|b| b.at(col, b.row)) {
+                return Some(button.text.clone());
+            }
+        }
+        if source.section.is_some() && x < cells(line) {
+            self.toggle(*id);
+        }
+        None
+    }
+
     fn layout(&mut self, width: usize) {
         if width == self.width {
             return;
@@ -86,7 +187,16 @@ impl Reader {
         self.width = width;
         let lines = &mut self.lines;
         lines.clear();
-        for (i, line) in self.source.iter().enumerate() {
+        for (i, source) in self.source.iter().enumerate() {
+            if self.expanded == Some(i)
+                && let Some(section) = &source.section
+            {
+                let (header, _) = section.header(width - 1, true);
+                lines.push((i, header.into()));
+                lines.extend(section.body(width - 1).into_iter().map(|s| (i, s.into())));
+                continue;
+            }
+            let line = &source.text;
             if cells(line) <= width && !line.contains('\t') {
                 lines.push((i, line.clone()));
                 continue;
@@ -121,6 +231,7 @@ impl Reader {
     }
 
     pub fn navigate(&mut self, key: &Key, height: usize) -> bool {
+        self.notice = None;
         let page = height.saturating_sub(3).max(1);
         self.top = match key {
             Key::PageUp => self.top.saturating_sub(page),
@@ -132,6 +243,10 @@ impl Reader {
             Key::WheelDown => self.top + 3,
             _ => return false,
         };
+        if self.expanded.is_some() {
+            self.top = self.top.min(self.lines.len().saturating_sub(1));
+            return true;
+        }
         self.top < self.lines.len().saturating_sub(self.visible)
     }
 
@@ -149,7 +264,15 @@ impl Reader {
             end,
             self.lines.len()
         );
-        rows.push(format!(" {MINT}↑ {SOFT}{}{CLEAR}", clip(&label, width - 4)));
+        let hint = if self.expanded() {
+            "Tap ▾ to collapse · ↑↓ scroll · Esc live"
+        } else {
+            &label
+        };
+        rows.push(format!(
+            " {MINT}↑ {SOFT}{}{CLEAR}",
+            clip(self.notice.unwrap_or(hint), width - 4)
+        ));
         rows
     }
 

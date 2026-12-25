@@ -1,7 +1,7 @@
 use super::{
     App, Key, WorkerId,
     editor::{Editor, Kind},
-    history::{History, Reader},
+    history::{Entry, History, Reader},
 };
 use crate::input::Pointer;
 use std::io::{self, Write};
@@ -29,6 +29,7 @@ enum Buffer {
 
 #[derive(Default)]
 struct Targets {
+    copies: Vec<CopyButton>,
     owner: Option<WorkerId>,
     hits: Vec<Hit>,
     drag: input::Capture,
@@ -141,20 +142,26 @@ impl Screen {
     pub async fn navigation(&mut self, key: &Key, confirming: bool) -> bool {
         let (width, height) = self.dims;
         if self.reader.is_none() {
-            if !matches!(key, Key::PageUp | Key::WheelUp) {
+            if !matches!(key, Key::PageUp | Key::WheelUp | Key::Ctrl('y')) {
                 return matches!(key, Key::PageDown | Key::WheelDown);
             }
-            if super::terminal::tmux_history(*key == Key::WheelUp).await {
+            if !matches!(key, Key::Ctrl('y'))
+                && !self.history.has_buttons(16384)
+                && super::terminal::tmux_history(*key == Key::WheelUp).await
+            {
                 return true;
             }
             let visible = match self.buffer {
                 Buffer::Card { visible } => visible,
                 _ => height.saturating_sub(self.height),
             };
-            let Some(mut reader) = self.history.reader(width, visible) else {
-                return true;
+            let mut reader = self.history.reader(width, visible);
+            let opened = if matches!(key, Key::Ctrl('y')) {
+                reader.latest()
+            } else {
+                reader.navigate(key, height)
             };
-            if reader.navigate(key, height) {
+            if opened {
                 self.reader = Some(reader);
             }
             return true;
@@ -168,6 +175,7 @@ impl Screen {
             || matches!(
                 key,
                 Key::PageDown
+                    | Key::Ctrl('y')
                     | Key::Down
                     | Key::WheelDown
                     | Key::End
@@ -210,6 +218,58 @@ impl Screen {
 
     pub(super) fn cancel_drag(&mut self) {
         self.targets.drag.clear();
+    }
+
+    pub(super) fn frame_click(
+        &mut self,
+        owner: WorkerId,
+        x: usize,
+        y: usize,
+    ) -> Option<std::sync::Arc<str>> {
+        self.cancel_drag();
+        let t = &self.targets;
+        if t.dims != self.dims || self.dims != size() || x >= self.dims.0 || y >= self.dims.1 {
+            return None;
+        }
+        if let Some(reader) = &mut self.reader {
+            if y >= self.dims.1 - 1 {
+                return None;
+            }
+            let open = reader.expanded();
+            let copy = reader.click(x, y, None);
+            if open && !reader.expanded() {
+                self.resume();
+            }
+            return copy;
+        }
+        if t.owner != Some(owner) || !self.output.is_empty() {
+            return None;
+        }
+        let origin = t.top?;
+        if let Some(row) = y.checked_sub(origin)
+            && let Some(button) = t.copies.iter().find(|b| b.at(x, row))
+        {
+            return Some(button.text.clone());
+        }
+        let bottom = match self.buffer {
+            Buffer::Card { visible } => visible,
+            _ => origin,
+        };
+        if y >= bottom {
+            return None;
+        }
+        let mut reader = self.history.reader(self.dims.0, bottom);
+        let copy = reader.click(x, y, Some(bottom));
+        if reader.expanded() {
+            self.reader = Some(reader);
+        }
+        copy
+    }
+
+    pub(super) fn copied(&mut self, message: &'static str) {
+        if let Some(reader) = &mut self.reader {
+            reader.notice = Some(message);
+        }
     }
 
     pub(super) fn page_card(&mut self, owner: WorkerId, card: &mut Canvas, forward: bool) -> bool {
@@ -260,9 +320,17 @@ impl Screen {
         write!(w, "\r\x1b[2K\x1b[C\x1b[J\r")
     }
     pub fn print(&mut self, s: impl AsRef<str>) {
-        self.history.push(s.as_ref());
-        self.output.push_str(s.as_ref());
-        if s.as_ref().contains('\x1b') {
+        self.write_entry(s.as_ref(), Vec::new(), None);
+    }
+
+    pub(super) fn entry(&mut self, entry: Entry) {
+        self.write_entry(&entry.text, entry.copies, entry.section);
+    }
+
+    fn write_entry(&mut self, s: &str, copies: Vec<CopyButton>, section: Option<Section>) {
+        self.history.push(s, copies, section);
+        self.output.push_str(s);
+        if s.contains('\x1b') {
             self.output.push_str(CLEAR);
         }
         self.output.push('\n');
@@ -327,6 +395,13 @@ impl Screen {
         }
         let cut = rows.len().saturating_sub(height);
         rows.drain(..cut);
+        self.targets.copies.retain_mut(|button| {
+            if reading || button.row < cut {
+                return false;
+            }
+            button.row -= cut;
+            true
+        });
         let cursor = cursor.saturating_sub(cut);
         hits.retain_mut(|h| {
             if h.row < cut {
@@ -336,6 +411,10 @@ impl Screen {
             true
         });
         let pointer = !reading && !hits.is_empty();
+        let clickable = !reading
+            && (pointer
+                || !self.targets.copies.is_empty()
+                || self.history.has_buttons(height.saturating_sub(rows.len())));
         let fullscreen_card = self.fullscreen && pointer;
         if !fullscreen_card || (!self.output.is_empty() && !self.park_cursor()) {
             self.close_card();
@@ -346,7 +425,7 @@ impl Screen {
         self.controls.clear();
         let mode = if pointer {
             Some(1002)
-        } else if self.fullscreen || reading {
+        } else if self.fullscreen || reading || clickable {
             Some(1000)
         } else {
             None
@@ -354,7 +433,7 @@ impl Screen {
         self.mouse(&mut w, mode)?;
         let t = &mut self.targets;
         let changed = t.dims != self.dims || t.owner != Some(owner);
-        if !pointer || changed {
+        if !clickable || changed {
             t.drag.clear();
             t.top = None;
         }
@@ -363,7 +442,7 @@ impl Screen {
             t.top = Some(0);
             false
         } else {
-            pointer
+            clickable
                 && t.inline_origin(
                     height - rows.len(),
                     changed || !self.output.is_empty(),
@@ -373,7 +452,7 @@ impl Screen {
         t.drag.reconcile(&hits);
         t.hits = hits;
         t.dims = self.dims;
-        t.owner = pointer.then_some(owner);
+        t.owner = clickable.then_some(owner);
         if reading {
             match self.buffer {
                 Buffer::CanSwitch => {
@@ -596,6 +675,7 @@ fn draft(e: &Editor, width: usize, parked: bool) -> (Vec<String>, usize, usize) 
 impl App {
     pub(super) fn draw(&mut self) -> io::Result<()> {
         self.screen.dims = size();
+        self.screen.targets.copies.clear();
         if self.screen.reading() {
             return self
                 .screen
@@ -612,9 +692,10 @@ impl App {
         }
         let agent = &mut self.work[index];
         if let Some(form) = &mut agent.reviews.active {
-            let frame = form.render(w - 1, h - 1, &ui::Theme::default(), ui::Images::Text);
+            let frame = form.render_copyable(w - 1, h - 1, &ui::Theme::default(), ui::Images::Text);
             let (x, y) = frame.cursor.unwrap_or_default();
             let mut rows = frame.ansi();
+            self.screen.targets.copies = frame.copies;
             let hint = self
                 .alert
                 .as_deref()
@@ -628,8 +709,12 @@ impl App {
         let mut tail = Vec::new();
         if !agent.streaming.is_empty() {
             let (rows, editable) = agent.streaming.marked_frame(w - 1);
-            for row in rows {
-                self.screen.print(row);
+            if !rows.is_empty() {
+                self.screen.entry(Entry {
+                    text: rows.join("\n"),
+                    copies: agent.streaming.take_copies(),
+                    section: None,
+                });
             }
             agent.sync_card();
             tail = editable;
@@ -761,7 +846,8 @@ impl App {
         // arrives. The editable line follows the latest complete line.
         let mut chat = if interactive {
             let following = room.saturating_sub(height + info.len() + tail.len());
-            let view = card.chat(w - 1, height, following);
+            let view = card.chat_copyable(w - 1, height, following);
+            self.screen.targets.copies = view.copies;
             hits = view.hits;
             view.rows
         } else {
@@ -779,6 +865,9 @@ impl App {
             let available = room - info.len();
             let prior = self.screen.history.tail(w, available - chat.len());
             *visible = prior.len();
+            for button in &mut self.screen.targets.copies {
+                button.row += prior.len();
+            }
             for hit in &mut hits {
                 hit.row += prior.len();
             }

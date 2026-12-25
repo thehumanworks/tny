@@ -69,7 +69,7 @@ const server = createServer(async (req, res) => {
         assert.match(request.input[0].content, /You are Tiny/)
         assert.match(request.instructions, /tny context ~/)
         if (interactive) {
-            assert.deepEqual(request.reasoning, {effort: 'high'})
+            assert.deepEqual(request.reasoning, {effort: 'high', summary: 'auto'})
             assert.deepEqual(request.input.slice(0, previousInput.length), previousInput)
             previousInput = request.input
         }

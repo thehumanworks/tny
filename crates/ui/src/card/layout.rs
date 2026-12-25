@@ -66,6 +66,35 @@ impl Hit {
 pub struct Layout {
     pub rows: Vec<String>,
     pub hits: Vec<Hit>,
+    pub copies: Vec<CopyButton>,
+}
+
+impl Layout {
+    fn split_tail(&mut self, at: usize) -> Self {
+        let mut tail = self
+            .copies
+            .split_off(self.copies.partition_point(|b| b.row < at));
+        for button in &mut tail {
+            button.row -= at;
+        }
+        Self {
+            rows: self.rows.split_off(at),
+            copies: tail,
+            ..Self::default()
+        }
+    }
+
+    pub fn append(&mut self, mut part: Layout) {
+        for target in &mut part.hits {
+            target.row += self.rows.len();
+        }
+        for button in &mut part.copies {
+            button.row += self.rows.len();
+        }
+        self.rows.extend(part.rows);
+        self.hits.extend(part.hits);
+        self.copies.extend(part.copies);
+    }
 }
 
 pub(crate) fn bar(p: f64, width: usize) -> String {
@@ -269,9 +298,89 @@ fn content(c: &Card, inner: usize, line: &mut impl FnMut(String) -> usize) {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Surface {
-    Chat,
-    Controls,
+    Chat { copy: bool },
+    Controls { copy: bool },
     Panel,
+}
+
+impl Surface {
+    fn copy(self) -> bool {
+        match self {
+            Self::Chat { copy } | Self::Controls { copy } => copy,
+            Self::Panel => true,
+        }
+    }
+
+    fn controls_only(self) -> bool {
+        matches!(self, Self::Controls { .. })
+    }
+}
+
+fn card_text(c: &Card, values: &Values, surface: Surface) -> String {
+    let mut lines = Vec::new();
+    if !surface.controls_only() {
+        for (name, value) in &c.metrics {
+            lines.push(format!("{name}\t{}", value.label(c.units.get(name))));
+        }
+        if !c.trend.is_empty() {
+            lines.push(
+                c.trend
+                    .iter()
+                    .map(|v| v.0.to_string())
+                    .collect::<Vec<_>>()
+                    .join("\t"),
+            );
+        }
+        if let Some(Measure(percent)) = c.progress {
+            lines.push(format!("{percent}%"));
+        }
+        for (name, value) in &c.bars {
+            lines.push(format!("{name}\t{}", value.0));
+        }
+        for row in &c.table {
+            lines.push(
+                row.iter()
+                    .map(|cell| cell.label(None))
+                    .collect::<Vec<_>>()
+                    .join("\t"),
+            );
+        }
+        for (label, stage) in &c.steps {
+            lines.push(format!("{label}\t{stage:?}"));
+        }
+        if !c.text.is_empty() {
+            lines.push(c.text.clone());
+        }
+    }
+    if let Some(slider) = &c.slider {
+        lines.push(format!(
+            "{} = {}",
+            slider.name,
+            values.slider.unwrap_or(slider.value)
+        ));
+    }
+    for item in &c.checks {
+        lines.push(format!(
+            "[{}] {}",
+            if values.checked(item) { "x" } else { " " },
+            item.label
+        ));
+    }
+    for item in &c.choices {
+        let mark = if values.choice.as_ref() == Some(&item.key) {
+            "x"
+        } else {
+            " "
+        };
+        lines.push(format!("[{mark}] {}", item.label));
+        if surface == Surface::Panel && item.label != item.value {
+            lines.push(item.value.clone());
+        }
+    }
+    if lines.is_empty() {
+        lines.push(c.title.clone());
+    }
+    lines.join("\n")
 }
 
 fn render_card(
@@ -317,7 +426,7 @@ fn render_card(
             line(format!("{PANEL}{accent}{part}"));
         }
     }
-    if surface != Surface::Controls {
+    if !surface.controls_only() {
         content(c, inner, &mut line);
     }
     let mut hits = Vec::new();
@@ -431,8 +540,16 @@ fn render_card(
         }
         *index += 1;
     }
-    rows.push(format!("{FAINT}╰{}╯{CLEAR}", "─".repeat(inner + 2)));
-    Layout { rows, hits }
+    let mut copies = Vec::new();
+    if !surface.copy() {
+        rows.push(format!("{FAINT}╰{}╯{CLEAR}", "─".repeat(inner + 2)));
+    } else {
+        let text = card_text(c, values, surface);
+        let (line, button) = CopyButton::footer(width, rows.len(), &text);
+        rows.push(line);
+        copies.push(button);
+    }
+    Layout { rows, hits, copies }
 }
 
 impl Canvas {
@@ -596,16 +713,20 @@ impl Canvas {
     /// A paged chat viewport plus up to `following` extra rows reserved
     /// for the newest prose after a card. Earlier rows stay pageable.
     pub fn chat(&self, width: usize, height: usize, following: usize) -> Layout {
-        self.arrange(
-            width,
-            height,
-            if self.focused() {
-                Surface::Controls
-            } else {
-                Surface::Chat
-            },
-            following,
-        )
+        self.arrange(width, height, self.surface(false), following)
+    }
+
+    /// Like chat, with copy targets for a host that handles clipboard writes.
+    pub fn chat_copyable(&self, width: usize, height: usize, following: usize) -> Layout {
+        self.arrange(width, height, self.surface(true), following)
+    }
+
+    fn surface(&self, copy: bool) -> Surface {
+        if self.focused() {
+            Surface::Controls { copy }
+        } else {
+            Surface::Chat { copy }
+        }
     }
 
     /// Keep information visible while moving between controls in a standalone viewer.
@@ -614,38 +735,62 @@ impl Canvas {
     }
 
     fn arrange(&self, width: usize, height: usize, surface: Surface, following: usize) -> Layout {
-        let controls_only = surface == Surface::Controls;
+        let controls_only = surface.controls_only();
         let width = width.clamp(12, 4096);
+        let prose = |text: &str| {
+            if surface.copy() {
+                stream::framed_markdown(text, width)
+            } else {
+                Layout {
+                    rows: markdown(text, width),
+                    ..Layout::default()
+                }
+            }
+        };
         let mut view = Layout::default();
-        let mut latest = Vec::new();
+        let mut latest = Layout::default();
         let mut blocks = self.blocks.as_slice();
         if following > 0
             && let Some((Block::Prose(text), rest)) = blocks.split_last()
         {
             blocks = rest;
-            latest = markdown(text, width);
+            latest = prose(text);
         }
-        let prior = latest.len().saturating_sub(following);
+        let prior = latest.rows.len().saturating_sub(following);
+        let tail = latest.split_tail(prior);
         if height == 0 {
-            view.rows.extend(latest.into_iter().skip(prior));
-            return view;
+            return tail;
         }
         let mut index = 0;
         let defaults = Values::default();
         let focus = self.focused().then_some(self.selected);
         for block in blocks {
             match block {
-                Block::Prose(s) if !controls_only => view.rows.extend(markdown(s, width)),
+                Block::Prose(s) if !controls_only => view.append(prose(s)),
                 #[cfg(feature = "terminal")]
                 Block::Preview(doc) if !controls_only => {
-                    view.rows.extend(driver::preview(doc, width))
+                    if !surface.copy() {
+                        view.rows.extend(driver::preview(doc, width));
+                    } else {
+                        let frame = ui::Session::new(doc.clone(), "", 0).render_copyable(
+                            width,
+                            usize::MAX,
+                            &ui::Theme::default(),
+                            ui::Images::Text,
+                        );
+                        view.append(Layout {
+                            rows: frame.ansi(),
+                            copies: frame.copies,
+                            ..Layout::default()
+                        });
+                    }
                 }
                 Block::Card(c) => {
                     if controls_only && !(index..index + c.controls()).contains(&self.selected) {
                         index += c.controls();
                         continue;
                     }
-                    let mut part = render_card(
+                    let part = render_card(
                         c,
                         width,
                         self.values.get(&c.id).unwrap_or(&defaults),
@@ -654,19 +799,13 @@ impl Canvas {
                         surface,
                         self.revision,
                     );
-                    for target in &mut part.hits {
-                        target.row += view.rows.len();
-                    }
-                    view.rows.extend(part.rows);
-                    view.hits.extend(part.hits);
+                    view.append(part);
                 }
                 _ => {}
             }
         }
-        if controls_only {
-            latest.drain(..prior);
-        } else {
-            view.rows.extend(latest.drain(..prior));
+        if !controls_only {
+            view.append(latest);
         }
         if view.rows.len() > height {
             let total = view.rows.len();
@@ -685,6 +824,13 @@ impl Canvas {
             .min(total - height);
             view.rows.drain(..start);
             view.rows.truncate(height);
+            view.copies.retain_mut(|button| {
+                if !(start..start + height).contains(&button.row) {
+                    return false;
+                }
+                button.row -= start;
+                true
+            });
             view.hits.retain_mut(|hit| {
                 if !(start..start + height).contains(&hit.row) {
                     return false;
@@ -729,7 +875,7 @@ impl Canvas {
                 });
             }
         }
-        view.rows.extend(latest);
+        view.append(tail);
         view
     }
 }

@@ -23,6 +23,8 @@ use tny_kernel::journal::{Call, Media, Message};
 pub struct Reply {
     pub handoff: bool,
     pub text: String,
+    // Displayable provider text stays separate from opaque replay data.
+    pub summary: String,
     pub calls: Vec<Call>,
     pub replay: Option<V>,
     pub usage: V,
@@ -216,7 +218,15 @@ async fn anthropic(
                 item["name"].as_str().unwrap_or(""),
                 &item["input"].to_string(),
             )?,
-            Some("thinking" | "redacted_thinking") => thinking.push(item),
+            Some("thinking" | "redacted_thinking") => {
+                if item["type"] == "thinking"
+                    && let Some(text) = item["thinking"].as_str()
+                {
+                    reply.summary.push_str(text);
+                    reply.summary.push('\n');
+                }
+                thinking.push(item);
+            }
             _ => {}
         }
     }
@@ -227,6 +237,7 @@ async fn anthropic(
 }
 
 pub struct Request<'a> {
+    pub summaries: bool,
     pub cfg: &'a Config,
     pub auth: &'a Credentials,
     pub prefix: Option<&'a str>,

@@ -156,7 +156,7 @@ def viewer():
         terminal(
             BIN,
             pathlib.Path(tmp),
-            os.environ.copy(),
+            dict(os.environ, SSH_TTY="/dev/pts/1"),
             "listen",
             name,
             cols=75,
@@ -166,6 +166,7 @@ def viewer():
         ) as t,
         server(name) as c,
     ):
+        t.tmux("set-option", "-s", "set-clipboard", "on")
         initial = c.call(
             {
                 "cards": [
@@ -239,8 +240,17 @@ def viewer():
         view = t.expect("‹ 1 ›")
         assert "☑ Lint" in view
         t.size(48, 16)
-        view = t.expect("╰" + "─" * 46 + "╯")
+        view = t.expect("╰" + "─" * 40 + "[Copy]╯")
         assert "Submit  Ctrl-S" in view
+        t.send(tap(view, "[Copy]", 44))
+        t.expect("Copy sent")
+        assert t.tmux("show-buffer").splitlines() == [
+            "Jobs = 1",
+            "[x] Lint",
+            "[ ] Run",
+            "[ ] Inspect",
+            "Inspect the output",
+        ]
         t.send(tap(view, "○ Run"))
         view = t.expect("● Run")
         t.send(tap(view, "Submit", 39))

@@ -2,6 +2,10 @@
 
 mod card;
 mod chart;
+#[cfg(feature = "terminal")]
+pub mod clipboard;
+mod section;
+pub use section::{CopyButton, Section};
 pub mod document;
 #[cfg(feature = "terminal")]
 pub mod driver;

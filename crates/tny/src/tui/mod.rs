@@ -17,6 +17,7 @@ use crate::{
 };
 use anyhow::Result;
 use editor::{Catalog, Editor, Kind};
+use history::Entry;
 use screen::Screen;
 use std::{
     collections::VecDeque,
@@ -56,7 +57,7 @@ struct Worker {
     account: Option<Credentials>,
     unread: bool,
     failed: bool,
-    backlog: VecDeque<String>,
+    backlog: VecDeque<Entry>,
     streaming: Stream,
     reviews: review::Reviews,
     card_stats: Option<String>,
@@ -315,7 +316,10 @@ pub async fn start(cfg: Config, args: &Args) -> Result<()> {
                         app.screen.position(row);
                         continue;
                     }
-                    if !matches!(key,Key::Alternate(_)|Key::Ignore|Key::Osc(_)|Key::Graphics|Key::Palette|Key::Focus(_)){app.alert=None;}
+                    if !matches!(key, Key::Alternate(_) | Key::Ignore | Key::Osc(_) | Key::Graphics
+                        | Key::Palette | Key::Focus(_) | Key::Pointer(input::Pointer::Up, ..)) {
+                        app.alert = None;
+                    }
                     if let Err(e)=app.key(key).await{app.fail(e);}
                 }else{app.quit();}
                 app.dirty=true;
@@ -430,19 +434,40 @@ impl App {
         });
     }
     fn line(&mut self, i: usize, text: impl Into<String>) {
+        self.entry(
+            i,
+            Entry {
+                text: text.into(),
+                ..Entry::default()
+            },
+        );
+    }
+
+    fn section(&mut self, i: usize, section: Section) {
+        let (text, button) = section.header(self.screen.dims.0 - 1, false);
+        self.entry(
+            i,
+            Entry {
+                text,
+                copies: vec![button],
+                section: Some(section),
+            },
+        );
+    }
+
+    fn entry(&mut self, i: usize, entry: Entry) {
         if self.active == i {
-            self.screen.print(text.into());
+            self.screen.entry(entry);
         } else {
             let a = &mut self.work[i];
-            let text = text.into();
-            let mut bytes = a.backlog.iter().map(String::len).sum::<usize>() + text.len();
+            let mut bytes = a.backlog.iter().map(Entry::bytes).sum::<usize>() + entry.bytes();
             while a.backlog.len() >= 128 || bytes > 4 << 20 {
                 let Some(old) = a.backlog.pop_front() else {
                     break;
                 };
-                bytes -= old.len();
+                bytes -= old.bytes();
             }
-            a.backlog.push_back(text);
+            a.backlog.push_back(entry);
             a.unread = true;
         }
     }
@@ -456,11 +481,20 @@ impl App {
             return;
         }
         card.action(Action::Close);
-        let mut rows = card.render(w - 1);
+        let Layout {
+            mut rows, copies, ..
+        } = card.chat_copyable(w - 1, usize::MAX, 0);
         if let Some(stats) = worker.card_stats.take() {
             rows.extend(screen::stats(&stats, w));
         }
-        self.line(i, rows.join("\n"));
+        self.entry(
+            i,
+            Entry {
+                text: rows.join("\n"),
+                copies,
+                section: None,
+            },
+        );
     }
 
     fn start_job(&mut self, i: usize, prompt: Prompt) -> Result<()> {
@@ -480,7 +514,7 @@ impl App {
         a.account = prompt.account();
         a.failed = false;
         a.status = "Starting".into();
-        a.streaming = Stream::default();
+        a.streaming = Stream::with_copy();
         let key = a.key;
         let answer = a.return_audio.take();
         let mut prompt = prompt;
@@ -544,7 +578,15 @@ impl App {
                 a.reviews.receive(&a.id, a.key, docs);
                 a.sync_card();
                 if !rows.is_empty() {
-                    self.line(i, rows.join("\n"));
+                    let copies = a.streaming.take_copies();
+                    self.entry(
+                        i,
+                        Entry {
+                            text: rows.join("\n"),
+                            copies,
+                            section: None,
+                        },
+                    );
                 }
             }
             Notice::Image(image) => self.show_image(i, image),
@@ -554,10 +596,10 @@ impl App {
                 a.status = "Thinking".into();
                 self.publish(i, State::Working, "Thinking");
             }
+            Notice::Reasoning(summary) => self.section(i, Section::reasoning(&summary)),
             Notice::Running(s) => {
                 let line = clip(s.lines().next().unwrap_or(""), self.screen.dims.0 - 5);
                 a.status = format!("Running {line}");
-                self.line(i, format!(" {SKY}$ {line}"));
                 self.publish(i, State::Working, "Running a command");
             }
             Notice::Confirm(cmd, tx) => {
@@ -568,16 +610,8 @@ impl App {
                 }
                 self.publish(i, State::Permission, "Approve terminal command");
             }
-            Notice::Receipt { ok, text } => {
-                let mut lines = text.lines();
-                let status = lines.next().unwrap_or("");
-                let snippet = lines.next().unwrap_or("");
-                let color = if ok { SOFT } else { ROSE };
-                let line = clip(
-                    if snippet.is_empty() { status } else { snippet },
-                    self.screen.dims.0 - 6,
-                );
-                self.line(i, format!(" {FAINT}╰─ {color}{line}"));
+            Notice::Receipt { command, ok, text } => {
+                self.section(i, Section::terminal(&command, &text, ok))
             }
             Notice::Stats(u) => {
                 // Retain visible partial text if the request was interrupted.
@@ -585,7 +619,15 @@ impl App {
                     let (rows, _) = a.streaming.finish_marked(None, self.screen.dims.0 - 1);
                     a.sync_card();
                     if !rows.is_empty() {
-                        self.line(i, rows.join("\n"));
+                        let copies = a.streaming.take_copies();
+                        self.entry(
+                            i,
+                            Entry {
+                                text: rows.join("\n"),
+                                copies,
+                                section: None,
+                            },
+                        );
                     }
                 }
                 let label = u.line();

@@ -116,6 +116,10 @@ impl Screen {
         self.terminal.colour
     }
 
+    pub fn copy(&mut self, text: &str) -> &'static str {
+        tny_ui::clipboard::copy(text, &mut self.output).unwrap_or("Copy failed")
+    }
+
     pub fn set_theme(&mut self, theme: &Theme) {
         self.canvas = Some(if self.colour() {
             theme.base_ansi()

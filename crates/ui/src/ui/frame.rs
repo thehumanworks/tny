@@ -125,6 +125,8 @@ impl Theme {
 /// compare equal so a host can suppress redundant writes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Frame {
+    #[serde(skip)]
+    pub copies: Vec<crate::CopyButton>,
     pub rows: Vec<Vec<Span>>,
     pub hits: Vec<Hit>,
     pub focus: Option<String>,
@@ -195,6 +197,7 @@ impl Frame {
 
 #[derive(Default)]
 pub(super) struct Block {
+    pub copies: Vec<crate::CopyButton>,
     pub rows: Vec<Vec<Span>>,
     pub hits: Vec<Hit>,
     pub cursor: Option<(usize, usize)>,
@@ -231,6 +234,11 @@ impl Block {
             hit.x += x;
             hit.y += y;
             self.hits.push(hit);
+        }
+        for mut button in child.copies {
+            button.column += x;
+            button.row += y;
+            self.copies.push(button);
         }
         for mut image in child.images {
             image.x += x;
@@ -283,6 +291,13 @@ impl Block {
             };
         }
         let visible = top..top + height;
+        self.copies.retain_mut(|button| {
+            if !visible.contains(&button.row) {
+                return false;
+            }
+            button.row -= top;
+            true
+        });
         self.hits.retain_mut(|hit| {
             if !visible.contains(&hit.y) {
                 return false;
@@ -298,6 +313,7 @@ impl Block {
             true
         });
         Frame {
+            copies: self.copies,
             rows: self.rows.drain(visible.clone()).collect(),
             hits: self.hits,
             cursor: self

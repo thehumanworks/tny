@@ -17,6 +17,7 @@ struct Stream {
     functions: BTreeMap<u64, Function>,
     items: BTreeMap<u64, V>,
     reasoning: String,
+    summaries: BTreeMap<(u64, u64), String>,
     details: Vec<V>,
     finished: Option<&'static str>,
 }
@@ -79,6 +80,11 @@ impl Stream {
             self.text(string(&msg["content"]), delta);
             self.text(string(&msg["refusal"]), delta);
             self.reasoning.push_str(string(&msg["reasoning_content"]));
+            self.reply.summary.push_str(
+                msg["reasoning_content"]
+                    .as_str()
+                    .unwrap_or_else(|| string(&msg["reasoning"])),
+            );
             self.details
                 .extend_from_slice(parts(&msg["reasoning_details"]));
             for (i, c) in parts(&msg["tool_calls"]).iter().enumerate() {
@@ -105,6 +111,15 @@ impl Stream {
         );
         let idx = v["output_index"].as_u64().unwrap_or(0);
         match string(&v["type"]) {
+            "response.reasoning_summary_text.delta" | "response.reasoning_summary_text.done" => {
+                let part = v["summary_index"].as_u64().unwrap_or_default();
+                let text = self.summaries.entry((idx, part)).or_default();
+                if let Some(final_text) = v["text"].as_str() {
+                    *text = final_text.into();
+                } else {
+                    text.push_str(string(&v["delta"]));
+                }
+            }
             "response.output_text.delta" | "response.refusal.delta" => {
                 self.text(string(&v["delta"]), delta)
             }
@@ -158,6 +173,19 @@ impl Stream {
                 self.reply.function(&f.id, &f.name, &f.args)?;
             }
             if !self.details.is_empty() {
+                if self.reply.summary.is_empty() {
+                    for detail in &self.details {
+                        match string(&detail["type"]) {
+                            "reasoning.summary" => {
+                                self.reply.summary.push_str(string(&detail["summary"]))
+                            }
+                            "reasoning.text" => {
+                                self.reply.summary.push_str(string(&detail["text"]))
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 self.reply.replay = Some(json!({"details":self.details}));
             } else if !self.reasoning.is_empty() {
                 self.reply.replay = Some(json!({"chat":self.reasoning}));
@@ -165,14 +193,24 @@ impl Stream {
         } else {
             let mut reasoning = vec![];
             let mut text = String::new();
-            for (_, item) in self.items {
+            for (idx, item) in self.items {
                 match string(&item["type"]) {
                     "function_call" => self.reply.function(
                         string(&item["call_id"]),
                         string(&item["name"]),
                         string(&item["arguments"]),
                     )?,
-                    "reasoning" if item["encrypted_content"].is_string() => {
+                    "reasoning" => {
+                        for (part, summary) in parts(&item["summary"]).iter().enumerate() {
+                            if summary["type"] == "summary_text"
+                                && let Some(text) = summary["text"].as_str()
+                            {
+                                self.summaries.insert((idx, part as u64), text.into());
+                            }
+                        }
+                        if !item["encrypted_content"].is_string() {
+                            continue;
+                        }
                         let mut block = json!({"type":"reasoning","encrypted_content":item["encrypted_content"],"summary":item["summary"]});
                         if block["summary"].is_null() {
                             block["summary"] = json!([]);
@@ -188,6 +226,11 @@ impl Stream {
                     _ => {}
                 }
             }
+            self.reply.summary = self
+                .summaries
+                .into_values()
+                .collect::<Vec<_>>()
+                .join("\n\n");
             if !reasoning.is_empty() {
                 self.reply.replay = Some(json!({"responses":reasoning}));
             }
@@ -202,6 +245,30 @@ impl Stream {
         }
         Ok(self.reply)
     }
+}
+
+#[test]
+fn summaries_use_final_text_once_and_keep_encrypted_replay_separate() {
+    let mut stream = Stream::default();
+    for event in [
+        json!({"type":"response.reasoning_summary_text.delta", "delta":"Part "}),
+        json!({"type":"response.reasoning_summary_text.delta", "delta":"one"}),
+        json!({"type":"response.reasoning_summary_text.done", "text":"Part one"}),
+        json!({"type":"response.reasoning_summary_text.delta", "summary_index":1, "delta":"Part two"}),
+        json!({"type":"response.completed","response":{"status":"completed","output":[
+            {"type":"reasoning","encrypted_content":"private","summary":[{"type":"summary_text","text":"Final one"}]}
+        ]}}),
+    ] {
+        stream
+            .consume(Wire::Responses, &event, &mut |_| panic!())
+            .unwrap();
+    }
+    let reply = stream.finish(Wire::Responses, &mut |_| panic!()).unwrap();
+    assert_eq!(reply.summary, "Final one\n\nPart two");
+    assert_eq!(
+        reply.replay.unwrap()["responses"][0]["encrypted_content"],
+        "private"
+    );
 }
 
 pub async fn read(

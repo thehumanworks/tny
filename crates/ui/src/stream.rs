@@ -2,6 +2,7 @@ use super::{grid::Grid, inline::Text, *};
 
 #[derive(Default)]
 struct Markdown {
+    copy: Option<CopyBlocks>,
     code: Option<(String, String)>,
     continuation: Option<Prefix>,
     table: Option<Grid>,
@@ -10,6 +11,28 @@ struct Markdown {
     archived: std::collections::BTreeSet<String>,
     #[cfg(feature = "terminal")]
     marked: Marked,
+}
+
+// Track offsets into the original reply. A partly committed line may be
+// rewrapped many times before its closing fence or the next block arrives.
+#[derive(Default)]
+struct CopyBlocks {
+    start: Option<usize>,
+    buttons: Vec<CopyButton>,
+}
+
+impl CopyBlocks {
+    fn finish(&mut self, text: &str, end: usize, width: usize, rows: &mut Vec<String>) {
+        let Some(start) = self.start.take() else {
+            return;
+        };
+        let body = text[start..end].trim_end_matches(['\n', '\r']);
+        if !body.trim().is_empty() {
+            let (line, button) = CopyButton::footer(width, rows.len(), body);
+            rows.push(line);
+            self.buttons.push(button);
+        }
+    }
 }
 
 #[cfg(feature = "terminal")]
@@ -239,7 +262,20 @@ impl Markdown {
 
 pub fn markdown(text: &str, width: usize) -> Vec<String> {
     let mut md = Markdown::default();
-    md.render(text, width.clamp(8, 4096), true, None).0
+    md.render(text, text, width.clamp(8, 4096), true, None).0
+}
+
+pub(crate) fn framed_markdown(text: &str, width: usize) -> Layout {
+    let mut md = Markdown {
+        copy: Some(CopyBlocks::default()),
+        ..Markdown::default()
+    };
+    let rows = md.render(text, text, width, true, None).0;
+    Layout {
+        rows,
+        copies: md.copy.unwrap().buttons,
+        ..Layout::default()
+    }
 }
 
 #[derive(Default)]
@@ -255,6 +291,21 @@ pub struct Stream {
 }
 
 impl Stream {
+    /// Opt into frame buttons for a host that handles physical copy clicks.
+    pub fn with_copy() -> Self {
+        let mut stream = Self::default();
+        stream.md.copy = Some(CopyBlocks::default());
+        stream
+    }
+
+    /// Take the buttons for the permanent rows returned by the last render.
+    pub fn take_copies(&mut self) -> Vec<CopyButton> {
+        self.md
+            .copy
+            .as_mut()
+            .map_or_else(Vec::new, |c| std::mem::take(&mut c.buttons))
+    }
+
     pub fn is_empty(&self) -> bool {
         self.source.is_empty()
     }
@@ -326,6 +377,7 @@ impl Stream {
                 stream.push(suffix);
             } else {
                 let mut replacement = Self::default();
+                replacement.md.copy = stream.md.copy.map(|_| CopyBlocks::default());
                 replacement.md.archived = stream.md.archived;
                 #[cfg(feature = "terminal")]
                 {
@@ -333,12 +385,14 @@ impl Stream {
                 }
                 replacement.push(answer);
                 let rows = replacement.render(width, true).0;
+                self.md.copy = replacement.md.copy;
                 stream.card.replace_from(replacement.card);
                 self.card = stream.card;
                 return rows;
             }
         }
         let rows = stream.render(width, true).0;
+        self.md.copy = stream.md.copy;
         self.card = stream.card;
         rows
     }
@@ -351,6 +405,7 @@ impl Stream {
         }
         let (mut out, mut live, tail) = self.md.render(
             &self.pending,
+            &self.source,
             width.clamp(12, 4096),
             done,
             Some(&mut self.card),
@@ -358,7 +413,16 @@ impl Stream {
         if self.card.has_blocks() && self.card.controls() == 0 {
             self.display.take_display(&mut self.card);
             if done {
-                out.extend(self.display.render(width));
+                if let Some(copy) = &mut self.md.copy {
+                    let mut view = self.display.chat_copyable(width, usize::MAX, 0);
+                    for button in &mut view.copies {
+                        button.row += out.len();
+                    }
+                    copy.buttons.extend(view.copies);
+                    out.extend(view.rows);
+                } else {
+                    out.extend(self.display.render(width));
+                }
             } else {
                 live.splice(0..0, self.display.render(width));
             }
@@ -372,11 +436,15 @@ impl Markdown {
     fn render(
         &mut self,
         mut rest: &str,
+        source: &str,
         width: usize,
         done: bool,
         mut cards: Option<&mut Canvas>,
     ) -> (Vec<String>, Vec<String>, String) {
         let mut out = vec![];
+        if let Some(copy) = &mut self.copy {
+            copy.buttons.clear();
+        }
         let mut live = vec![];
         let mut tail = String::new();
         while !rest.is_empty() {
@@ -404,6 +472,7 @@ impl Markdown {
                 continue;
             }
             let plain = self.code.is_none() && self.continuation.is_none();
+            let offset = source.len().saturating_sub(rest.len());
             if let Some(active) = cards.as_deref_mut() {
                 let append = complete && std::mem::take(&mut self.tasks);
                 #[cfg(feature = "terminal")]
@@ -418,6 +487,9 @@ impl Markdown {
                         break;
                     }
                     if let Some((n, doc)) = self.marked.previews.remove(&rest.len()) {
+                        if let Some(copy) = &mut self.copy {
+                            copy.finish(source, offset, width, &mut out);
+                        }
                         self.table = None;
                         active.preview(doc);
                         rest = &rest[n..];
@@ -429,6 +501,9 @@ impl Markdown {
                     && let Some((label, checked)) = item(line.trim_start()).and_then(task)
                     && active.task(label, checked, append)
                 {
+                    if let Some(copy) = &mut self.copy {
+                        copy.finish(source, offset, width, &mut out);
+                    }
                     self.table = None;
                     self.tasks = true;
                     rest = after.unwrap_or_default();
@@ -440,6 +515,9 @@ impl Markdown {
                         break;
                     }
                     self.table = None;
+                    if let Some(copy) = &mut self.copy {
+                        copy.finish(source, offset, width, &mut out);
+                    }
                     self.ui = Some(card::LiveFence::new(marker));
                     rest = after.unwrap_or_default();
                     continue;
@@ -479,6 +557,9 @@ impl Markdown {
                 }
                 if complete {
                     self.table = None;
+                    if let Some(copy) = &mut self.copy {
+                        copy.finish(source, offset, width, &mut out);
+                    }
                 }
             }
             if plain
@@ -503,13 +584,38 @@ impl Markdown {
                     break;
                 }
                 if let Some(grid) = Grid::markdown(line, rule, width) {
+                    if let Some(copy) = &mut self.copy {
+                        copy.finish(source, offset, width, &mut out);
+                        copy.start = Some(offset);
+                    }
                     out.extend(grid.header());
                     self.table = Some(grid);
                     rest = body.unwrap_or_default();
                     continue;
                 }
             }
+            let was_code = self.code.is_some();
+            if let Some(copy) = &mut self.copy
+                && plain
+                && !line.trim().is_empty()
+            {
+                if fence(line).is_some() {
+                    copy.finish(source, offset, width, &mut out);
+                } else {
+                    copy.start.get_or_insert(offset);
+                }
+            }
             let pending = self.line(line, width, complete, &mut out, &mut live);
+            if let Some(copy) = &mut self.copy
+                && complete
+            {
+                if !was_code && self.code.is_some() {
+                    copy.start = Some(source.len() - after.unwrap_or_default().len());
+                } else if was_code && self.code.is_none() {
+                    out.pop();
+                    copy.finish(source, offset, width, &mut out);
+                }
+            }
             let Some(next) = after else {
                 if !complete {
                     tail = pending;
@@ -518,6 +624,9 @@ impl Markdown {
             };
             rest = next;
         }
+        if done && let Some(copy) = &mut self.copy {
+            copy.finish(source, source.len(), width, &mut out);
+        }
         (out, live, tail)
     }
 }
@@ -525,6 +634,32 @@ impl Markdown {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copy_preserves_source_across_stream_boundaries() {
+        let prose = "A long **paragraph** with a wide 界 character";
+        let code = "  let café = 42;\n\tprintln!(\"hello\");";
+        let table = "| Name | Value |\n| --- | --- |\n| a | 10 |";
+        let answer = format!("{prose}\n~~~rust\n{code}\n~~~\n{table}\n\nDone");
+        for (at, _) in answer.char_indices() {
+            let mut stream = Stream::with_copy();
+            stream.push(&answer[..at]);
+            let (first, _) = stream.frame(16);
+            let mut buttons = stream.take_copies();
+            for b in &buttons {
+                assert!(first[b.row].contains(CopyButton::LABEL));
+            }
+            stream.push(&answer[at..]);
+            let last = stream.finish(None, 25);
+            let remaining = stream.take_copies();
+            for b in &remaining {
+                assert!(last[b.row].contains(CopyButton::LABEL));
+            }
+            buttons.extend(remaining);
+            let texts: Vec<&str> = buttons.iter().map(|b| b.text.as_ref()).collect();
+            assert_eq!(texts, [prose, code, table, "Done"], "split at {at}");
+        }
+    }
 
     #[test]
     fn single_character_deltas_match_complete_markdown_and_live_cards() {

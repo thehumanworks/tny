@@ -1,5 +1,6 @@
 """Exercise the real viewer with a controlling PTY and separate data pipes."""
 
+import base64
 import contextlib
 import json
 import os
@@ -202,13 +203,22 @@ def explore(home):
         subprocess.run([UI, "explore", *args], input=data, stdout=closed, check=True)
     for cancel in (True, False):
         with review(
-            home, *args, "--select", "--revision", "7", command="explore", data=data
+            home,
+            *args,
+            "--select",
+            "--revision",
+            "7",
+            command="explore",
+            data=data,
+            SSH_TTY="/dev/pts/1",
         ) as t:
             t.expect(ENTER, b"Max 900 ms r42")
             t.send(b" ")
             t.expect(b"Samples", b"r42", b"r43")
             t.send(b"\r")
             t.expect(b"local-only")
+            t.send(b"\x1b[<0;72;20M\x1b[<0;72;20m")
+            t.expect(b"\x1b]52;c;" + base64.b64encode(data.splitlines()[42]) + b"\x07")
             if cancel:
                 t.send(b"\x1b")
                 assert t.finish() == {"status": "cancelled"}
@@ -262,8 +272,12 @@ def basics(home):
 
 
 def actions(home):
-    with review(home, "-", data=SOURCE.encode()) as t:
+    with review(home, "-", data=SOURCE.encode(), SSH_TTY="/dev/pts/1") as t:
         t.expect(ENTER, b"Submit", b"Title")
+        # A physical click writes OSC 52 on the controlling TTY. The form
+        # stays focused and stdout still carries only the final result.
+        t.send(b"\x1b[<0;72;1M\x1b[<0;72;1m")
+        t.expect(b"\x1b]52;c;" + base64.b64encode(b"## Review") + b"\x07")
         # Paste is never a key sequence. The invalid newline rejects the
         # entire paste. Then exercise UTF-8 editing and a genuine resize.
         t.send(b"\x1b[200~must not submit\r\x1b[201~")

@@ -139,6 +139,24 @@ impl Panel {
         rows
     }
 
+    /// Resolve a host copy action against the last painted panel, including the image inset.
+    pub fn copy_at(&self, x: usize, y: usize) -> Option<&str> {
+        if self.finished || self.needs_draw {
+            return None;
+        }
+        let row = y.checked_sub(self.top)?;
+        self.layout
+            .copies
+            .iter()
+            .find(|button| button.at(x, row))
+            .map(|b| b.text.as_ref())
+    }
+
+    pub fn copy_notice(&mut self, notice: &'static str) {
+        self.capture.clear();
+        self.notice = Some(notice);
+    }
+
     /// Only an explicit submit can release a snapshot. No later event can repeat it.
     pub fn event(&mut self, key: &Key) -> Option<Outcome> {
         if self.finished || self.height == 0 {

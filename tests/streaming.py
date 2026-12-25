@@ -122,7 +122,9 @@ def test_live(full):
         reply.data.put(None)
         t.expect("tok/s")
         after = t.expect("@ files").splitlines().index("last word")
-        assert 0 <= before - after <= 2, (before, after)
+        # Completion adds one copy footer above the usage and composer.
+        assert "[Copy]" in t.screen().splitlines()[after + 1]
+        assert 0 <= before - after <= 3, (before, after)
         lines(t, 70)
         text = history(t)
         assert text.count("last word") == 1 and text.count("in progress") == 1
@@ -606,7 +608,7 @@ def test_live_form(full, ssh=False):
             '\n{"id":"tasks","title":"Phase 2","checks":[' + json.dumps(lint) + ","
         )
         t.size(35, 21)
-        view = t.expect("╰" + "─" * 32 + "╯")
+        view = t.expect("╰" + "─" * 26 + "[Copy]╯")
         assert "☑ Build" in view and "Phase 2" not in view
         reply.data.put(json.dumps(dict(build, label="Compile")) + "]}")
         view = t.expect("> keep Compile later")
@@ -725,7 +727,7 @@ def test_card_order():
         # tmux can reflow the old card before Tiny has processed the resize.
         # Wait for its new bottom edge before using a row as a click target.
         # Tiny leaves the final column free and the two corners use one each.
-        edge = "╰" + "─" * (cols - 3) + "╯"
+        edge = "╰" + "─" * (cols - 9) + "[Copy]╯"
         view = t.expect_all(*order, "Following text continues.", edge)
         t.send(tap(view, "○ Select"))
         t.expect_all("● Select", "> Yes")
