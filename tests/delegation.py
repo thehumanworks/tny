@@ -92,6 +92,40 @@ def test_delegation():
     )
 
 
+def test_launch_failure():
+    requests = []
+
+    def fixture(h):
+        requests.append(h.body())
+        answer(h, "recovered")
+
+    with service(fixture) as (root, env):
+        cli(root, env, "agent", "define", "worker", "Review")
+        # JSON accepts NUL, but the worker's --model argument cannot contain it.
+        settings = root / ".tny/settings.json"
+        settings.write_text(json.dumps({"openai": {"model": "bad\0model"}}))
+
+        def failed_launch(attempt, *args):
+            status = json.loads(cli(root, env, *args, status=1).stdout)
+            assert status["state"] == "failed" and status["attempt"] == attempt
+            assert status["result"].startswith("worker launch failed:")
+            shown = json.loads(cli(root, env, "jobs", "show", status["id"]).stdout)
+            assert shown == {**status, "task": "review"}
+            assert json.loads(cli(root, env, "jobs", "list").stdout) == [status]
+            return status["id"]
+
+        job = failed_launch(1, "delegate", "worker", "--background", "review")
+        assert failed_launch(2, "jobs", "retry", job) == job
+        assert not requests
+        settings.unlink()
+        queued = json.loads(cli(root, env, "jobs", "retry", job).stdout)
+        assert queued["id"] == job and queued["state"] == "queued"
+        done = wait(root, env, job)
+        assert done["state"] == "done" and done["attempt"] == 3, done
+        assert done["result"] == "recovered" and len(requests) == 1
+    print("ok  launch failures report saved status and retry once")
+
+
 def test_recovery():
     with service(None) as (root, env):
         # Selecting a subdirectory must not cause Git to silently skip paths.
@@ -216,5 +250,6 @@ def test_interrupted_worker():
 
 if __name__ == "__main__":
     test_delegation()
+    test_launch_failure()
     test_recovery()
     test_interrupted_worker()

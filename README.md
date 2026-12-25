@@ -98,6 +98,8 @@ tny jobs revert ID
 
 Background jobs require Git, a local workspace, saved state and auto permissions. Each attempt starts in a private Git snapshot of the current directory, including uncommitted files and excluding ignored files and Tiny state. Review the result and diff before applying. Tiny checks all affected regular files for conflicts and records both versions before replacing files individually. If interrupted, repeat `apply` to finish or `revert` to restore the originals. Run job commands from the same workspace.
 
+`tny delegate NAME --background TASK` and `tny jobs retry ID` print one JSON status to stdout and exit 1 if the worker cannot start. Exit 0 means the worker launched, not that the task succeeded. Neither command waits for completion. `tny jobs show ID` exits 0 when it reads the job, even if the job failed.
+
 Use `tny jobs retry ID` after a failed or interrupted attempt. Tiny reuses the submitted task and controller with a fresh copy of the workspace. Workers run with your account’s permissions. Check for external effects first. Reverting only covers the job’s applied project files.
 
 ### Providers and verification

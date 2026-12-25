@@ -63,7 +63,8 @@ async fn start(args: Args) -> Result<u8> {
                 _ = tokio::signal::ctrl_c() => return Ok(130),
                 result = delegate::command(&cfg, &words, &notify) => result?,
             };
-            println!("{}", safe(&result));
+            println!("{}", safe(&result.text));
+            return Ok(u8::from(result.launch_failed));
         }
         Some("goals") => goals::cli(cfg, &args).await?,
         Some("login") => {
