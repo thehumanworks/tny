@@ -1,6 +1,6 @@
 //! One live interaction with one validated document. The host owns the
-//! terminal, allocates unique instances, and checks the instance, revision and
-//! event ID before calling [Session::handle]. Never open a saved receipt as a
+//! view, allocates unique instances, and checks the instance, revision and
+//! event ID before dispatching any interaction. Never open a saved receipt as a
 //! live session. A replacement updates the current instance in place.
 
 mod control;
@@ -22,6 +22,16 @@ use input::View;
 pub use input::{Event, Hit};
 use serde::Serialize;
 use serde_json::Value;
+
+/// Return the ordered sample IDs and values for an inline series. Local
+/// snapshots are host-owned and are never exposed through this function.
+pub fn inline_series(node: &Node) -> Option<(Vec<String>, Vec<f64>)> {
+    if node.kind != Kind::Series || node.attr("ref").is_some() {
+        return None;
+    }
+    let series = crate::chart::Series::inline(node).ok()?;
+    Some((series.ids, series.values))
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "status", rename_all = "lowercase")]
@@ -115,6 +125,12 @@ impl Session {
 
     pub fn notice(&self, id: &str) -> Option<&str> {
         self.control(id)?.notice()
+    }
+
+    /// A changed field needs explicit confirmation or a fresh edit. Ordinary
+    /// validation errors have a notice but cannot be dismissed by confirming.
+    pub fn needs_review(&self, id: &str) -> bool {
+        self.control(id).is_some_and(Control::needs_review)
     }
 
     /// Zero-based position in the current snapshot, for local inspection.

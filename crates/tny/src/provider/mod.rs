@@ -237,6 +237,7 @@ async fn anthropic(
 }
 
 pub struct Request<'a> {
+    pub offer_terminal: bool,
     pub summaries: bool,
     pub cfg: &'a Config,
     pub auth: &'a Credentials,

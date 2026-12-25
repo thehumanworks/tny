@@ -26,6 +26,14 @@ impl Values {
         navigation::checked(self.checks.get(&item.key).copied(), item.value)
     }
 
+    pub(super) fn choose(&mut self, key: &Key, toggle: bool) {
+        self.choice = if toggle && self.choice.as_ref() == Some(key) {
+            None
+        } else {
+            Some(key.clone())
+        };
+    }
+
     // A default included in a user's draft has been accepted. New defaults
     // must never contradict the displayed draft or silently expand it.
     pub(super) fn commit(&mut self, card: &Card) {

@@ -4,6 +4,7 @@ use identity::{Control, Item, Key, valid_id};
 mod navigation;
 mod reconcile;
 mod records;
+mod snapshot;
 pub use reconcile::CardChange;
 use reconcile::{Revision, Update};
 pub(crate) use records::LiveFence;
@@ -12,7 +13,7 @@ pub mod tool;
 use super::*;
 pub(crate) use layout::bar;
 pub use layout::{Hit, Layout};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
@@ -32,7 +33,7 @@ pub const GUIDE: &str = concat!(
 ~~~"#
 );
 
-#[derive(Debug, Deserialize, Default, Copy, Clone)]
+#[derive(Debug, Deserialize, Serialize, Default, Copy, Clone)]
 #[serde(rename_all = "lowercase")]
 enum Accent {
     #[default]
@@ -55,7 +56,7 @@ impl Accent {
     }
 }
 
-#[derive(Debug, Deserialize, Default)]
+#[derive(Debug, Deserialize, Serialize, Default)]
 #[serde(rename_all = "lowercase")]
 enum Density {
     #[default]
@@ -63,7 +64,7 @@ enum Density {
     Roomy,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 enum Stage {
     Pending,

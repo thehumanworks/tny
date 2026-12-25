@@ -17,7 +17,7 @@ use tny_kernel::store;
     args_override_self = true,
     version,
     about = "Tiny · a programmable terminal agent",
-    after_help = "tny login [NAME] [--new|--device|--no-browser]\ntny ask [--json] [PROMPT]\ntny goals add TEXT | every SECONDS TEXT | list | show ID | cancel ID | resume ID GUIDANCE\ntny goals serve [SOCKET] | run | api | memory | keep ID | forget ID | eval\ntny voice [--pcm] [--attach FILE]\ntny status | logout [--forget] | sessions | session ID | models\ntny agent show [NAME] | list | save NAME [--project|--global] [--resume ID | --agent NAME|FILE]\ntny agent define NAME TEXT [--project|--global] | sync NAME | extend NAME TEXT\nUse global as NAME to set the default for new sessions.\ntny delegate NAME [--background] TEXT\ntny jobs list | show ID | retry ID | diff ID | apply ID | revert ID\ntny rex [install]    Print the Rex extension or add it to init.lua\n\nIn Tiny   @ files   $ skills   / commands   ctrl-t agents   ctrl-r voice   ctrl-f fullscreen"
+    after_help = "tny login [NAME] [--new|--device|--no-browser]\ntny ask [--json] [PROMPT]\ntny ask --ui [--resume ID] < PROMPT_FILE\ntny goals add TEXT | every SECONDS TEXT | list | show ID | cancel ID | resume ID GUIDANCE\ntny goals serve [SOCKET] | run | api | memory | keep ID | forget ID | eval\ntny voice [--pcm] [--attach FILE]\ntny status | logout [--forget] | sessions | session ID | models\ntny agent show [NAME] | list | save NAME [--project|--global] [--resume ID | --agent NAME|FILE]\ntny agent define NAME TEXT [--project|--global] | sync NAME | extend NAME TEXT\nUse global as NAME to set the default for new sessions.\ntny delegate NAME [--background] TEXT\ntny jobs list | show ID | retry ID | diff ID | apply ID | revert ID\ntny rex [install]    Print the Rex extension or add it to init.lua\n\nIn Tiny   @ files   $ skills   / commands   ctrl-t agents   ctrl-r voice   ctrl-f fullscreen"
 )]
 pub struct Args {
     /// openai, anthropic or a compatible provider
@@ -70,6 +70,9 @@ pub struct Args {
     /// Machine-readable answer, requests, metrics and tool results
     #[arg(long)]
     pub json: bool,
+    /// Stream native UI JSON lines for a literal piped prompt. Commands are denied.
+    #[arg(long, conflicts_with_all = ["json", "attach"])]
+    pub ui: bool,
     /// Limit model and controller steps. Zero leaves the loop open.
     #[arg(long, default_value_t = 0)]
     pub max_steps: usize,

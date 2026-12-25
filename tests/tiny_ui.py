@@ -1,8 +1,12 @@
-"""Exercise marked replies in the real Tiny terminal using local SSE responses."""
+"""Exercise marked replies in the native host and terminal using local SSE responses."""
 
+import contextlib
 import json
+import select
+import signal
+import subprocess
 
-from programmable import BIN, answer, service, terminal
+from programmable import BIN, answer, call, cli, service, terminal
 from streaming import Stream, history
 from terminal import point, tap
 
@@ -17,6 +21,122 @@ tny: 1
 </form>
 ~~~
 """
+
+
+def test_native_client():
+    requests = []
+    literal = "--resume last\n$private !touch never"
+    chunks = ['Café\n{"type":"done"}\n', FORM]
+
+    def respond(h):
+        requests.append(h.body())
+        if len(requests) == 1:
+            call(h, "touch never")
+        elif len(requests) == 2:
+            h.events(
+                *({"type": "response.output_text.delta", "delta": t} for t in chunks),
+                {"type": "response.completed", "response": {"status": "completed"}},
+            )
+        else:
+            h.events(
+                {"type": "response.output_text.delta", "delta": FORM},
+                {"type": "response.failed"},
+            )
+
+    with service(respond) as (root, env):
+        skill = root / ".agents/skills/private"
+        skill.mkdir(parents=True)
+        (skill / "SKILL.md").write_text("private contents")
+        args = ["ask", "--ui"]
+        for options in (["--resume", "last"], ["--permission-mode", "auto"], ["text"]):
+            cli(root, env, *args, *options, data=b"no", status=1)
+        cli(root, env, *args, "--json", data=b"no", status=2)
+        assert not requests
+        result = cli(root, env, *args, data=literal.encode())
+        events = list(map(json.loads, result.stdout.splitlines()))
+        sid = events[-1]["session_id"]
+        assert sid and events == [
+            {"type": "reset"},
+            {"type": "reset"},
+            *({"type": "delta", "text": t} for t in chunks),
+            {
+                "type": "done",
+                "session_id": sid,
+                "output": "".join(chunks),
+                "error": None,
+            },
+        ], events
+        assert not (root / "never").exists()
+        assert requests[0]["tools"] == []
+        assert requests[0]["input"][0]["content"] == literal
+        policy = requests[0]["instructions"]
+        assert (
+            "tny-md" in policy and "tny-ui" in policy and "Display width" not in policy
+        )
+        assert any(
+            m.get("output") == "permission denied (not started)"
+            for m in requests[1]["input"]
+        )
+
+        failed = cli(root, env, *args, "--resume", sid, data=b"next", status=1)
+        users = [m["content"] for m in requests[-1]["input"] if m.get("role") == "user"]
+        assert users == [literal, "next"]
+        reset, delta, done = map(json.loads, failed.stdout.splitlines())
+        assert reset == {"type": "reset"} and delta == {"type": "delta", "text": FORM}
+        assert done["type"] == "done" and done["session_id"] == sid
+        assert done["error"] and not done["output"]
+    print("ok  native client, literal input, command denial, resume and failed stream")
+
+
+def test_native_interruption():
+    stream = Stream()
+
+    def respond(h):
+        # The interrupted client may close before the final SSE write.
+        with contextlib.suppress(ConnectionError):
+            stream(h)
+
+    with service(respond) as (root, env):
+        stream.data.put("ready")
+        stream.data.put(None)
+        first = cli(root, env, "ask", "--ui", data=b"one")
+        sid = json.loads(first.stdout.splitlines()[-1])["session_id"]
+        args = ["ask", "--ui", "--resume", sid]
+        with subprocess.Popen(
+            [BIN, *args],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            bufsize=0,
+            cwd=root,
+            env=env,
+        ) as p:
+
+            def receive():
+                assert select.select([p.stdout], [], [], 5)[0], "missing live UI event"
+                return json.loads(p.stdout.readline())
+
+            try:
+                p.stdin.write(b"two")
+                p.stdin.close()
+                assert receive() == {"type": "reset"}
+                stream.data.put("partial")
+                assert receive() == {"type": "delta", "text": "partial"}
+                blocked = cli(root, env, *args, data=b"conflict", status=1)
+                assert not blocked.stdout
+                p.send_signal(signal.SIGINT)
+                done = receive()
+                assert done == {
+                    "type": "done",
+                    "session_id": sid,
+                    "output": "",
+                    "error": "interrupted",
+                }
+                assert p.wait(timeout=5) == 130
+            finally:
+                stream.data.put(None)
+                if p.poll() is None:
+                    p.kill()
+    print("ok  live native stream, single writer and interruption")
 
 
 def test_host_sections_and_copy():
@@ -261,6 +381,8 @@ def test_button_is_literal(label, previous="", *, history_roundtrip=False):
 
 
 if __name__ == "__main__":
+    test_native_client()
+    test_native_interruption()
     test_host_sections_and_copy()
     test_edit()
     test_series_draft()

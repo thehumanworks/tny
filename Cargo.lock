@@ -1964,6 +1964,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "tny-apple"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tny-ui",
+]
+
+[[package]]
 name = "tny-kernel"
 version = "1.3.0"
 dependencies = [

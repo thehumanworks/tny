@@ -105,6 +105,38 @@ impl View {
 }
 
 impl Session {
+    fn live_index(&self, id: &str) -> Result<usize, String> {
+        if !self.active || !self.interactive() {
+            return Err("No active session".into());
+        }
+        self.controls
+            .iter()
+            .position(|c| c.id() == id)
+            .ok_or_else(|| "Unknown control".into())
+    }
+
+    /// Press a named button without moving focus or synthesizing pointer input.
+    /// As with [Self::handle], the host must first verify instance and revision.
+    pub fn activate_button(&mut self, id: &str) -> Result<Option<Outcome>, String> {
+        let i = self.live_index(id)?;
+        if self.controls[i].node.kind != Kind::Button {
+            return Err("Expected a button".into());
+        }
+        self.view.invalidate();
+        self.edit(i, Event::Activate)
+    }
+
+    /// Acknowledge a changed field on the verified revision. A repeated
+    /// confirmation cannot toggle a checkbox or activate a replacement button.
+    pub fn confirm_field(&mut self, id: &str) -> Result<(), String> {
+        let i = self.live_index(id)?;
+        if !self.controls[i].needs_review() {
+            return Err("No pending review".into());
+        }
+        self.view.invalidate();
+        self.controls[i].confirm()
+    }
+
     /// A successful terminal event closes the session before returning. Later
     /// input, including a duplicate submit or cancel, fails closed.
     pub fn handle(&mut self, event: Event) -> Result<Option<Outcome>, String> {

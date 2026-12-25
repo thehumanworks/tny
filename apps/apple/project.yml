@@ -1,0 +1,21 @@
+name: Tiny
+targets:
+  Tiny:
+    type: application
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources: [Sources, Bridge.h]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: work.thehumanworks.tny.ios
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+        TARGETED_DEVICE_FAMILY: "1,2"
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
+        SWIFT_VERSION: "6.0"
+        SWIFT_OBJC_BRIDGING_HEADER: Bridge.h
+        ARCHS: arm64
+        "LIBRARY_SEARCH_PATHS[sdk=iphoneos*]": '"$(SRCROOT)/../../target/aarch64-apple-ios/debug"'
+        "LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*]": '"$(SRCROOT)/../../target/aarch64-apple-ios-sim/debug"'
+        OTHER_LDFLAGS: "$(inherited) -ltny_apple"

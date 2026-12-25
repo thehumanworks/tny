@@ -77,6 +77,78 @@ fn edit(s: &mut Session, event: Event) {
 }
 
 #[test]
+fn named_buttons_resolve_exactly_and_consume_once_without_navigation() {
+    let mut s = Session::new(
+        doc(r#"<button id="a" action="submit">One</button>
+               <button id="b" action="submit">Two</button>"#),
+        "live",
+        1,
+    );
+    assert_eq!(s.focus(), Some("a"));
+    assert!(s.activate_button("submit").is_err());
+    assert!(s.confirm_field("b").is_err());
+    edit(&mut s, Event::Blur);
+    assert!(s.activate_button("b").is_err());
+    edit(&mut s, Event::Focus);
+    assert!(matches!(
+        s.activate_button("b"),
+        Ok(Some(Outcome::Submitted { .. }))
+    ));
+    assert_eq!(s.draft().as_deref(), Some("Two"));
+    assert!(s.activate_button("b").is_err());
+    assert!(s.activate_button("a").is_err());
+}
+
+#[test]
+fn named_review_cannot_dismiss_errors_or_act_on_changed_controls() {
+    let mut s = open();
+    assert!(s.activate_button("submit").is_err());
+    assert!(s.notice("title").is_some());
+    assert!(!s.needs_review("title"));
+    assert!(s.confirm_field("title").is_err());
+    s.replace(doc(&FORM.replace("Express", "Overnight")), 2)
+        .unwrap();
+    assert_eq!(s.activate_button("reset"), Ok(None));
+    edit(&mut s, set("title", json!("Print")));
+    assert!(s.activate_button("submit").is_err());
+    assert!(s.needs_review("rush"));
+    assert!(s.activate_button("rush").is_err());
+    edit(&mut s, Event::Blur);
+    assert!(s.confirm_field("rush").is_err());
+    edit(&mut s, Event::Focus);
+    s.confirm_field("rush").unwrap();
+    assert!(!s.needs_review("rush"));
+    assert!(s.confirm_field("rush").is_err());
+    assert_eq!(s.values()["rush"], false);
+    s.replace(doc(r#"<button id="rush" action="submit">Send</button>"#), 3)
+        .unwrap();
+    assert!(s.confirm_field("rush").is_err());
+    assert!(s.interactive());
+    assert!(s.draft().is_none());
+}
+
+#[test]
+fn inline_series_uses_the_same_ids_as_a_named_selection() {
+    use tny_ui::ui::inline_series;
+    let data = doc(r#"<series label="Time" unit="s" values="3, 1" />
+        <series label="Local" unit="s" ref="data" />
+        <form id="review">
+          <series id="sample" label="Time" unit="s" values="-2, 3" ids="a, b" />
+          <button action="cancel">Cancel</button>
+        </form>"#);
+    assert_eq!(inline_series(&data.nodes()[0]).unwrap().0, ["#1", "#2"]);
+    assert!(inline_series(&data.nodes()[1]).is_none());
+    let (ids, values) = inline_series(&data.nodes()[2].children[0]).unwrap();
+    assert_eq!(ids, ["a", "b"]);
+    assert_eq!(values, [-2., 3.]);
+    let mut s = Session::new(data, "series", 1);
+    edit(&mut s, set("sample", json!(ids[1])));
+    assert_eq!(s.sample_index("sample"), Some(1));
+    assert_eq!(s.activate_button("cancel"), Ok(Some(Outcome::Cancelled)));
+    assert_eq!(s.values(), json!({}));
+}
+
+#[test]
 fn activate_validates_and_returns_one_snapshot_and_a_labelled_draft() {
     let mut s = open();
     assert_eq!(
