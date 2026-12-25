@@ -114,8 +114,8 @@ scale with ledger size, so this implementation targets a personal workspace.
   removes a candidate or approved entry from recall. Source journals remain.
   Goal workers cannot use the built-in `tny memory set` shortcut. Ordinary
   chat's explicit key-value memory is separate.
-- Use `tny goals serve --harness FILE` or `tny goals serve --agent NAME` to
-  install a validated Lua controller for each worker. By default goal sessions
+- Use `tny goals serve --agent reviewer` or `tny goals serve --agent ./reviewer.lua`
+  to load a saved agent or a local Lua file for each worker. By default goal sessions
   use the stock controller, including when a global chat preset exists.
   Planning and review always start with the stock controller. Lua edits stay
   local to the worker session. `tny goals eval` lists the last 40 reviews, worker

@@ -17,8 +17,8 @@ pub const GUIDE: &str = r#"You are Tiny, a coding agent. Work to completion, ver
 terminal executes sh in the workspace. Calls run in order unless your controller specifies parallel.
 The following exact terminal commands are built into the host. Issue each alone.
   tny display 'image path'    Show the user a workspace PNG, JPEG, GIF or WebP up to 16 MiB.
-  tny harness show | tny harness rollback | tny harness reset
-  tny harness apply <<'LUA'
+  tny agent show | tny agent rollback | tny agent reset
+  tny agent apply <<'LUA'
   <a complete replacement Lua controller>
   LUA
 Use show to learn the current interface. You can extend your own behavior for this session. Each decision runs in a fresh Lua VM. An installation takes effect on the next event. Preserve the user's intent.
@@ -39,16 +39,20 @@ fn agent_path(cfg: &Config, name: &str) -> Result<PathBuf> {
         .join(format!("{}.lua", store::name(name)?)))
 }
 
-pub fn load(cfg: &Config, name: &str) -> Result<String> {
-    store::read(&agent_path(cfg, name)?)?.with_context(|| format!("unknown agent: {name}"))
+pub fn load(cfg: &Config, selector: &str) -> Result<String> {
+    // A workspace file must never shadow a saved agent with the same name.
+    if selector.contains('/') || selector.ends_with(".lua") {
+        return fs::read_to_string(selector).with_context(|| format!("read agent file {selector}"));
+    }
+    store::read(&agent_path(cfg, selector)?)?.with_context(|| format!("unknown agent: {selector}"))
 }
 
 pub fn initial(cfg: &Config, file: Option<&Path>) -> Result<Option<String>> {
     if let Some(path) = file {
         return Ok(Some(fs::read_to_string(path)?));
     }
-    if let Some(name) = &cfg.agent {
-        return load(cfg, name).map(Some);
+    if let Some(selector) = &cfg.agent {
+        return load(cfg, selector).map(Some);
     }
     store::read(&agent_path(cfg, "global")?)
 }
@@ -232,9 +236,12 @@ impl ContextState {
         cmd: &str,
         batch: usize,
     ) -> Result<String> {
-        if let Some(source) = cmd
-            .strip_prefix("tny harness apply <<'LUA'\n")
-            .or_else(|| cmd.strip_prefix("tny harness apply <<LUA\n"))
+        if let Some(apply) = cmd
+            .strip_prefix("tny agent apply <<")
+            .or_else(|| cmd.strip_prefix("tny harness apply <<"))
+            && let Some(source) = apply
+                .strip_prefix("'LUA'\n")
+                .or_else(|| apply.strip_prefix("LUA\n"))
         {
             let source = source
                 .strip_suffix("\nLUA")
@@ -246,7 +253,7 @@ impl ContextState {
         let arg = |i: usize| words.get(i).map_or("", String::as_str);
         let (group, op, key, value) = (arg(1), arg(2), arg(3), arg(4));
         match group {
-            "harness" => match op {
+            "agent" | "harness" => match op {
                 "show" => Ok(s.source().to_owned()),
                 "rollback" => {
                     s.rollback()?;
@@ -256,7 +263,7 @@ impl ContextState {
                     s.install(controller::DEFAULT)?;
                     Ok("default controller".into())
                 }
-                _ => bail!("use harness show, apply, rollback or reset"),
+                _ => bail!("use tny agent show, apply, rollback or reset"),
             },
             "goals" => goals::agent_command(cfg, s, &words[2..]),
             "peer" => peer(cfg, s.id(), op, key, value),
@@ -349,7 +356,8 @@ pub fn internal(cmd: &str) -> bool {
         && matches!(
             it.next(),
             Some(
-                "harness"
+                "agent"
+                    | "harness"
                     | "context"
                     | "memory"
                     | "peer"

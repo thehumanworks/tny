@@ -341,7 +341,7 @@ def test_controller():
 
     def setup(root, env):
         (root / "offline.lua").write_text(OFFLINE)
-        return ["--harness", "offline.lua"]
+        return ["--agent", "offline.lua"]
 
     with tiny(setup=setup) as (model, t, root):
         t.send("measure\r")
@@ -568,12 +568,14 @@ def test_random(seed):
                 elif commands:
                     release(root, rng.choice(commands))
             time.sleep(rng.choice([0, 0, 0.002, 0.01, 0.05]))
-        # A stop can win before the first message reaches the journal.
-        # Always leave at least one message that must survive the last stop.
+        # Ctrl-C can win before the first user message reaches the journal.
+        # Give every schedule a post-stop message whose persistence we check.
         if last_stop == len(sent):
-            sent.append("restart")
-            kinds["restart"] = "steer"
-            t.send("restart\r")
+            name = f"m{len(sent):02}"
+            sent.append(name)
+            kinds[name] = "steer"
+            t.send(name + "\r")
+        required = set(sent[last_stop:])
         idle = 0
         limit = time.monotonic() + 20
         while idle < 4:
@@ -581,7 +583,10 @@ def test_random(seed):
             for name in commands:
                 release(root, name)
             collect(0.1)
-            idle = 0 if open_requests or "ctrl-c" in t.screen() else idle + 1
+            # A slow terminal can still show the previous idle frame while
+            # the final keystrokes wait in its input queue.
+            busy = open_requests or not required <= carried or "ctrl-c" in t.screen()
+            idle = 0 if busy else idle + 1
             while open_requests:
                 respond(final=True)
 

@@ -528,7 +528,7 @@ impl Session {
         })
     }
     pub fn rollback(&mut self) -> Result<()> {
-        let previous = self.state.previous.clone().context("no earlier harness")?;
+        let previous = self.state.previous.clone().context("no earlier agent")?;
         self.install(&previous)
     }
 }

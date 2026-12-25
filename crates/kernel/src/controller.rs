@@ -70,7 +70,7 @@ pub fn decide(source: &str, event: &Event<'_>) -> Result<Decision> {
     let step: Function = lua
         .load(source)
         .set_mode(ChunkMode::Text)
-        .set_name("harness")
+        .set_name("agent")
         .eval()?;
     let result = step.call(lua.to_value(event)?)?;
     let plan: Plan = lua.from_value(result)?;

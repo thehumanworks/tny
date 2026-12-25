@@ -11,7 +11,11 @@ use unicode_segmentation::UnicodeSegmentation;
 pub const COMMANDS: &[(&str, &str)] = &[
     ("/model", "choose a model"),
     ("/effort", "choose reasoning effort"),
-    ("/agents", "switch between agents"),
+    (
+        "/agent",
+        "show · save NAME/global · list · load NAME|FILE · reset",
+    ),
+    ("/agents", "switch between running agents"),
     ("/spawn", "work on another task in parallel"),
     ("/goal", "queue an outcome for Tiny"),
     (
@@ -35,10 +39,6 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/view", "interact with the last card"),
     ("/inbox", "read messages from peers"),
     ("/send", "send a message to another session"),
-    (
-        "/harness",
-        "show · FILE · save NAME/global · list · load NAME · reset",
-    ),
     ("/rollback", "restore the previous controller"),
     ("/login", "continue with ChatGPT"),
     ("/logout", "disconnect this ChatGPT account"),
