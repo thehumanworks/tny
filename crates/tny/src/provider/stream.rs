@@ -192,14 +192,20 @@ impl Stream {
             }
         } else {
             let mut reasoning = vec![];
+            let mut arguments = serde_json::Map::new();
             let mut text = String::new();
             for (idx, item) in self.items {
                 match string(&item["type"]) {
-                    "function_call" => self.reply.function(
-                        string(&item["call_id"]),
-                        string(&item["name"]),
-                        string(&item["arguments"]),
-                    )?,
+                    "function_call" => {
+                        let id = string(&item["call_id"]);
+                        let name = string(&item["name"]);
+                        self.reply.function(id, name, string(&item["arguments"]))?;
+                        // Even whitespace in the JSON string is part of the
+                        // model's history. Replay only validated terminal calls.
+                        if name == "terminal" {
+                            arguments.insert(id.to_owned(), item["arguments"].clone());
+                        }
+                    }
                     "reasoning" => {
                         for (part, summary) in parts(&item["summary"]).iter().enumerate() {
                             if summary["type"] == "summary_text"
@@ -231,8 +237,8 @@ impl Stream {
                 .into_values()
                 .collect::<Vec<_>>()
                 .join("\n\n");
-            if !reasoning.is_empty() {
-                self.reply.replay = Some(json!({"responses":reasoning}));
+            if !reasoning.is_empty() || !arguments.is_empty() {
+                self.reply.replay = Some(json!({"responses":reasoning, "arguments":arguments}));
             }
             if !text.is_empty() {
                 if let Some(suffix) = text.strip_prefix(&self.reply.text)
