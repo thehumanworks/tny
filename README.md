@@ -1,6 +1,6 @@
 # Tiny
 
-Tiny is a programmable agent with a Rust kernel and a Lua controller the agent can change during a session. Use `/harness` to inspect it and `/rollback` to undo a change.
+Tiny is a programmable agent with a Rust kernel and a Lua controller the agent can change during a session. Use `/agent` to inspect it and `/rollback` to undo a change.
 
 ```sh
 nix run . -- login
@@ -46,19 +46,22 @@ tny --provider anthropic ask 'Review this change'
 tny --provider local --base-url http://localhost:8000/v1 --model my-model
 ```
 
-### Save a harness as an agent
+### Save and reuse an agent
 
-After a turn finishes, inspect the controller with `/harness`. Use `/harness save reviewer` to save a named copy or `/harness save global` to make it the default for new conversations across workspaces. `/harness list` shows saved names. `/harness load reviewer` installs a copy in the current session; `/rollback` undoes that installation. To restore the built-in default, run `/harness reset` then `/harness save global`.
+After a turn finishes, use `/agent save reviewer` to save its Lua controller. Start a conversation with `--agent` and either a saved name or a local file. Tiny treats values ending in `.lua` or containing `/` as files. Use `./reviewer` for a file without an extension.
 
 ```sh
+tny agent save reviewer --resume last
 tny --agent reviewer
 tny --agent reviewer ask 'Review the staged changes'
-tny harness save reviewer --resume last
-tny harness save global --harness my-controller.lua
-tny harness list
+tny --agent ./reviewer.lua
+tny agent save global --agent reviewer
+tny agent list
 ```
 
-Saving replaces the named Lua file in `~/.tny/agents/`, not your messages, memory, permissions or credentials. Only save controllers you trust. `--agent NAME` and `--harness FILE` override the global default. Resuming uses the session’s own copy, even if a saved agent changes.
+In Tiny, `/agent list` shows saved names. Use `/agent load reviewer` or `/agent load ./reviewer.lua` to change the current session and `/rollback` to undo the change. Use `/agents` or Ctrl-T to switch between running agents.
+
+Saving replaces the named Lua file in `~/.tny/agents/` and leaves messages, memory, permissions and credentials in place. Only save controllers you trust. Use `/agent save global` to set the default for new conversations across workspaces. To restore the built-in default, run `/agent reset` then `/agent save global`. An explicit `--agent` overrides the default. Resuming uses the session’s own copy, even if a saved agent changes.
 
 `OPENAI_API_KEY` takes precedence over ChatGPT. Realtime voice and Astra video uploads require an API key. Use `ANTHROPIC_API_KEY` or `OPENROUTER_API_KEY` for those providers. Compatible endpoints support `--wire-api responses` and `--wire-api chat`.
 

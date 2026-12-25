@@ -17,7 +17,7 @@ use tny_kernel::store;
     args_override_self = true,
     version,
     about = "Tiny · a programmable terminal agent",
-    after_help = "tny login [NAME] [--new|--device|--no-browser]\ntny ask [--json] [PROMPT]\ntny goals add TEXT | every SECONDS TEXT | list | show ID | cancel ID | resume ID GUIDANCE\ntny goals serve [SOCKET] | run | api | memory | keep ID | forget ID | eval\ntny voice [--pcm] [--attach FILE]\ntny status | logout [--forget] | sessions | session ID | models\ntny harness show | list | save NAME [--resume ID | --harness FILE | --agent NAME]\nUse global as NAME to set the default for new sessions.\ntny rex [install]    Print the Rex extension or add it to init.lua\n\nIn Tiny   @ files   $ skills   / commands   ctrl-t agents   ctrl-r voice   ctrl-f fullscreen"
+    after_help = "tny login [NAME] [--new|--device|--no-browser]\ntny ask [--json] [PROMPT]\ntny goals add TEXT | every SECONDS TEXT | list | show ID | cancel ID | resume ID GUIDANCE\ntny goals serve [SOCKET] | run | api | memory | keep ID | forget ID | eval\ntny voice [--pcm] [--attach FILE]\ntny status | logout [--forget] | sessions | session ID | models\ntny agent show | list | save NAME [--resume ID | --agent NAME|FILE]\nUse global as NAME to set the default for new sessions.\ntny rex [install]    Print the Rex extension or add it to init.lua\n\nIn Tiny   @ files   $ skills   / commands   ctrl-t agents   ctrl-r voice   ctrl-f fullscreen"
 )]
 pub struct Args {
     /// openai, anthropic or a compatible provider
@@ -26,11 +26,11 @@ pub struct Args {
     /// OpenAI defaults to gpt-6.3-astra
     #[arg(long)]
     pub model: Option<String>,
-    /// Validate and install a Lua controller for this session
-    #[arg(long)]
+    // Legacy file-only option also supports extensionless paths and resumed sessions.
+    #[arg(long, hide = true)]
     pub harness: Option<PathBuf>,
-    /// Start new sessions with a saved agent instead of the global harness
-    #[arg(long, conflicts_with_all = ["harness", "resume"])]
+    /// Start with a saved agent or a Lua file (e.g. reviewer or ./reviewer.lua)
+    #[arg(long, value_name = "NAME|FILE", conflicts_with_all = ["harness", "resume"])]
     pub agent: Option<String>,
     #[arg(long,value_parser=["chat","responses","messages"])]
     pub wire_api: Option<String>,

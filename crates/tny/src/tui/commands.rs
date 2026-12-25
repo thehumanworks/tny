@@ -329,7 +329,7 @@ impl App {
         self.editor().remember();
         if !literal && text.starts_with('/') {
             let (command, args) = text.split_once(char::is_whitespace).unwrap_or((&text, ""));
-            if !COMMANDS.iter().any(|(key, _)| *key == command) {
+            if command != "/harness" && !COMMANDS.iter().any(|(key, _)| *key == command) {
                 if self.editor().menu.kind == Kind::Command {
                     assets::prompt(self.cfg(), &command[1..])?;
                 }
@@ -678,13 +678,15 @@ impl App {
             "/attach" => self.attach(i, media::read(Path::new(args.trim_matches(['\'', '"'])))?)?,
             "/view" => self.focus_card()?,
             "/voice" => self.voice()?,
-            "/harness" if args == "list" => self.screen.print(control::agents(self.cfg())?),
-            "/harness" | "/rollback" => {
+            "/agent" | "/harness" if args == "list" => {
+                self.screen.print(control::agents(self.cfg())?)
+            }
+            "/agent" | "/harness" | "/rollback" => {
                 ensure!(
                     !self.current().busy(),
-                    "wait for the current turn before accessing the harness"
+                    "wait for the current turn before accessing the agent"
                 );
-                if cmd == "/harness"
+                if cmd != "/rollback"
                     && (args.is_empty() || args == "show" || args.starts_with("save "))
                 {
                     let source = match &self.work[i].session {
@@ -694,7 +696,7 @@ impl App {
                     };
                     if let Some(name) = args.strip_prefix("save ") {
                         control::save(self.cfg(), name, &source)?;
-                        self.screen.print(format!(" {MINT}✓ Saved harness: {name}"));
+                        self.screen.print(format!(" {MINT}✓ Saved agent: {name}"));
                     } else {
                         self.screen.print(clean(&source));
                     }
@@ -704,10 +706,12 @@ impl App {
                     None
                 } else if args == "reset" {
                     Some(tny_kernel::controller::DEFAULT.to_owned())
-                } else if let Some(name) = args.strip_prefix("load ") {
-                    Some(control::load(self.cfg(), name)?)
-                } else {
+                } else if let Some(selector) = args.strip_prefix("load ") {
+                    Some(control::load(self.cfg(), selector.trim())?)
+                } else if cmd == "/harness" {
                     Some(std::fs::read_to_string(args)?)
+                } else {
+                    bail!("use /agent show, save NAME, list, load NAME|FILE or reset");
                 };
                 if self.current().session.is_none() {
                     self.current().session = Some(control::open(self.cfg(), None)?);
