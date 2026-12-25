@@ -19,6 +19,18 @@ tny goals cancel ID
 tny goals resume ID 'I checked the interrupted run. The branch already exists. Continue there.'
 ```
 
+In a saved chat with auto permissions, you can also say “Keep checking the
+release checklist every hour and report new blockers.” Tiny is instructed
+to check for existing goals and queue work that needs background execution,
+continuity across sessions or a requested schedule. It handles ordinary
+requests in the current turn. Check the returned goal ID and phase with
+`tny goals show ID`. A queued goal needs a supervisor to make progress.
+
+The agent's terminal handles `tny goals list`, `show ID`, `add 'TEXT'` and
+`every SECONDS 'TEXT'` on the host, using the same workspace and model
+choices as the chat, including over SSH. Goal stages cannot use these
+shortcuts to create more work. Starting a supervisor remains a user action.
+
 In the TUI, use `/goal TEXT` and `/goals`. The same subcommands work after
 `/goals`, including `/goals every 3600 TEXT`. New results and questions appear
 in the terminal while you type. When you reopen Tiny, it shows outstanding

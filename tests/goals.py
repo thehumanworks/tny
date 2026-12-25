@@ -22,6 +22,55 @@ def goals(root, env, *args):
     return json.loads(cli(root, env, "goals", "--json", *args).stdout)
 
 
+def test_foreground_goals():
+    requests = []
+    commands = [
+        "tny goals list",
+        "tny goals add 'Finish the migration and verify the schema'",
+        "tny goals every 3600 'Report failed imports'",
+    ]
+
+    def fixture(h):
+        req = h.body()
+        requests.append(req)
+        assert [tool["name"] for tool in req["tools"]] == ["terminal"]
+        if commands:
+            call(h, commands.pop(0), f"call_{len(requests)}")
+        else:
+            answer(h, "done")
+
+    with service(fixture) as (root, env):
+        # Host commands must work even when the shell cannot find Tiny.
+        env["PATH"] = str(root)
+        report = ask(
+            root,
+            env,
+            "--model",
+            "fast",
+            "Finish the migration after I disconnect and report failed imports hourly.",
+        )
+        guide = requests[0]["instructions"]
+        assert "proactively queue" in guide and "supervisor" in guide
+        assert "tny goals add" in guide and "tny goals every" in guide
+        assert all(t["status"] == "success" for t in report["tool_calls"])
+        routine, once = goals(root, env, "list")["goals"]
+        assert routine["every"] == 3600 and routine["text"] == "Report failed imports"
+        assert once["every"] is None and once["phase"] == "queued"
+        assert once["id"] in report["tool_calls"][1]["output"]
+        commands.append(f"tny goals show {once['id']}")
+        report = ask(root, env, "What did you queue for the migration?")
+        detail = json.loads(report["tool_calls"][0]["output"].split("\n", 1)[1])
+        assert detail == goals(root, env, "show", once["id"])
+        assert detail["pins"]["model"] == "fast"
+        for flags in (["--ephemeral"], ["--permission-mode", "ask"]):
+            commands.append("tny goals add forbidden")
+            report = ask(root, env, *flags, "continue after I leave")
+            assert "tny goals add" not in requests[-1]["instructions"]
+            assert report["tool_calls"][0]["status"] in ("error", "denied")
+        assert len(goals(root, env, "list")["goals"]) == 2
+    print("ok  foreground goals use the workspace ledger and session permissions")
+
+
 def test_delegation():
     requests = []
     replies = [
@@ -71,6 +120,7 @@ def test_delegation():
         assert (root / "greeting").read_text() == "Hello!\n"
         assert len({run["session"] for run in result["runs"]}) == 6
         prefix = requests[1]["instructions"]
+        assert "tny goals add" not in prefix
         assert instructions.strip() in prefix
         assert all(req["instructions"] == prefix for req in requests[1:])
         shared = requests[1]["input"][0]["content"].split("</tny-context>")[0]
@@ -86,6 +136,12 @@ def test_delegation():
         assert "created greeting" in json.dumps(requests[4])
         assert "include punctuation" in json.dumps(requests[6])
         assert not replies
+        # Resuming a stage by ID still uses its saved goal assignment.
+        replies.extend([("tny goals add localize",), "suggestion only"])
+        resumed = ask(root, env, "--resume", result["runs"][-1]["session"], "continue")
+        assert "tny goals add" not in requests[-1]["instructions"]
+        assert "goal sessions cannot manage goals" in resumed["tool_calls"][0]["output"]
+        assert len(goals(root, env, "list")["goals"]) == 1
         assert goals(root, env, "eval")["reviews"] == 2
         assert (
             json.loads(cli(root, env, "session", "last").stdout)["session_id"]
@@ -410,6 +466,7 @@ if __name__ == "__main__":
     if "--ssh" in sys.argv:
         test_unknown_remote()
         sys.exit(0)
+    test_foreground_goals()
     test_delegation()
     test_interrupted_worker()
     test_interrupted_worker(cancel=True)

@@ -380,6 +380,9 @@ impl Session {
     pub fn saved(&self) -> bool {
         self.file.is_some()
     }
+    pub fn is_goal(&self) -> bool {
+        self.info.goal.is_some()
+    }
     pub fn id(&self) -> &str {
         &self.info.id
     }
