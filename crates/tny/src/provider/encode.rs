@@ -53,7 +53,12 @@ pub fn body(request: &Request<'_>) -> Result<V> {
     if wire == Wire::Chat {
         messages.push(json!({"role":"system","content":system}));
     } else if let Some(prefix) = request.prefix {
-        messages.push(json!({"role":"developer","content":prefix}));
+        // Also save the policy on its own. The implicit breakpoint follows the
+        // latest user or tool message, which can differ across fresh sessions.
+        messages.push(json!({"role":"developer","content":[{
+            "type":"input_text", "text":prefix,
+            "prompt_cache_breakpoint":{"mode":"explicit"}
+        }]}));
     }
     let current = history
         .iter()

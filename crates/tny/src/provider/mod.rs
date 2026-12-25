@@ -273,11 +273,34 @@ impl Request<'_> {
                         "chat/completions"
                     };
                     let url = format!("{}/{path}", cfg.base);
-                    let request = authorize(cfg.http.client()?.post(url), &token, wire);
-                    let request = request.header("Accept", "text/event-stream").json(&body);
-                    drop(body);
-                    let response = request.send().await?.error_for_status()?;
-                    stream::read(response, wire, &mut delta).await
+                    let client = cfg.http.client()?;
+                    let post = |body: V| {
+                        authorize(client.post(&url), &token, wire)
+                            .header("Accept", "text/event-stream")
+                            .json(&body)
+                            .send()
+                    };
+                    let mut response = post(body).await?;
+                    // Retry with implicit caching only if the server rejects
+                    // the marker before starting the stream.
+                    if let Some(prefix) = self.prefix
+                        && let Err(status) = response.error_for_status_ref()
+                        && status.status() == Some(reqwest::StatusCode::BAD_REQUEST)
+                    {
+                        let error = response.json::<V>().await.unwrap_or_default();
+                        let rejected = ["param", "message"].iter().any(|field| {
+                            error["error"][field]
+                                .as_str()
+                                .is_some_and(|s| s.contains("prompt_cache_breakpoint"))
+                        });
+                        if !rejected {
+                            return Err(status.into());
+                        }
+                        let mut fallback = encode::body(self)?;
+                        fallback["input"][0]["content"] = json!(prefix);
+                        response = post(fallback).await?;
+                    }
+                    stream::read(response.error_for_status()?, wire, &mut delta).await
                 }
             }
         }

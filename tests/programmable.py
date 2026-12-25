@@ -832,7 +832,7 @@ def test_cards():
         if len(requests) == 1:
             assert [t["name"] for t in req["tools"]] == ["terminal"]
             assert "Display width 90 columns" in req["instructions"]
-            guide = req["input"][0]["content"]
+            guide = req["input"][0]["content"][0]["text"]
             assert "tny-ui" in guide and "roomy" in guide
             img, user = req["input"][1]["content"]
             assert (

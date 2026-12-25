@@ -11,6 +11,7 @@ pub struct Usage {
     pub output_tokens: u64,
     pub total_tokens: Option<u64>,
     pub cached_input_tokens: Option<u64>,
+    pub cache_write_tokens: Option<u64>,
     pub uncached_input_tokens: Option<u64>,
     pub cache_hit_percent: Option<f64>,
     pub cache_miss_percent: Option<f64>,
@@ -40,6 +41,7 @@ impl Meter {
             model: Duration::ZERO,
             usage: Usage {
                 cached_input_tokens: Some(0),
+                cache_write_tokens: Some(0),
                 ..Usage::default()
             },
         }
@@ -75,6 +77,7 @@ impl Meter {
         };
         let (Some(mut input), Some(output)) = (data[i].as_u64(), data[o].as_u64()) else {
             u.cached_input_tokens = None;
+            u.cache_write_tokens = None;
             u.total_tokens = None;
             return;
         };
@@ -83,6 +86,16 @@ impl Meter {
                 .saturating_add(c.unwrap_or(0))
                 .saturating_add(data["cache_creation_input_tokens"].as_u64().unwrap_or(0));
         }
+        // A write is part of this request's input. Only a later read is a hit.
+        let written = match wire {
+            Wire::Responses => data["input_tokens_details"]["cache_write_tokens"].as_u64(),
+            Wire::Messages => data["cache_creation_input_tokens"].as_u64(),
+            Wire::Chat => None,
+        };
+        u.cache_write_tokens = u
+            .cache_write_tokens
+            .zip(written.filter(|n| *n <= input.saturating_sub(c.unwrap_or(0))))
+            .map(|(total, n)| total.saturating_add(n));
         u.reported_requests += 1;
         u.input_tokens = u.input_tokens.saturating_add(input);
         u.output_tokens = u.output_tokens.saturating_add(output);
@@ -112,6 +125,7 @@ impl Meter {
             }
         } else {
             u.cached_input_tokens = None;
+            u.cache_write_tokens = None;
         }
         self.usage
     }
@@ -137,10 +151,13 @@ impl Usage {
                 }
             )
         };
-        let cache = self
+        let mut cache = self
             .cache_hit_percent
             .zip(self.cache_miss_percent)
             .map_or("n/a".into(), |(h, m)| format!("{h}% hit {m}% miss"));
+        if let Some(written) = self.cache_write_tokens {
+            cache.push_str(&format!(" · {written} written"));
+        }
         format!(
             "{speed} tok/s · first {first} · total {:.2}s · {tokens} · cache {cache}",
             self.elapsed_ms as f64 / 1000.
@@ -152,6 +169,25 @@ impl Usage {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn writes_require_complete_reports_and_never_count_as_reads() {
+        let mut m = Meter::new();
+        let mut report = json!({
+            "input_tokens": 2000, "output_tokens": 5,
+            "input_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 1800}
+        });
+        m.request(Wire::Responses, Duration::ZERO, &report);
+        report["input_tokens_details"] = json!({"cached_tokens": 1800});
+        m.request(Wire::Responses, Duration::ZERO, &report);
+        let usage = m.finish();
+        assert_eq!(usage.cache_hit_percent, Some(45.0));
+        assert_eq!(usage.uncached_input_tokens, Some(2200));
+        assert_eq!(usage.cache_write_tokens, None);
+        assert!(!usage.line().contains("written"));
+        assert_eq!(Meter::new().finish().cache_write_tokens, None);
+    }
+
     #[test]
     fn weighted_cache_and_partial_reporting() {
         let mut m = Meter::new();

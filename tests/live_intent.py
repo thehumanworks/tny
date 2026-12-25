@@ -340,6 +340,13 @@ def main(binary):
                 assert (u["input_tokens"], u["output_tokens"]) == (incoming, outgoing)
                 assert u["total_tokens"] == incoming + outgoing
                 assert u["cached_input_tokens"] == cached
+                writes = [
+                    report["input_tokens_details"].get("cache_write_tokens")
+                    for report in server.usage[start:]
+                ]
+                assert u["cache_write_tokens"] == (
+                    sum(writes) if None not in writes else None
+                )
                 assert u["uncached_input_tokens"] == incoming - cached
                 assert abs(u["cache_hit_percent"] - 100 * cached / incoming) <= 0.051
                 assert u["cache_hit_percent"] + u["cache_miss_percent"] == 100

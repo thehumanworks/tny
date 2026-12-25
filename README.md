@@ -69,9 +69,9 @@ Saving replaces the named Lua file in `~/.tny/agents/` and leaves messages, memo
 
 `OPENAI_API_KEY` takes precedence over ChatGPT. Realtime voice and Astra video uploads require an API key. Use `ANTHROPIC_API_KEY` or `OPENROUTER_API_KEY` for those providers. Compatible endpoints support `--wire-api responses` and `--wire-api chat`.
 
-The cache hit rate is the share of input tokens the provider reused across all model calls in one turn. A first request can show 0% while it writes a [reusable prefix](docs/adr/0229-openai-prompt-prefix.md). If any call lacks cache data, Tiny shows `cache n/a`. Use `tny ask --json` for the token counts.
+The cache hit rate is the share of input tokens the provider reused across all model calls in one turn. For example, `cache 0% hit 100% miss · 1500 written` means the provider reused zero tokens and saved 1,500 for possible reuse. Tiny shows `cache n/a` if any call lacks read counts and omits the write count if any call lacks write data. Use `tny ask --json` for `cached_input_tokens`, `uncached_input_tokens` and `cache_write_tokens`. Writes are part of uncached input.
 
-On OpenAI Responses models that append instructions (GPT-6.2 and later), Tiny keeps session IDs and changing hints outside the reusable developer message. A routing key derived from that message stays the same across sessions with the same policy. The Anthropic provider marks the last user or tool block for ephemeral caching and puts the budget hint after it. Short prompts, policy changes and cache expiry can still cause misses. Tiny reports the provider’s actual reads, not writes or estimated savings.
+On OpenAI Responses models that append instructions (GPT-6.2 and later), ChatGPT login and API keys both use a [developer message](docs/adr/0229-openai-prompt-prefix.md) with its own cache breakpoint and a stable key derived from its contents. Session IDs and changing hints stay outside that message. Automatic caching still covers the growing conversation. OpenAI requires at least 1,024 eligible tokens. Short prompts, policy changes and cache expiry can still cause misses. The Anthropic provider marks the last user or tool block for ephemeral caching and puts the budget hint after it.
 
 ```sh
 nix flake check

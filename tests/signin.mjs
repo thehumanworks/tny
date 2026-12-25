@@ -22,6 +22,7 @@ const scope = 'openid profile email offline_access resource.invoke chatgpt.token
 let pending, fault, host, refreshes = 0, exchanges = 0, revoked, turns = 0, interactive = false
 let client = 'oaiapp_test', expected = 'fixture-access'
 let catalogs = 0, activeRequests = 0, previousInput = []
+let cacheTurns
 let releaseTurn
 const switched = new Promise(resolve => { releaseTurn = resolve })
 function jwt() {
@@ -57,6 +58,24 @@ const server = createServer(async (req, res) => {
         ] }))
     }
     if (req.url === '/v1/responses') {
+        if (cacheTurns) {
+            assert.equal(req.headers.authorization, 'Bearer ' + expected)
+            const request = JSON.parse(body)
+            const turn = cacheTurns.length
+            cacheTurns.push(request)
+            const details = [
+                { cached_tokens: 0, cache_write_tokens: 1500 },
+                { cached_tokens: 1500, cache_write_tokens: 300 },
+                { cached_tokens: 0, cache_write_tokens: 0 },
+                {},
+            ][turn]
+            const response = { status: 'completed', output: [
+                { type: 'reasoning', encrypted_content: 'opaque-' + turn, summary: [] },
+                { type: 'message', content: [{ type: 'output_text', text: 'reply-' + turn }] },
+            ], usage: { input_tokens: 2000, output_tokens: 10, input_tokens_details: details } }
+            res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+            return res.end('data: ' + json({ type: 'response.completed', response }) + '\n\n')
+        }
         // Hold the first turn open until the account changes. Its tool follow-up
         // and the already queued turn must use the original registration.
         if (interactive) await switched
@@ -66,7 +85,7 @@ const server = createServer(async (req, res) => {
             assert.equal(request.input.findLast(m => m.role === 'user').content, 'queued turn')
         assert.equal(request.model, interactive ? 'gpt-6.3-astra' : 'gpt-6.2-sol')
         assert.equal(request.input[0].role, 'developer')
-        assert.match(request.input[0].content, /You are Tiny/)
+        assert.match(request.input[0].content[0].text, /You are Tiny/)
         assert.match(request.instructions, /tny context ~/)
         if (interactive) {
             assert.deepEqual(request.reasoning, {effort: 'high', summary: 'auto'})
@@ -150,6 +169,56 @@ const opts = { cwd: home, env, timeout: 15000 }
 const run = (args, extra) => promisify(execFile)(binary, args, { ...opts, env: { ...env, ...extra } })
 const ask = ['ask', '--ephemeral', 'check']
 const noSecrets = text => assert.doesNotMatch(text, /fixture-|rotated-|fixture\+code|eyJhbGci/)
+
+async function fourTurns(extra = {}) {
+    cacheTurns = []
+    const terminal = spawn('script', ['-qefc', 'exec "$TNY"', '/dev/null'], {
+        ...opts, env: { ...env, ...extra, OPENAI_MODEL: 'gpt-6.3-astra',
+            TERM: 'xterm-256color', TNY: binary, SHELL: process.env.SHELL || '/bin/sh' },
+    })
+    const closed = once(terminal, 'close')
+    let screen = '', sent = 0
+    for await (const chunk of terminal.stdout) {
+        screen += chunk
+        const ready = sent ? screen.split('2000 in 10 out').length > sent : screen.includes('@ files')
+        if (!ready) continue
+        if (sent < 4) terminal.stdin.write('question-' + sent + '\r')
+        else if (sent === 4) terminal.stdin.end('/quit\r')
+        ++sent
+    }
+    assert.equal((await closed)[0], 0, screen)
+    assert.equal(cacheTurns.length, 4)
+    const { input: initial, instructions: hints, ...policy } = cacheTurns[0]
+    assert.match(policy.prompt_cache_key, /^tny-[a-f0-9]{32}$/)
+    assert.equal(policy.model, 'gpt-6.3-astra')
+    assert.equal(policy.store, false)
+    assert.equal(policy.prompt_cache_options, undefined) // retain implicit history caching
+    assert.equal(initial[0].role, 'developer')
+    assert.match(initial[0].content[0].text, /You are Tiny/)
+    assert.deepEqual(initial[0].content[0].prompt_cache_breakpoint, { mode: 'explicit' })
+    assert.match(hints, /Display width/)
+    for (const [i, request] of cacheTurns.entries()) {
+        const { input, instructions, ...settings } = request
+        assert.deepEqual(settings, policy)
+        assert.match(instructions, /tny context ~/)
+        assert.equal(input.at(-1).content, 'question-' + i)
+        assert.doesNotMatch(json(input), /tny context ~|Display width/)
+        if (i) {
+            const previous = cacheTurns[i - 1].input
+            assert.deepEqual(input.slice(0, previous.length), previous)
+            assert.equal(input.at(-3).encrypted_content, 'opaque-' + (i - 1))
+            assert.equal(input.at(-2).content, 'reply-' + (i - 1))
+        }
+    }
+    assert.deepEqual(screen.match(/cache (?:n\/a|[\d.]+% hit [\d.]+% miss(?: · \d+ written)?)/g), [
+        'cache 0% hit 100% miss · 1500 written',
+        'cache 75% hit 25% miss · 300 written',
+        'cache 0% hit 100% miss · 0 written',
+        'cache n/a',
+    ])
+    cacheTurns = undefined
+    return policy.prompt_cache_key
+}
 
 async function callback(url, returning, paste) {
     const start = new URL(url)
@@ -271,7 +340,9 @@ try {
     await assert.rejects(run([...ask, '--wire-api', 'chat']), /API key/)
     assert.equal(turns, 0)
     assert.equal((await run(ask)).stdout.trim(), 'done')
+    const loginKey = process.platform === 'linux' && await fourTurns()
     expected = 'fixture-user-key'
+    if (loginKey) assert.equal(await fourTurns({ OPENAI_API_KEY: expected }), loginKey)
     await run(ask, { OPENAI_API_KEY: expected })
     expected = 'rotated-access'
     expire()
@@ -354,7 +425,7 @@ try {
         assert.equal(signed, 3)
         assert.equal(catalogs, 2)
         assert.equal(activeRequests, 3)
-        assert.match(screen, /14421 in 659 out · cache 48\.5% hit 51\.5% miss/)
+        assert.match(screen, /14421 in 659 out · cache 48\.5% hit 51\.5% miss · 7250 written/)
         assert.match(screen, /7730 in 50 out · cache 93\.8% hit 6\.2% miss/)
         assert.equal(refreshes, 2)
         assert.doesNotMatch(screen, /Internal model|hidden-model|login_hint|id_token_hint/)

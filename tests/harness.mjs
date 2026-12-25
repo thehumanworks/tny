@@ -17,6 +17,7 @@ mkdirSync(cwd + '/.git')
 const run = promisify(execFile)
 const json = JSON.stringify
 let commands, requests, incomplete, counts = [], cached = []
+let rejectParam, rejected
 const details = [
     { type: 'reasoning.summary', summary: 'fixture', index: 0 },
     { type: 'reasoning.encrypted', data: 'opaque', index: 1 },
@@ -26,6 +27,13 @@ const server = createServer(async (req, res) => {
     req.setEncoding('utf8')
     for await (const chunk of req) data += chunk
     const body = JSON.parse(data)
+    if (rejectParam) {
+        rejected = body
+        const param = rejectParam
+        rejectParam = undefined
+        res.writeHead(400, { 'Content-Type': 'application/json' })
+        return res.end(json({ error: { param } }))
+    }
     const step = requests.length
     const tokens = counts[step] ?? 17
     const cache = cached[step] === undefined ? undefined : { cached_tokens: cached[step] }
@@ -170,12 +178,15 @@ async function promptCache() {
     const first = await ask(['printf receipt'], ['--agent', harness], 0, [2048, 2304])
     const [start, tool] = requests
     assert.equal(start.input[0].role, 'developer')
-    assert.match(start.input[0].content, /You are Tiny/)
-    assert.match(start.input[0].content, /Workspace policy/)
+    const [block] = start.input[0].content
+    assert.equal(block.type, 'input_text')
+    assert.deepEqual(block.prompt_cache_breakpoint, {mode: 'explicit'})
+    assert.match(block.text, /You are Tiny/)
+    assert.match(block.text, /Workspace policy/)
     assert.match(start.prompt_cache_key, /^tny-[a-f0-9]{32}$/)
     assert.equal(tool.prompt_cache_key, start.prompt_cache_key)
     assert.ok(start.instructions.includes(first.session_id))
-    assert.ok(!start.input[0].content.includes(first.session_id))
+    assert.ok(!block.text.includes(first.session_id))
     assert.doesNotMatch(start.instructions, /Workspace policy/)
     assert.match(start.instructions, /Current step: start/)
     assert.match(tool.instructions, /Current step: results/)
@@ -198,8 +209,15 @@ async function promptCache() {
     writeFileSync(cwd + '/AGENTS.md', 'Updated policy')
     await ask([], resume)
     assert.notEqual(requests[0].prompt_cache_key, start.prompt_cache_key)
-    assert.match(requests[0].input[0].content, /Updated policy/)
+    assert.match(requests[0].input[0].content[0].text, /Updated policy/)
     assert.doesNotMatch(json(requests[0]), /Workspace policy/)
+    rejectParam = 'input[0].content[0].prompt_cache_breakpoint'
+    await ask([], resume)
+    assert.deepEqual(rejected.input[0].content[0].prompt_cache_breakpoint, {mode: 'explicit'})
+    rejected.input[0].content = rejected.input[0].content[0].text
+    assert.deepEqual(requests[0], rejected)
+    rejectParam = 'reasoning.effort'
+    await assert.rejects(run(binary, ['ask', '--ephemeral', 'unrelated error'], opts), /400/)
     await ask([], ['--ephemeral', '--model', 'gpt-6.1-sol'])
     assert.equal(requests[0].prompt_cache_key, undefined)
     assert.match(requests[0].instructions, /Updated policy/)
@@ -217,6 +235,7 @@ async function providers() {
     env.OPENROUTER_BASE_URL = new URL('/api/v1/', base).href
     await ask([], [...flags, '--ephemeral'])
     assert.equal(requests[0].model, 'openai/gpt-6.3-astra')
+    assert.doesNotMatch(json(requests[0]), /prompt_cache_/)
     assert.ok(requests[0].input)
     env.OPENROUTER_MODEL = 'openai/gpt-6.2-sol'
     const chat = [...flags, '--wire-api', 'chat']
