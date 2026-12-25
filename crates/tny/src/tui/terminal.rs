@@ -2,7 +2,7 @@ use super::{App, Event, Update, WorkerId};
 use crate::host::Host;
 use crate::rex::{self, State};
 use crate::{
-    config::{Config, Wire, var},
+    config::{Config, var},
     media,
 };
 use anyhow::{Result, ensure};
@@ -81,20 +81,8 @@ impl Features {
 }
 
 fn resume_args(cfg: &Config, id: &str, fullscreen: bool) -> Vec<String> {
-    let wire = match cfg.wire {
-        Wire::Chat => "chat",
-        Wire::Responses => "responses",
-        Wire::Messages => "messages",
-    };
-    let mut args = vec![
-        "tny".into(),
-        "--resume".into(),
-        id.into(),
-        format!("--provider={}", cfg.provider),
-        format!("--wire-api={wire}"),
-        format!("--model={}", cfg.model),
-        format!("--base-url={}", cfg.base),
-    ];
+    let mut args = vec!["tny".into(), "--resume".into(), id.into()];
+    args.extend(cfg.provider_args());
     for (name, value) in [
         ("remote", &cfg.remote),
         ("remote-cwd", &cfg.remote_cwd),

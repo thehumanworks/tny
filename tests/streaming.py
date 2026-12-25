@@ -105,6 +105,10 @@ def test_live(full):
         assert reply.requests[0]["input"][0]["content"] == "stream\na long\nmessage"
         assert "result-000" in view and "result-013\nin progr" in view, view
         lines(t, 14)
+        t.tmux("send-keys", "PageUp")
+        t.expect_all("scrollback", "in progr")
+        t.tmux("send-keys", "Escape")
+        t.expect("ctrl-c interrupt")
         reply.data.put("ess\n")
         reply.rows(14, 70)
         view = t.expect("result-069")
@@ -413,7 +417,10 @@ def test_reader(full):
         t.expect("> draft stays")
         lines(t, 64)
         t.tmux("send-keys", "PageUp")
-        view = t.expect("scrollback")
+        view = t.expect_all("scrollback", "pending", "result-063")
+        assert view.count("pending") == 1, view
+        t.tmux("send-keys", "PageUp")
+        view = t.expect("result-048")
         assert t.tmux("display-message", "-p", "#{alternate_on}").strip() == "1"
         assert "result-048" in view and "result-063" not in view, view
         t.tmux("send-keys", "Home")

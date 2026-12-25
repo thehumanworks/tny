@@ -13,7 +13,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/effort", "choose reasoning effort"),
     (
         "/agent",
-        "show · save NAME/global · list · load NAME|FILE · reset",
+        "show · save/define NAME [--project] · sync · extend · list · load · reset",
     ),
     ("/agents", "switch between running agents"),
     ("/spawn", "work on another task in parallel"),

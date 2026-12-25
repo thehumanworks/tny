@@ -120,6 +120,23 @@ pub struct Reader {
 }
 
 impl Reader {
+    // Only the reader owns this suffix. Restoration replays committed rows
+    // alone, then the live renderer redraws the latest version of the suffix.
+    pub fn include_stream(&mut self, tail: Vec<String>, height: usize) {
+        for row in tail {
+            let id = self.source.len();
+            let text: Arc<str> = row.into();
+            self.lines.push((id, text.clone()));
+            self.source.push_back(Line {
+                text,
+                copies: Vec::new(),
+                section: None,
+            });
+        }
+        self.visible = height - 1;
+        self.top = self.lines.len().saturating_sub(self.visible);
+    }
+
     pub fn toggle(&mut self, id: usize) {
         self.expanded = (self.expanded != Some(id)).then_some(id);
         let width = std::mem::take(&mut self.width);

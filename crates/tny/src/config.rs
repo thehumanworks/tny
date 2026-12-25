@@ -17,7 +17,7 @@ use tny_kernel::store;
     args_override_self = true,
     version,
     about = "Tiny · a programmable terminal agent",
-    after_help = "tny login [NAME] [--new|--device|--no-browser]\ntny ask [--json] [PROMPT]\ntny goals add TEXT | every SECONDS TEXT | list | show ID | cancel ID | resume ID GUIDANCE\ntny goals serve [SOCKET] | run | api | memory | keep ID | forget ID | eval\ntny voice [--pcm] [--attach FILE]\ntny status | logout [--forget] | sessions | session ID | models\ntny agent show | list | save NAME [--resume ID | --agent NAME|FILE]\nUse global as NAME to set the default for new sessions.\ntny rex [install]    Print the Rex extension or add it to init.lua\n\nIn Tiny   @ files   $ skills   / commands   ctrl-t agents   ctrl-r voice   ctrl-f fullscreen"
+    after_help = "tny login [NAME] [--new|--device|--no-browser]\ntny ask [--json] [PROMPT]\ntny goals add TEXT | every SECONDS TEXT | list | show ID | cancel ID | resume ID GUIDANCE\ntny goals serve [SOCKET] | run | api | memory | keep ID | forget ID | eval\ntny voice [--pcm] [--attach FILE]\ntny status | logout [--forget] | sessions | session ID | models\ntny agent show [NAME] | list | save NAME [--project|--global] [--resume ID | --agent NAME|FILE]\ntny agent define NAME TEXT [--project|--global] | sync NAME | extend NAME TEXT\nUse global as NAME to set the default for new sessions.\ntny delegate NAME [--background] TEXT\ntny jobs list | show ID | retry ID | diff ID | apply ID | revert ID\ntny rex [install]    Print the Rex extension or add it to init.lua\n\nIn Tiny   @ files   $ skills   / commands   ctrl-t agents   ctrl-r voice   ctrl-f fullscreen"
 )]
 pub struct Args {
     /// openai, anthropic or a compatible provider
@@ -29,6 +29,15 @@ pub struct Args {
     // Legacy file-only option also supports extensionless paths and resumed sessions.
     #[arg(long, hide = true)]
     pub harness: Option<PathBuf>,
+    /// Run a delegate in a private workspace and return its durable job ID
+    #[arg(long)]
+    pub background: bool,
+    /// Save an agent in this project
+    #[arg(long, conflicts_with = "global")]
+    pub project: bool,
+    /// Save an agent across projects (default)
+    #[arg(long)]
+    pub global: bool,
     /// Start with a saved agent or a Lua file (e.g. reviewer or ./reviewer.lua)
     #[arg(long, value_name = "NAME|FILE", conflicts_with_all = ["harness", "resume"])]
     pub agent: Option<String>,
@@ -127,6 +136,8 @@ impl Http {
 pub struct Config {
     pub goal_activity: bool,
     pub goal_worker: bool,
+    pub delegated: bool,
+    pub job_instructions: Option<String>,
     pub pins: tny_kernel::goals::Pins,
     pub strong: tny_kernel::goals::Pins,
     pub home: PathBuf,
@@ -247,6 +258,8 @@ impl Config {
         Ok(Self {
             goal_activity: args.goal_activity,
             goal_worker: false,
+            delegated: false,
+            job_instructions: None,
             pins: tny_kernel::goals::Pins {
                 model: args.model.clone(),
                 effort: args.effort.clone(),
@@ -284,6 +297,19 @@ impl Config {
             remote: args.remote.clone(),
             remote_cwd: args.remote_cwd.clone(),
         })
+    }
+    pub fn provider_args(&self) -> Vec<String> {
+        let wire = match self.wire {
+            Wire::Chat => "chat",
+            Wire::Responses => "responses",
+            Wire::Messages => "messages",
+        };
+        vec![
+            format!("--provider={}", self.provider),
+            format!("--wire-api={wire}"),
+            format!("--model={}", self.model),
+            format!("--base-url={}", self.base),
+        ]
     }
     pub fn workspace(&self) -> tny_kernel::terminal::Workspace {
         tny_kernel::terminal::Workspace {

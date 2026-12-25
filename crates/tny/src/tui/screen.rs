@@ -139,13 +139,20 @@ impl Screen {
         !self.controls.is_empty() || self.reader.is_none() && !self.output.is_empty()
     }
 
-    pub async fn navigation(&mut self, key: &Key, confirming: bool) -> bool {
+    pub async fn navigation(
+        &mut self,
+        key: &Key,
+        confirming: bool,
+        tail: Option<Vec<String>>,
+    ) -> bool {
         let (width, height) = self.dims;
         if self.reader.is_none() {
             if !matches!(key, Key::PageUp | Key::WheelUp | Key::Ctrl('y')) {
                 return matches!(key, Key::PageDown | Key::WheelDown);
             }
-            if !matches!(key, Key::Ctrl('y'))
+            if tail.as_ref().is_none_or(Vec::is_empty)
+                && self.output.is_empty()
+                && !matches!(key, Key::Ctrl('y'))
                 && !self.history.has_buttons(16384)
                 && super::terminal::tmux_history(*key == Key::WheelUp).await
             {
@@ -158,6 +165,9 @@ impl Screen {
             let mut reader = self.history.reader(width, visible);
             let opened = if matches!(key, Key::Ctrl('y')) {
                 reader.latest()
+            } else if let Some(tail) = tail {
+                reader.include_stream(tail, height);
+                true
             } else {
                 reader.navigate(key, height)
             };
@@ -673,6 +683,24 @@ fn draft(e: &Editor, width: usize, parked: bool) -> (Vec<String>, usize, usize) 
 }
 
 impl App {
+    // Navigation can arrive between the last delta and the next timed paint.
+    pub(super) fn stream_frame(&mut self) -> Option<Vec<String>> {
+        let agent = &mut self.work[self.active];
+        if agent.streaming.is_empty() {
+            return None;
+        }
+        let (rows, tail) = agent.streaming.marked_frame(self.screen.dims.0 - 1);
+        if !rows.is_empty() {
+            self.screen.entry(Entry {
+                text: rows.join("\n"),
+                copies: agent.streaming.take_copies(),
+                section: None,
+            });
+        }
+        agent.sync_card();
+        Some(tail)
+    }
+
     pub(super) fn draw(&mut self) -> io::Result<()> {
         self.screen.dims = size();
         self.screen.targets.copies.clear();
@@ -706,19 +734,7 @@ impl App {
         if !self.input.queued() {
             agent.reviews.returning = false;
         }
-        let mut tail = Vec::new();
-        if !agent.streaming.is_empty() {
-            let (rows, editable) = agent.streaming.marked_frame(w - 1);
-            if !rows.is_empty() {
-                self.screen.entry(Entry {
-                    text: rows.join("\n"),
-                    copies: agent.streaming.take_copies(),
-                    section: None,
-                });
-            }
-            agent.sync_card();
-            tail = editable;
-        }
+        let tail = self.stream_frame().unwrap_or_default();
         let cfg = &self.work[index].cfg;
         let agent = &self.work[index];
         let e = &agent.editor;
