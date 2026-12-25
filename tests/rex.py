@@ -324,7 +324,14 @@ with service(fixture) as (root, env):
         send("up", "up", "left", "enter")
         visible("‹ 9 ›")
         term("write", "data=\x15/new\r")
-        visible("New conversation")
+        view = visible("New conversation")
+        # Archived frames still need clicks until their Copy buttons scroll
+        # out of view. Drag reporting belongs only to the live controls.
+        assert 1002 not in modes()
+        assert "[Copy]" in view
+        assert {1000, 1006} <= modes()
+        term("write", "data=/help\r/help\r")
+        wait_for(frame, lambda view: "pgup/pgdn" in view and "[Copy]" not in view)
         assert not modes().intersection({1000, 1002, 1006})
         print(
             "ok  Rex button events, phone resize, live controls, keyboard and pointer release"
