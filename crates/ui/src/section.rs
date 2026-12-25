@@ -54,10 +54,16 @@ impl Section {
     }
 
     pub fn terminal(command: &str, output: &str, ok: bool) -> Self {
-        let status = output.lines().next().unwrap_or_default();
+        let mut lines = output.lines();
+        let status = lines.next().unwrap_or_default();
         let first = command.lines().next().unwrap_or_default();
+        let mut title = format!("{} {status} · $ {first}", if ok { "✓" } else { "!" });
+        if let Some(preview) = lines.find(|line| !line.trim().is_empty()) {
+            title.push_str(" · ");
+            title.push_str(&clip(preview, 4096));
+        }
         Self {
-            title: format!("{} {status} · $ {first}", if ok { "✓" } else { "!" }).into(),
+            title: title.into(),
             color: if ok { MINT } else { ROSE },
             text: format!("$ {command}\n{output}").into(),
         }
