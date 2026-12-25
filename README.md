@@ -31,6 +31,8 @@ A message you send while Tiny works joins the running turn before its next model
 
 You can interact with an answer while Tiny is still writing it. Tap a control to draft a reply, or press Ctrl-G, navigate with Tab or the arrows, toggle with Space and press Enter to return to the composer. Only you send the draft. Tiny keeps your selection when a control moves. If an option disappears or its reply changes, review the draft before sending.
 
+Use **Ctrl-F** or `--fullscreen` on a phone. In Rex and other terminals with an alternate screen, interactive cards resize above the bottom prompt and the keyboard can follow the cursor in your draft. Sending your reply returns the card to the transcript. In tmux, keep `alternate-screen` enabled for keyboards that overlay the pane without resizing it.
+
 For a Markdown form in a completed `tny-md` block, press **Ctrl-G** while idle, edit the fields, then select Submit. Tiny stages an editable, literal reply. Escape discards that review. Press Ctrl-G again for the next form. Replayed answers are read-only.
 
 The [tny-ui library and CLI](crates/ui/README.md) run independently. Try `nix run .#tny-ui -- view crates/ui/examples/documents/cover.tny.md`. See [host integration and verification](docs/ui-hosts.md) for Codex, Claude Code, Pi, Pi Roam and the [release workflow](docs/ui-workflow.md).
