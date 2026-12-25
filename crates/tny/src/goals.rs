@@ -4,6 +4,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
+use time::OffsetDateTime;
 use tny_kernel::{
     controller,
     goals::{Command, Goal, Ledger, Phase},
@@ -96,6 +97,10 @@ pub fn command(cfg: &Config, words: &[&str]) -> Result<Command> {
 }
 
 pub fn summary(goal: &Value) -> String {
+    summary_at(goal, OffsetDateTime::now_utc().unix_timestamp())
+}
+
+fn summary_at(goal: &Value, now: i64) -> String {
     let id = goal["id"].as_str().unwrap_or_default();
     let phase = goal["phase"].as_str().unwrap_or_default();
     let count = goal["steps"]
@@ -108,6 +113,17 @@ pub fn summary(goal: &Value) -> String {
     };
     let text = clip(goal["text"].as_str().unwrap_or_default(), 70);
     let mut line = format!("{id}  {phase}{progress}  {text}");
+    if phase == "sleeping"
+        && goal["every"].as_u64().is_some()
+        && let Some(due) = goal["due"].as_i64().filter(|&due| due > 0)
+        && let Ok(at) = OffsetDateTime::from_unix_timestamp(due)
+    {
+        let (h, m, s) = at.to_hms();
+        line.push_str(&format!("\n  due  {} {h:02}:{m:02}:{s:02} UTC", at.date()));
+        if now > due {
+            line.push_str(" (overdue)");
+        }
+    }
     if matches!(phase, "done" | "blocked" | "sleeping") {
         for name in ["update", "idea"] {
             if let Some(value) = goal[name].as_str().filter(|s| !s.is_empty()) {
@@ -279,6 +295,49 @@ pub async fn cli(cfg: Config, args: &Args) -> Result<()> {
                 }
             }
             Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::summary_at;
+    use serde_json::json;
+
+    #[test]
+    fn sleeping_routine_is_overdue_only_after_its_stored_due_time() {
+        let pass = 1_767_258_600; // 2026-01-01 09:10 UTC
+        let due = pass + 8 * 3600;
+        let goal = json!({"phase":"sleeping", "every":28800, "due":due});
+        let expected = "due  2026-01-01 17:10:00 UTC";
+        assert!(summary_at(&goal, pass).ends_with(expected));
+        assert!(summary_at(&goal, due).ends_with(expected));
+        assert!(summary_at(&goal, due + 60).ends_with(&format!("{expected} (overdue)")));
+    }
+
+    #[test]
+    fn omit_due_without_a_sleeping_routine_and_valid_timestamp() {
+        for phase in [
+            "queued",
+            "planning",
+            "ready",
+            "working",
+            "checking",
+            "verifying",
+            "blocked",
+            "done",
+            "cancelled",
+        ] {
+            let goal = json!({"phase":phase, "every":3600, "due":100});
+            assert!(!summary_at(&goal, 200).contains("due"));
+        }
+        for goal in [
+            json!({"phase":"sleeping", "due":100}),
+            json!({"phase":"sleeping", "every":3600}),
+            json!({"phase":"sleeping", "every":3600, "due":0}),
+            json!({"phase":"sleeping", "every":3600, "due":i64::MAX}),
+        ] {
+            assert!(!summary_at(&goal, 200).contains("due"));
         }
     }
 }
