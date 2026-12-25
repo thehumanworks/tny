@@ -7,6 +7,7 @@ use serde_json::Value;
 use tny_kernel::{
     controller,
     goals::{Command, Goal, Ledger, Phase},
+    terminal::quote,
 };
 use tny_ui::{clean, clip, single};
 use tokio::sync::watch;
@@ -143,10 +144,21 @@ pub fn recovery_notice(cfg: &Config, ledger: &Ledger, id: &str) -> String {
 }
 
 fn pause_guidance(cfg: &Config, id: &str, goal: Option<&Goal>) -> String {
-    let inspect = match goal.and_then(|g| interrupted_session(cfg, g)) {
+    let mut inspect = match goal.and_then(|g| interrupted_session(cfg, g)) {
         Some(session) => format!("tny session {session}"),
         None => format!("tny goals show {id}"),
     };
+    if std::env::current_dir().as_ref().ok() != Some(&cfg.cwd)
+        && let Some(cwd) = cfg.cwd.to_str()
+    {
+        inspect.push_str(&format!(" --cwd {}", quote(cwd)));
+    }
+    if let Some(remote) = &cfg.remote {
+        inspect.push_str(&format!(" --remote {}", quote(remote)));
+    }
+    if let Some(cwd) = &cfg.remote_cwd {
+        inspect.push_str(&format!(" --remote-cwd {}", quote(cwd)));
+    }
     let action = if goal.is_some_and(|g| g.phase == Phase::Cancelled) {
         "cancel that goal again to confirm"
     } else {

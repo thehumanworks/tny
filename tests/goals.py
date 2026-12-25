@@ -122,6 +122,18 @@ def until(f):
     raise AssertionError("goal did not reach expected state")
 
 
+def inspect_command(root, env, output, prefix):
+    command = next(line.strip() for line in output.splitlines() if prefix in line)
+    assert command.startswith(prefix)
+    return subprocess.check_output(
+        ["/bin/sh", "-c", command],
+        cwd=root,
+        env={**env, "PATH": f"{BIN.parent}:{env['PATH']}"},
+        text=True,
+        timeout=15,
+    )
+
+
 def check_pause(root, env, goal, stderr, *options):
     planner, worker = goal["runs"]
     command = f"tny session {worker['session']}"
@@ -129,16 +141,31 @@ def check_pause(root, env, goal, stderr, *options):
     assert before["reconcile"] == goal["id"]
     assert "tny session" not in json.dumps(before)
     listing = cli(root, env, "goals", "list", *options).stdout.decode()
-    with terminal(BIN, root, env, *options, cols=120, rows=35) as t:
+    with terminal(BIN, root, env, *options, cols=220, rows=35) as t:
         notice = t.expect_all("Workspace paused", command)
         t.send("/goals\r")
         view = t.expect("queued")
         assert view.count(command) == 2, view
     for output in (stderr.decode(), listing, notice, view):
         assert command in output and planner["session"] not in output, output
+        session = json.loads(inspect_command(root, env, output, command))
+        assert session["session_id"] == worker["session"]
         if goal["phase"] == "cancelled":
             assert "cancel that goal again" in output and "resume" not in output
     assert goals(root, env, "list", *options) == before
+
+
+def check_missing_session(root, env, goal, *options):
+    session = goal["runs"][-1]["session"]
+    (root / ".tny/runs" / session).rename(root / "missing")
+    fallback = f"tny goals show {goal['id']}"
+    listing = cli(root, env, "goals", "list", *options).stdout.decode()
+    with terminal(BIN, root, env, *options, cols=220) as t:
+        notice = t.expect(fallback)
+    for output in (listing, notice):
+        assert "tny session" not in output
+        details = inspect_command(root, env, output, fallback)
+        assert goal["id"] in details and session in details, details
 
 
 def test_interrupted_worker(cancel=False):
@@ -175,13 +202,7 @@ def test_interrupted_worker(cancel=False):
             assert recovered["phase"] == "cancelled"
         else:
             assert recovered["phase"] == "blocked" and "unknown" in recovered["update"]
-            session = recovered["runs"][-1]["session"]
-            (root / ".tny/runs" / session).rename(root / "missing")
-            fallback = f"tny goals show {goal['id']}"
-            listing = cli(root, env, "goals", "list").stdout.decode()
-            assert fallback in listing and "tny session" not in listing
-            with terminal(BIN, root, env, cols=120) as t:
-                assert "tny session" not in t.expect(fallback)
+            check_missing_session(root, env, recovered)
         until((root / "finished").exists)
         assert len(requests) == 2
         assert (root / "deliveries").read_text() == "delivered\n"
@@ -202,20 +223,23 @@ def test_unknown_remote():
             call(h, "echo delivered >> receipt; exit 255")
 
     with service(fixture) as (root, env), loopback(env) as (client, target):
+        cwd = root / "worker's $project"
+        cwd.mkdir()
+        options = ("--cwd", cwd, "--remote", target, "--remote-cwd", cwd)
 
         def remote(*args):
-            return goals(root, client, "--remote", target, "--remote-cwd", root, *args)
+            return goals(root, client, *options, *args)
 
         first = remote("add", "Deliver once")
         second = remote("add", "Wait for reconciliation")
-        options = ("--remote", target, "--remote-cwd", root)
         run = cli(root, client, "goals", "run", *options)
         assert remote("list")["reconcile"] == first["id"]
         recovered = remote("show", first["id"])
         assert recovered["phase"] == "blocked"
         check_pause(root, client, recovered, run.stderr, *options)
+        check_missing_session(root, client, recovered, *options)
         assert remote("show", second["id"])["phase"] == "queued"
-        assert len(requests) == 2 and (root / "receipt").read_text() == "delivered\n"
+        assert len(requests) == 2 and (cwd / "receipt").read_text() == "delivered\n"
         remote("cancel", first["id"])
         assert remote("list")["reconcile"] is None
     print("ok  unknown SSH outcome pauses the whole queue with a live supervisor")

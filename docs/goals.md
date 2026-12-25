@@ -70,7 +70,8 @@ The next supervisor pauses the entire workspace queue. A lost SSH connection
 or other unknown command outcome also pauses the queue immediately, even if
 the supervisor stays alive. The pause notice in `tny goals list` and `/goals`
 shows `tny session SESSION_ID` for the interrupted run, or `tny goals show ID`
-if no matching session is available. Inspect surviving processes and their effects, then
+if no matching session is available. Both commands include any SSH target
+and remote working directory. Inspect surviving processes and their effects, then
 resume or cancel the interrupted goal to release the queue. If the interruption
 occurred during cancellation, confirm with another cancel. The ledger retains the last 32
 stage records per goal. Saved sessions have their own journals. Snapshot edits
