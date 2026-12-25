@@ -29,9 +29,9 @@ impl History {
         }
     }
 
-    pub fn reader(&self, width: usize, visible: usize) -> Option<Reader> {
+    fn layout(&self, width: usize, visible: usize, skip: usize) -> Reader {
         let mut reader = Reader {
-            source: self.lines.clone(),
+            source: self.lines.iter().skip(skip).cloned().collect(),
             width: 0,
             lines: Vec::new(),
             top: 0,
@@ -39,7 +39,22 @@ impl History {
             restore: String::new(),
         };
         reader.layout(width);
-        reader.top = reader.lines.len().checked_sub(visible)?;
+        reader.top = reader.lines.len().saturating_sub(visible);
+        reader
+    }
+
+    // A fullscreen card needs at most one pane of preceding context. Each
+    // source line occupies at least one row, even after reflow.
+    pub fn tail(&self, width: usize, visible: usize) -> Vec<String> {
+        let reader = self.layout(width, visible, self.lines.len().saturating_sub(visible));
+        reader.lines[reader.top..]
+            .iter()
+            .map(|(_, line)| line.to_string())
+            .collect()
+    }
+
+    pub fn reader(&self, width: usize, visible: usize) -> Option<Reader> {
+        let mut reader = self.layout(width, visible, 0);
         if reader.top == 0 {
             return None;
         }

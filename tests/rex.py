@@ -16,7 +16,13 @@ form = Stream()
 def fixture(h):
     request = h.body()
     assert h.path == "/v1/responses"
-    if any(item.get("content") == "Show controls" for item in request["input"]):
+    if any(item.get("content") == "Phone card" for item in request["input"]):
+        answer(
+            h,
+            '~~~tny-ui\n{"id":"help","choices":[["Explore","Explore"],'
+            '["Review","Review"]]}\n~~~\n' + "More details\n" * 40,
+        )
+    elif any(item.get("content") == "Show controls" for item in request["input"]):
         # The first controls must work over Rex before the record closes.
         form.data.put(
             '~~~tny-ui\n{"id":"settings","title":"Settings",'
@@ -94,6 +100,32 @@ def phone(rex, env):
     # Keyboard open at launch, closed, open again, then another client takes over.
     for columns, rows in [(46, 22), (46, 43), (46, 22), (46, 43), (80, 24), (46, 43)]:
         settled(columns, rows)
+
+    # An open card used to hide the real cursor above the choices. Rex can
+    # report its exact position, including when the keyboard overlays the pane.
+    term("write", {"data": "Phone card\r"})
+
+    def check_card(rows):
+        term("resize", {"columns": 46, "rows": rows})
+
+        def in_draft(value):
+            _, screen, shown = value
+            return (
+                shown
+                and len(screen) == rows
+                and "○ Explore" in "\n".join(screen)
+                and screen[-2].startswith(" > ")
+                and "tap to draft" in screen[-1]
+            )
+
+        wait_for(state, in_draft)
+        wait_for(
+            lambda: term("format", {"format": "vt", "extra_cursor": True})["content"],
+            lambda vt: vt.endswith(f"\x1b[{rows - 1};4H"),
+        )
+
+    for rows in (37, 19, 37, 19):
+        check_card(rows)
     rex("kill", session)
     print("ok  Rex phone keyboard keeps the header and input box visible in fullscreen")
 

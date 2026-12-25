@@ -20,6 +20,8 @@ enum Buffer {
     CanSwitch,
     Borrowed,
     Overlay,
+    OpeningCard,
+    Card,
 }
 
 #[derive(Default)]
@@ -36,15 +38,16 @@ impl Targets {
     fn position(&mut self, row: usize) {
         if self.measuring > 0 {
             self.measuring -= 1;
-            if self.measuring == 0 && row < self.dims.1 {
+            // A delayed reply for the first frame must not replace the
+            // known origin after an alternate screen has been confirmed.
+            if self.measuring == 0 && self.top.is_none() && row < self.dims.1 {
                 self.top = Some(row);
             }
         }
     }
 
-    // Between frames the terminal cursor rests at the inline origin. Reserving
-    // extra rows can only move it up to the last start that fits. A change
-    // below the controls therefore needs no terminal round trip.
+    // Reserving extra rows can only move the first control up to the last
+    // start that fits. Changes below it need no terminal round trip.
     fn inline_origin(&mut self, last: usize, advanced: bool, grew: bool) -> bool {
         // Committed lines advance the cursor until the live rows reach the
         // bottom. From there only the transcript scrolls, even over SSH.
@@ -89,15 +92,29 @@ pub struct Screen {
 }
 
 impl Screen {
-    // Live chat always runs on the primary screen. Only isolate a temporary
-    // history view when the terminal confirms we're outside an alternate buffer.
+    // Only isolate temporary views when we started on the primary screen.
     pub fn alternate(&mut self, active: bool) {
-        if !active {
+        if matches!(self.buffer, Buffer::OpeningCard) {
+            self.buffer = if active {
+                Buffer::Card
+            } else {
+                Buffer::Primary
+            };
+        } else if !active {
             self.buffer = match self.buffer {
                 Buffer::Overlay => Buffer::Borrowed, // tmux alternate-screen off
                 Buffer::Primary => Buffer::CanSwitch,
                 _ => return,
             };
+        }
+    }
+
+    fn close_card(&mut self) {
+        if matches!(self.buffer, Buffer::Card | Buffer::OpeningCard) {
+            self.controls.push_str("\x1b[?1049l");
+            self.buffer = Buffer::CanSwitch;
+            self.height = 0;
+            self.targets.owner = None;
         }
     }
 
@@ -237,6 +254,7 @@ impl Screen {
     }
     pub fn suspend(&mut self) -> io::Result<()> {
         self.resume();
+        self.close_card();
         let mut w = io::stdout().lock();
         w.write_all(self.controls.as_bytes())?;
         self.controls.clear();
@@ -270,10 +288,9 @@ impl Screen {
         out.flush()
     }
 
-    // Fullscreen and inline share one geometry: the live rows follow the
-    // transcript and stay inside the pane. Blank rows can only sit below the
-    // input box, where a shorter terminal removes them before any transcript
-    // row. tests/formal/Screen.tla checks this against Ghostty and tmux resizes.
+    // On the primary screen live rows follow the transcript. Blank rows sit
+    // below the input box, where a shorter terminal removes them first.
+    // Fullscreen cards can use the entire alternate screen instead.
     fn frame(
         &mut self,
         mut rows: Vec<String>,
@@ -296,10 +313,6 @@ impl Screen {
         let cut = rows.len().saturating_sub(height);
         rows.drain(..cut);
         let cursor = cursor.saturating_sub(cut);
-        let mut w = Vec::new();
-        write!(w, "\x1b[?2026h\x1b[?25l")?;
-        w.write_all(self.controls.as_bytes())?;
-        self.controls.clear();
         hits.retain_mut(|h| {
             if h.row < cut {
                 return false;
@@ -308,6 +321,14 @@ impl Screen {
             true
         });
         let pointer = !reading && !hits.is_empty();
+        let fullscreen_card = self.fullscreen && pointer;
+        if !fullscreen_card || !self.output.is_empty() {
+            self.close_card();
+        }
+        let mut w = Vec::new();
+        write!(w, "\x1b[?2026h\x1b[?25l")?;
+        w.write_all(self.controls.as_bytes())?;
+        self.controls.clear();
         let mode = if pointer {
             Some(1002)
         } else if self.fullscreen || reading {
@@ -322,12 +343,18 @@ impl Screen {
             t.drag.clear();
             t.top = None;
         }
-        let measure = pointer
-            && t.inline_origin(
-                height - rows.len(),
-                changed || !self.output.is_empty(),
-                rows.len() > self.height,
-            );
+        let measure = if matches!(self.buffer, Buffer::Card) {
+            // Hits in the temporary pane already use screen coordinates.
+            t.top = Some(0);
+            false
+        } else {
+            pointer
+                && t.inline_origin(
+                    height - rows.len(),
+                    changed || !self.output.is_empty(),
+                    rows.len() > self.height,
+                )
+        };
         t.drag.reconcile(&hits);
         t.hits = hits;
         t.dims = self.dims;
@@ -343,6 +370,8 @@ impl Screen {
                 _ => {}
             }
             write!(w, "\x1b[H")?;
+        } else if matches!(self.buffer, Buffer::Card) {
+            write!(w, "\x1b[H")?;
         } else {
             self.clear(&mut w)?;
         }
@@ -356,15 +385,27 @@ impl Screen {
             self.output.clear();
         }
         self.started = true;
-        if pointer {
-            // Reserve the rows needed for controls below the transcript. Keep
-            // the real cursor at the end of committed text between frames so
-            // the terminal reflows it together with that text.
+        if fullscreen_card && matches!(self.buffer, Buffer::CanSwitch) {
+            // Shrinking the primary screen under a tall card would push stale
+            // controls into scrollback. Wait for confirmation before using
+            // absolute coordinates (tmux can disable the alternate screen).
+            write!(w, "\x1b[?1049h\x1b[?1049$p")?;
+            self.buffer = Buffer::OpeningCard;
+        }
+        let parked = pointer && !self.fullscreen;
+        if measure || parked {
+            // Measure the origin here, before moving to the draft. Phones
+            // with an overlay keyboard follow the real terminal cursor.
             let n = rows.len().saturating_sub(1);
             if n > 0 {
                 write!(w, "{}\x1b[{n}A", "\r\n".repeat(n))?;
             }
-            write!(w, "\r\x1b7")?;
+            if measure && !parked {
+                write!(w, "\r\x1b[6n")?;
+            }
+            if parked {
+                write!(w, "\r\x1b7")?;
+            }
         }
         write!(w, "\x1b[?7l")?;
         for (i, row) in rows.iter().enumerate() {
@@ -376,7 +417,7 @@ impl Screen {
         self.height = rows.len();
         self.above.clear();
         self.column = 0;
-        if pointer {
+        if parked {
             write!(w, "\x1b8")?;
         } else if reading {
             write!(w, "\x1b[H")?;
@@ -391,7 +432,7 @@ impl Screen {
             write!(w, "\r\x1b[{}G\x1b[?25h", self.column + 1)?;
         }
         write!(w, "\x1b[?7h\x1b[?2026l")?;
-        if measure {
+        if measure && parked {
             write!(w, "\x1b[6n")?;
         }
         Ok(w)
@@ -628,7 +669,7 @@ impl App {
             && agent.draft.is_none()
             && e.form.is_none()
             && e.menu.kind == Kind::None;
-        let (draft, dy, dx) = draft(e, w, showing);
+        let (draft, dy, dx) = draft(e, w, showing && !self.screen.fullscreen);
         let budget = h.saturating_sub(rows.len() + draft.len() + options.len() + 2);
         if let Some((command, _)) = &agent.confirm
             && agent.draft.is_none()
@@ -713,6 +754,21 @@ impl App {
         };
         let skip = tail.len().saturating_sub(room - chat.len() - info.len());
         chat.extend(tail.into_iter().skip(skip));
+        if !hits.is_empty()
+            && self.screen.fullscreen
+            && matches!(self.screen.buffer, Buffer::Card)
+            && self.screen.output.is_empty()
+        {
+            // Reflow the visible transcript above the controls. Give unused
+            // rows to the gap before the footer, keeping taps and draft stable.
+            let available = room - info.len();
+            let prior = self.screen.history.tail(w, available - chat.len());
+            for hit in &mut hits {
+                hit.row += prior.len();
+            }
+            chat.splice(0..0, prior);
+            chat.resize(available, String::new());
+        }
         chat.extend(info);
         rows.splice(0..0, chat);
         let cursor = rows.len() + dy;
@@ -826,6 +882,19 @@ mod tests {
         assert!(card.layout(34, finished).rows[1].contains("☐ Task 0"));
         assert_eq!(pending, live);
         assert!(pending_info.is_empty());
+    }
+
+    #[test]
+    fn late_origin_reply_cannot_shift_fullscreen_card_taps() {
+        let mut targets = Targets {
+            dims: (46, 37),
+            ..Targets::default()
+        };
+        assert!(targets.inline_origin(12, true, false));
+        targets.top = Some(0);
+        targets.position(12);
+        assert_eq!(targets.top, Some(0));
+        assert_eq!(targets.measuring, 0);
     }
 
     #[test]
