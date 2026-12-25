@@ -60,7 +60,10 @@ impl App {
                     let result = tokio::task::spawn_blocking(move || {
                         let detail = matches!(command, Command::Show { .. });
                         let value = ledger.request(command)?;
-                        Ok((goals::display(&value, detail)?, value["phase"] == "queued"))
+                        Ok((
+                            goals::display(&cfg, &ledger, &value, detail)?,
+                            value["phase"] == "queued",
+                        ))
                     })
                     .await
                     .unwrap_or_else(|e| Err(e.into()));
@@ -81,6 +84,7 @@ impl App {
         let seen = crate::control::workspace_dir(self.cfg()).join("goal-notices.json");
         let epoch = self.file_epoch;
         let tx = self.tx.clone();
+        let cfg = self.cfg().clone();
         self.monitor = Some(tokio::spawn(async move {
             let mut stamp = None;
             // Terminal-local cursor. Questions stay visible on every relaunch.
@@ -100,7 +104,8 @@ impl App {
                     let interrupted = board["reconcile"].as_str().map(str::to_owned);
                     if interrupted != paused {
                         if let Some(id) = &interrupted {
-                            let _ = tx.send(Update::GoalNotice(epoch, goals::recovery_notice(id)));
+                            let notice = goals::recovery_notice(&cfg, &ledger, id);
+                            let _ = tx.send(Update::GoalNotice(epoch, notice));
                         }
                         paused = interrupted;
                     }

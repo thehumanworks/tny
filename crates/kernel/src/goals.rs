@@ -550,6 +550,15 @@ impl Ledger {
         }
     }
 
+    pub fn interrupted_goal(&self, id: &str) -> Result<Option<Goal>> {
+        let board = self.read()?;
+        Ok(if board.reconcile.as_deref() == Some(id) {
+            board.goals.into_iter().find(|goal| goal.id == id)
+        } else {
+            None
+        })
+    }
+
     pub fn supervise(&self) -> Result<Supervisor> {
         let owner = store::private(&self.0.join("owner.lock"))?;
         owner

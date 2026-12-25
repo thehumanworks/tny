@@ -6,7 +6,8 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
 use tny_kernel::{
     controller,
-    goals::{Command, Ledger},
+    goals::{Command, Goal, Ledger, Phase},
+    terminal::quote,
 };
 use tny_ui::{clean, clip, single};
 use tokio::sync::watch;
@@ -84,14 +85,14 @@ pub fn summary(goal: &Value) -> String {
     line
 }
 
-pub fn display(result: &Value, detail: bool) -> Result<String> {
+pub fn display(cfg: &Config, ledger: &Ledger, result: &Value, detail: bool) -> Result<String> {
     if let Some(list) = result["goals"].as_array() {
         if list.is_empty() {
             return Ok("No goals in this workspace".into());
         }
         let mut lines = list.iter().map(summary).collect::<Vec<_>>();
         if let Some(id) = result["reconcile"].as_str() {
-            lines.insert(0, recovery_notice(id));
+            lines.insert(0, recovery_notice(cfg, ledger, id));
         }
         return Ok(lines.join("\n"));
     }
@@ -122,10 +123,48 @@ pub fn display(result: &Value, detail: bool) -> Result<String> {
     Ok(clean(&serde_json::to_string_pretty(result)?))
 }
 
-pub fn recovery_notice(id: &str) -> String {
-    format!(
-        "Workspace paused. Inspect any surviving commands for {id}, then resume or cancel that goal."
-    )
+fn interrupted_session<'a>(cfg: &Config, goal: &'a Goal) -> Option<&'a str> {
+    let run = goal.runs.last()?;
+    if !matches!(goal.phase, Phase::Blocked | Phase::Cancelled)
+        || run.report.is_empty()
+        || run.report != goal.update
+    {
+        return None;
+    }
+    control::sessions(cfg)
+        .ok()?
+        .iter()
+        .any(|s| s.id == run.session && s.goal.as_ref() == Some(&goal.id))
+        .then_some(run.session.as_str())
+}
+
+pub fn recovery_notice(cfg: &Config, ledger: &Ledger, id: &str) -> String {
+    let goal = ledger.interrupted_goal(id).ok().flatten();
+    pause_guidance(cfg, id, goal.as_ref())
+}
+
+fn pause_guidance(cfg: &Config, id: &str, goal: Option<&Goal>) -> String {
+    let mut inspect = match goal.and_then(|g| interrupted_session(cfg, g)) {
+        Some(session) => format!("tny session {session}"),
+        None => format!("tny goals show {id}"),
+    };
+    if std::env::current_dir().as_ref().ok() != Some(&cfg.cwd)
+        && let Some(cwd) = cfg.cwd.to_str()
+    {
+        inspect.push_str(&format!(" --cwd {}", quote(cwd)));
+    }
+    if let Some(remote) = &cfg.remote {
+        inspect.push_str(&format!(" --remote {}", quote(remote)));
+    }
+    if let Some(cwd) = &cfg.remote_cwd {
+        inspect.push_str(&format!(" --remote-cwd {}", quote(cwd)));
+    }
+    let action = if goal.is_some_and(|g| g.phase == Phase::Cancelled) {
+        "cancel that goal again to confirm"
+    } else {
+        "resume or cancel that goal"
+    };
+    format!("Workspace paused. Inspect any surviving commands for {id}, then {action}.\n{inspect}")
 }
 
 pub async fn cli(cfg: Config, args: &Args) -> Result<()> {
@@ -159,7 +198,7 @@ pub async fn cli(cfg: Config, args: &Args) -> Result<()> {
             }
             let owner = ledger.supervise()?;
             if let Some(id) = owner.interrupted()? {
-                eprintln!("{}", recovery_notice(&id));
+                eprintln!("{}", recovery_notice(&cfg, &ledger, &id));
             }
             let socket = words
                 .get(1)
@@ -168,18 +207,23 @@ pub async fn cli(cfg: Config, args: &Args) -> Result<()> {
             let (stop, rx) = watch::channel(false);
             let mut terminate =
                 tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-            let run = runner::drive(owner, cfg, harness, rx, continuous, |goal| {
+            let run = runner::drive(owner, cfg.clone(), harness, rx, continuous, |goal| {
                 let result = serde_json::json!(goal);
                 if args.json {
                     println!("{result}");
                 } else {
                     println!("{}", summary(&result));
+                    if matches!(goal.phase, Phase::Blocked | Phase::Cancelled)
+                        && let Ok(Some(interrupted)) = ledger.interrupted_goal(&goal.id)
+                    {
+                        eprintln!("{}", pause_guidance(&cfg, &goal.id, Some(&interrupted)));
+                    }
                 }
             });
             tokio::pin!(run);
             let shutdown = tokio::select! {
                 result = &mut run => return result,
-                result = api::listen(socket, ledger) => result,
+                result = api::listen(socket, ledger.clone()) => result,
                 _ = tokio::signal::ctrl_c() => Ok(()),
                 _ = terminate.recv() => Ok(()),
             };
@@ -194,7 +238,7 @@ pub async fn cli(cfg: Config, args: &Args) -> Result<()> {
             if args.json {
                 println!("{result}");
             } else {
-                println!("{}", display(&result, detail)?);
+                println!("{}", display(&cfg, &ledger, &result, detail)?);
                 if result["phase"] == "queued" {
                     eprintln!(
                         "Use tny goals serve for continuous execution or tny goals run to drain the queue."
