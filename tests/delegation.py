@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import shutil
 import subprocess
 import threading
 import time
@@ -155,8 +156,27 @@ end""")
         # A retry pins the submitted agent and starts with a fresh workspace.
         cli(project, env, "agent", "define", "worker", "replacement", "--project")
         (project / "ready").touch()
-        cli(project, env, "jobs", "retry", job)
+        # Probe the actual Git read, without racing a fast git add. Concurrent
+        # snapshots can enter, but a patch writer must see the workspace busy.
+        git = root / "git"
+        git.write_text("""#!/usr/bin/env python3
+import fcntl, os, pathlib, sys
+if "--work-tree" in sys.argv:
+    jobs = next(pathlib.Path.home().glob(".tny/workspaces/*/jobs"))
+    with (jobs / "lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        fcntl.flock(lock, fcntl.LOCK_UN)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            (jobs / "snapshot-locked").touch()
+os.execv(os.environ["REAL_GIT"], sys.argv)
+""")
+        git.chmod(0o700)
+        probe = dict(env, REAL_GIT=shutil.which("git"), PATH=f"{root}:{env['PATH']}")
+        cli(project, probe, "jobs", "retry", job)
         done = wait(project, env, job)
+        assert list((root / ".tny").glob("workspaces/*/jobs/snapshot-locked"))
         assert done["state"] == "done" and done["attempt"] == 2, done
         assert b"+changed" in cli(project, env, "jobs", "diff", job).stdout
         assert target.read_text() == "uncommitted work\n" and not new.exists()

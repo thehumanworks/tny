@@ -256,3 +256,40 @@ fn recall_requires_approval_freshness_and_relevance() {
     assert!(m.keep(&expired).is_err());
     assert_eq!(m.recall("releases"), [note("Friday")]);
 }
+
+#[test]
+fn drain_observations() -> Result<()> {
+    // Enumerate the ledger as seen under the edit lock. A fourth runnable
+    // goal arrived after drain_due and must wait for the next invocation.
+    let drain = HashSet::from(["1".to_owned(), "2".to_owned(), "3".to_owned()]);
+    let mut module = String::from("---- MODULE RustDrain ----\nClaim(ready) == CASE\n");
+    for mask in 0..8 {
+        let mut board = Board::default();
+        for id in 1..=3 {
+            board.apply(add(&id.to_string()), 0)?;
+        }
+        assert_eq!(board.candidate(Some(&drain)).unwrap().id, "1");
+        board.apply(add("4"), 0)?;
+        let mut ready = Vec::new();
+        for id in 1..=3 {
+            if mask & (1 << (id - 1)) == 0 {
+                board.apply(Command::Cancel { id: id.to_string() }, 0)?;
+            } else {
+                ready.push(id.to_string());
+            }
+        }
+        let claimed = board.claim_due(Some(&drain), 0)?;
+        let observed = claimed.as_ref().map(|(g, _)| &g.id);
+        assert_eq!(observed, ready.first());
+        let sep = if mask == 0 { "  " } else { "[]" };
+        module.push_str(&format!(
+            "{sep} ready = {{{}}} -> {}\n",
+            ready.join(","),
+            observed.map_or("0", String::as_str)
+        ));
+    }
+    if let Some(path) = std::env::var_os("TNY_DRAIN_TLA") {
+        std::fs::write(path, module + "====\n")?;
+    }
+    Ok(())
+}
