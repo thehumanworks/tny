@@ -5,7 +5,7 @@ BIN = $(CARGO_TARGET_DIR)/debug/tny
 UI = $(CARGO_TARGET_DIR)/debug/tny-ui
 
 .PHONY: all debug size install format lint test verify-dispatch test-ssh quality pre-commit hooks
-.PHONY: verify-panel verify-screen verify-steer verify-verus test-ssh-pty test-rex test-intent test-media valgrind bench-composer
+.PHONY: verify-panel verify-screen verify-steer verify-cache verify-verus test-ssh-pty test-rex test-intent test-media valgrind bench-composer
 .PHONY: ui-preflight ui-fast ui-host-prepare ui-host-check ui-emulators ui-cross ui-bench
 .PHONY: ui-package-check ui-release ui-release-resume ui-publish ui-publish-dry-run
 
@@ -113,6 +113,8 @@ verify-screen:
 	sh tests/formal/screen.sh
 verify-steer:
 	sh tests/formal/steer.sh
+verify-cache: debug
+	sh tests/formal/cache.sh $(dir $(BIN))
 verify-verus:
 	verus --crate-type lib crates/ui/src/card/navigation.rs
 
@@ -164,7 +166,7 @@ valgrind: debug
 		python3 tests/streaming.py $(BIN); \
 		python3 tests/steering.py $(BIN)
 
-pre-commit: lint verify-dispatch verify-panel verify-screen verify-steer test
+pre-commit: lint verify-dispatch verify-panel verify-screen verify-steer verify-cache test
 quality: pre-commit test-ssh
 hooks:
 	@path=$$(git config --get core.hooksPath || true); \

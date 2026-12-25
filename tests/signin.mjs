@@ -7,7 +7,7 @@ import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, wr
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { resolve } from 'node:path'
-import { promisify } from 'node:util'
+import { isDeepStrictEqual, promisify } from 'node:util'
 
 const binary = resolve(process.argv[2], 'tny')
 const home = mkdtempSync(tmpdir() + '/tny-signin-')
@@ -22,6 +22,11 @@ const scope = 'openid profile email offline_access resource.invoke chatgpt.token
 let pending, fault, host, refreshes = 0, exchanges = 0, revoked, turns = 0, interactive = false
 let client = 'oaiapp_test', expected = 'fixture-access'
 let catalogs = 0, activeRequests = 0, previousInput = []
+let cacheTurns
+const resumeRoutes = []
+let interactiveKey
+const terminalArguments = '{ "command" : "printf visible" }'
+const terminalCall = { type: 'function_call', name: 'terminal', call_id: 'tui', arguments: terminalArguments }
 let releaseTurn
 const switched = new Promise(resolve => { releaseTurn = resolve })
 function jwt() {
@@ -57,11 +62,38 @@ const server = createServer(async (req, res) => {
         ] }))
     }
     if (req.url === '/v1/responses') {
+        const request = JSON.parse(body)
+        const key = request.prompt_cache_key
+        assert.match(key, /^tny-[a-f0-9]{32}$/)
+        const apiKey = req.headers.authorization === 'Bearer fixture-user-key'
+        assert.equal(req.headers['session-id'], apiKey ? undefined : key)
+        const thread = req.headers['thread-id']
+        assert.equal(thread, apiKey ? undefined : request.instructions.match(/^Session (\w+)/)[1])
+        if (request.input.at(-1).content === 'resume check')
+            resumeRoutes.push({ key, thread })
+        if (cacheTurns) {
+            assert.equal(req.headers.authorization, 'Bearer ' + expected)
+            const turn = cacheTurns.length
+            const details = [
+                { cached_tokens: 0, cache_write_tokens: 1500 },
+                { cached_tokens: 1500, cache_write_tokens: 300 },
+                { cached_tokens: 0, cache_write_tokens: 0 },
+                {},
+            ][turn]
+            const item = request.input.at(-1).content === 'run terminal' ? terminalCall
+                : { type: 'message', content: [{ type: 'output_text', text: 'reply-' + turn }] }
+            const response = { status: 'completed', output: [
+                { type: 'reasoning', encrypted_content: 'opaque-' + turn, summary: [] },
+                item,
+            ], usage: { input_tokens: 2000, output_tokens: 10, input_tokens_details: details } }
+            cacheTurns.push({ request, session: req.headers['session-id'], thread, output: response.output })
+            res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+            return res.end('data: ' + json({ type: 'response.completed', response }) + '\n\n')
+        }
         // Hold the first turn open until the account changes. Its tool follow-up
         // and the already queued turn must use the original registration.
         if (interactive) await switched
         assert.equal(req.headers.authorization, 'Bearer ' + (interactive ? 'rotated-access' : expected))
-        const request = JSON.parse(body)
         if (interactive && ++activeRequests === 3)
             assert.equal(request.input.findLast(m => m.role === 'user').content, 'queued turn')
         assert.equal(request.model, interactive ? 'gpt-6.3-astra' : 'gpt-6.2-sol')
@@ -69,18 +101,19 @@ const server = createServer(async (req, res) => {
         assert.match(request.input[0].content, /You are Tiny/)
         assert.match(request.instructions, /tny context ~/)
         if (interactive) {
+            interactiveKey ??= key
+            assert.equal(key, interactiveKey)
             assert.deepEqual(request.reasoning, {effort: 'high', summary: 'auto'})
             assert.deepEqual(request.input.slice(0, previousInput.length), previousInput)
+            if (activeRequests > 1)
+                assert.equal(request.input.find(m => m.type === 'function_call').arguments, terminalArguments)
             previousInput = request.input
         }
         assert.deepEqual(request.tools.map(tool => tool.name), ['terminal'])
         assert.equal(request.store, false)
         ++turns
         const event = interactive && !request.input.some(x => x.type === 'function_call_output')
-            ? { type: 'response.output_item.done', output_index: 0, item: {
-                type: 'function_call', name: 'terminal', call_id: 'tui',
-                arguments: json({ command: 'printf visible' }),
-            } }
+            ? { type: 'response.output_item.done', output_index: 0, item: terminalCall }
             : { type: 'response.output_text.delta', delta: interactive ? 'answer\u001b[2Jok' : 'done' }
         const done = { type: 'response.completed', response: { status: 'completed' } }
         if (interactive) {
@@ -150,6 +183,58 @@ const opts = { cwd: home, env, timeout: 15000 }
 const run = (args, extra) => promisify(execFile)(binary, args, { ...opts, env: { ...env, ...extra } })
 const ask = ['ask', '--ephemeral', 'check']
 const noSecrets = text => assert.doesNotMatch(text, /fixture-|rotated-|fixture\+code|eyJhbGci/)
+
+async function fourTurns(extra = {}) {
+    cacheTurns = []
+    const terminal = spawn('script', ['-qefc', 'exec "$TNY"', '/dev/null'], {
+        ...opts, env: { ...env, ...extra, OPENAI_MODEL: 'gpt-6.3-astra',
+            TERM: 'xterm-256color', TNY: binary, SHELL: process.env.SHELL || '/bin/sh' },
+    })
+    const closed = once(terminal, 'close')
+    let screen = '', sent = 0
+    for await (const chunk of terminal.stdout) {
+        screen += chunk
+        const ready = sent ? screen.split('2000 in 10 out').length > sent : screen.includes('@ files')
+        if (!ready) continue
+        if (sent < 4) terminal.stdin.write('question-' + sent + '\r')
+        else if (sent === 4) terminal.stdin.end('/quit\r')
+        ++sent
+    }
+    assert.equal((await closed)[0], 0, screen)
+    assert.equal(cacheTurns.length, 4)
+    const { input: initial, instructions: hints, ...policy } = cacheTurns[0].request
+    assert.match(policy.prompt_cache_key, /^tny-[a-f0-9]{32}$/)
+    assert.equal(policy.model, 'gpt-6.3-astra')
+    assert.equal(policy.store, false)
+    assert.equal(policy.stream, true)
+    assert.equal(policy.previous_response_id, undefined)
+    assert.equal(policy.prompt_cache_retention, undefined)
+    assert.equal(policy.prompt_cache_options, undefined) // retain implicit history caching
+    assert.equal(initial[0].role, 'developer')
+    assert.match(initial[0].content, /You are Tiny/)
+    assert.match(hints, /Display width/)
+    for (const [i, { request }] of cacheTurns.entries()) {
+        const { input, instructions, ...settings } = request
+        assert.deepEqual(settings, policy)
+        assert.match(instructions, /tny context ~/)
+        assert.equal(input.at(-1).content, 'question-' + i)
+        assert.doesNotMatch(json(input), /tny context ~|Display width/)
+        if (i) {
+            const previous = cacheTurns[i - 1].request.input
+            assert.deepEqual(input.slice(0, previous.length), previous)
+            assert.equal(input.at(-3).encrypted_content, 'opaque-' + (i - 1))
+            assert.equal(input.at(-2).content, 'reply-' + (i - 1))
+        }
+    }
+    assert.deepEqual(screen.match(/cache (?:n\/a|[\d.]+% hit [\d.]+% miss(?: · \d+ written)?)/g), [
+        'cache 0% hit 100% miss · 1500 written',
+        'cache 75% hit 25% miss · 300 written',
+        'cache 0% hit 100% miss · 0 written',
+        'cache n/a',
+    ])
+    cacheTurns = undefined
+    return policy.prompt_cache_key
+}
 
 async function callback(url, returning, paste) {
     const start = new URL(url)
@@ -229,7 +314,53 @@ async function login({ returning = false, error, name = returning ? 'default' : 
     fault = undefined
 }
 
-try {
+// Project the loopback HTTP requests onto equality classes. TLC can compare
+// entire history items, policies and routing IDs without storing their text.
+async function cacheRoutes(file) {
+    await login({ device: true })
+    env.OPENAI_MODEL = 'gpt-6.3-astra'
+    cacheTurns = []
+    const values = [undefined]
+    function id(value) {
+        const index = values.findIndex(v => isDeepStrictEqual(v, value))
+        return index >= 0 ? index : values.push(value) - 1
+    }
+    const routes = []
+    const threads = []
+    for (const policy of [1, 2]) {
+        writeFileSync(home + '/AGENTS.md', 'Workspace policy ' + policy)
+        for (const lane of [0, 1]) {
+            // Start one thread with each credential, then switch on resume.
+            for (const account of [lane === 0, lane !== 0]) {
+                expected = account ? 'fixture-access' : 'fixture-user-key'
+                const resume = threads[lane] ? ['--resume', threads[lane]] : []
+                const extra = account ? {} : { OPENAI_API_KEY: expected }
+                const prompt = threads[lane] ? 'turn ' + routes.length : 'run terminal'
+                const reply = await run(['ask', '--json', ...resume, prompt], extra)
+                const journal = JSON.parse(reply.stdout).session_id
+                threads[lane] ??= journal
+                const calls = cacheTurns.slice(routes.length)
+                assert.equal(calls.length, prompt === 'run terminal' ? 2 : 1)
+                let next = { role: 'user', content: prompt }
+                for (const { request, session, thread, output } of calls) {
+                    const [prefix, ...history] = request.input
+                    const [reasoning, item] = output
+                    const answer = item.type === 'message'
+                        ? { role: 'assistant', content: item.content[0].text } : item
+                    routes.push(`[policy |-> ${policy}, lane |-> ${lane}, login |-> ${account ? 'TRUE' : 'FALSE'},
+                        journal |-> ${id(journal)}, prefix |-> ${id(prefix)}, tools |-> ${id(request.tools)},
+                        key |-> ${id(request.prompt_cache_key)}, session |-> ${id(session)}, thread |-> ${id(thread)},
+                        history |-> <<${history.map(id)}>>, prompt |-> ${id(next)},
+                        reply |-> <<${id(reasoning)},${id(answer)}>>]`)
+                    next = { type: 'function_call_output', call_id: item.call_id, output: 'exit: 0\nvisible' }
+                }
+            }
+        }
+    }
+    writeFileSync(file, '---- MODULE Routes ----\nRequests == <<\n' + routes.join(',\n') + '\n>>\n====\n')
+}
+
+async function checkSignin() {
     await assert.rejects(run(['ask','no account yet']), /tny login/)
     assert.equal((await run(['sessions'])).stdout, '')
     for (const error of ['denied', 'signature', 'nonce', 'expired', 'issuer', 'audience']) {
@@ -271,7 +402,14 @@ try {
     await assert.rejects(run([...ask, '--wire-api', 'chat']), /API key/)
     assert.equal(turns, 0)
     assert.equal((await run(ask)).stdout.trim(), 'done')
+    const first = await run(['ask', '--json', 'resume check'])
+    await run(['ask', '--resume', JSON.parse(first.stdout).session_id, 'resume check'])
+    assert.equal(resumeRoutes.length, 2)
+    assert.equal(resumeRoutes[0].thread, JSON.parse(first.stdout).session_id)
+    assert.deepEqual(resumeRoutes[0], resumeRoutes[1])
+    const loginKey = process.platform === 'linux' && await fourTurns()
     expected = 'fixture-user-key'
+    if (loginKey) assert.equal(await fourTurns({ OPENAI_API_KEY: expected }), loginKey)
     await run(ask, { OPENAI_API_KEY: expected })
     expected = 'rotated-access'
     expire()
@@ -303,8 +441,10 @@ try {
                 started = true
                 pty.stdin.write('/help\r/logi\rdefault\r')
             }
-            // Do not send commands until sign-in has restored terminal echo.
-            if ((screen.match(/Signed in with ChatGPT/g)?.length ?? 0) > signed) {
+            // Login prints success before the editor re-enters raw mode.
+            // Sending CR earlier can turn it into a newline in the draft.
+            const editorReady = screen.lastIndexOf('\x1b[?2004h') > screen.lastIndexOf('Signed in with ChatGPT')
+            if (editorReady && (screen.match(/Signed in with ChatGPT/g)?.length ?? 0) > signed) {
                 if (++signed === 1) {
                     expire()
                     expected = 'rotated-access'
@@ -354,7 +494,7 @@ try {
         assert.equal(signed, 3)
         assert.equal(catalogs, 2)
         assert.equal(activeRequests, 3)
-        assert.match(screen, /14421 in 659 out · cache 48\.5% hit 51\.5% miss/)
+        assert.match(screen, /14421 in 659 out · cache 48\.5% hit 51\.5% miss · 7250 written/)
         assert.match(screen, /7730 in 50 out · cache 93\.8% hit 6\.2% miss/)
         assert.equal(refreshes, 2)
         assert.doesNotMatch(screen, /Internal model|hidden-model|login_hint|id_token_hint/)
@@ -421,6 +561,11 @@ try {
         assert(!(field in offline))
     assert.match((await run(['status'], { SSL_CERT_FILE: home + '/absent' })).stdout, /Continue with ChatGPT/)
     console.log('ChatGPT login, identity, refresh, account isolation, logout and terminal checks passed')
+}
+
+try {
+    if (process.env.TNY_ROUTES_TLA) await cacheRoutes(process.env.TNY_ROUTES_TLA)
+    else await checkSignin()
 } finally {
     server.close()
     server.closeAllConnections()

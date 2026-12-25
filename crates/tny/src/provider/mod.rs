@@ -240,6 +240,7 @@ pub struct Request<'a> {
     pub summaries: bool,
     pub cfg: &'a Config,
     pub auth: &'a Credentials,
+    pub thread_id: &'a str,
     pub prefix: Option<&'a str>,
     pub system: &'a str,
     pub history: &'a [&'a Message],
@@ -274,6 +275,17 @@ impl Request<'_> {
                     };
                     let url = format!("{}/{path}", cfg.base);
                     let request = authorize(cfg.http.client()?.post(url), &token, wire);
+                    // ChatGPT routes by session-id. Conversations sharing a
+                    // policy prefix still have independent thread IDs.
+                    let request = if matches!(self.auth, Credentials::Account(_))
+                        && let Some(key) = body["prompt_cache_key"].as_str()
+                    {
+                        request
+                            .header("session-id", key)
+                            .header("thread-id", self.thread_id)
+                    } else {
+                        request
+                    };
                     let request = request.header("Accept", "text/event-stream").json(&body);
                     drop(body);
                     let response = request.send().await?.error_for_status()?;
