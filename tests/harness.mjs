@@ -35,6 +35,8 @@ const server = createServer(async (req, res) => {
     assert.equal(body.stream, true)
     assert.equal(req.url, (router ? '/api' : '') + (chat ? '/v1/chat/completions' : '/v1/responses'))
     assert.equal(req.headers.authorization, router ? 'Bearer router-fixture' : 'Bearer fixture')
+    assert.equal(req.headers['session-id'], undefined)
+    assert.equal(req.headers['thread-id'], undefined)
     const names = (body.tools ?? []).map(t => (t.function ?? t).name)
     assert.deepEqual(names, ['terminal'])
     const cmd = commands[step]
@@ -42,7 +44,7 @@ const server = createServer(async (req, res) => {
     const calls = batch.map((command, i) => ({
         type: 'function_call', call_id: 'call_' + step + '_' + i,
         name: command.name ?? 'terminal',
-        arguments: json(command.args ?? { command }),
+        arguments: JSON.stringify(command.args ?? { command }, null, 2),
     }))
     const events = []
     if (chat) {
@@ -181,6 +183,7 @@ async function promptCache() {
     assert.match(tool.instructions, /Current step: results/)
     assert.match(tool.instructions, /tny context ~2048\//)
     assert.deepEqual(tool.input.slice(0, start.input.length), start.input)
+    assert.equal(tool.input.at(-2).arguments, JSON.stringify({ command: 'printf receipt' }, null, 2))
     assert.equal(tool.input.at(-1).type, 'function_call_output')
     const resume = ['--resume', first.session_id]
     await ask([], resume)

@@ -11,6 +11,8 @@ use unicode_width::UnicodeWidthStr;
 pub use input::size;
 
 #[cfg(test)]
+mod cache;
+#[cfg(test)]
 mod model;
 
 #[derive(Default)]

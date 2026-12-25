@@ -101,7 +101,10 @@ pub fn body(request: &Request<'_>) -> Result<V> {
                             messages.push(json!({"role":"assistant","content":text}));
                         }
                         for c in calls {
-                            messages.push(json!({"type":"function_call","call_id":c.id,"name":"terminal","arguments":args(&c.command).to_string()}));
+                            let arguments = replay
+                                .and_then(|r| r["arguments"][&c.id].as_str())
+                                .map_or_else(|| args(&c.command).to_string(), str::to_owned);
+                            messages.push(json!({"type":"function_call","call_id":c.id,"name":"terminal","arguments":arguments}));
                         }
                     }
                     Wire::Chat => {
