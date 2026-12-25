@@ -17,6 +17,9 @@ mod memory;
 mod tests;
 pub use memory::{Memory, Note};
 
+pub const CANCELLED_DURING_EXECUTION: &str =
+    "Cancelled during execution. Inspect the session for possible effects.";
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Phase {
@@ -435,10 +438,7 @@ impl Board {
                 }
                 let goal = self.goal(&id)?;
                 if goal.phase.running() {
-                    goal.block(
-                        now,
-                        "Cancelled during execution. Inspect the session for possible effects.",
-                    )?;
+                    goal.block(now, CANCELLED_DURING_EXECUTION)?;
                 }
                 if goal.phase != Phase::Cancelled {
                     goal.phase = goal.phase.next(Action::Cancel)?;

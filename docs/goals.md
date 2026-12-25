@@ -42,7 +42,9 @@ until `/goals stop` or exit. `tny goals run` handles one cycle per goal due
 at startup, including any repairs.
 Stopping during a turn can leave effects in the workspace. Inspect the recorded
 session before resuming. Cancel closes a goal permanently and requests interruption
-of its current turn. It cannot undo effects.
+of its current turn. It cannot undo effects. If you cancel during planning,
+work or verification, `cancel` and `show` warn about possible effects and
+include the interrupted run’s session ID when available.
 
 **Start a supervisor only in a trusted workspace.** It executes with the same
 permissions and terminal access as ordinary Tiny in auto mode. The supervisor
