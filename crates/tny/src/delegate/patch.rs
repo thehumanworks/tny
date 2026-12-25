@@ -202,13 +202,10 @@ fn matches_file(path: &Path, blobs: &Path, version: Option<&Version>) -> Result<
         && fs::read(path)? == fs::read(blobs.join(&version.blob))?)
 }
 
-pub fn apply(
-    cfg: &Config,
-    dir: &Path,
-    reverse: bool,
-    interrupted: bool,
-    begin: impl FnOnce() -> Result<()>,
-) -> Result<()> {
+type Edit = (PathBuf, Option<Version>, Option<Version>);
+
+// Preflight the whole set. An interrupted job may hold either version of each file.
+fn plan(cfg: &Config, dir: &Path, reverse: bool, interrupted: bool) -> Result<Vec<Edit>> {
     let changes: Vec<Change> = serde_json::from_slice(&fs::read(dir.join("files.json"))?)?;
     let blobs = dir.join("blobs");
     let mut pending = Vec::new();
@@ -242,8 +239,26 @@ pub fn apply(
         );
         pending.push((path, from, to));
     }
-    // Preflight the whole set before recording intent. Each atomic replacement
-    // then leaves exactly one of the two known versions for recovery.
+    Ok(pending)
+}
+
+/// Whether an interrupted job can still be finished or undone. Both directions
+/// accept the same files.
+pub fn resolvable(cfg: &Config, dir: &Path) -> bool {
+    plan(cfg, dir, false, true).is_ok()
+}
+
+pub fn apply(
+    cfg: &Config,
+    dir: &Path,
+    reverse: bool,
+    interrupted: bool,
+    begin: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let pending = plan(cfg, dir, reverse, interrupted)?;
+    let blobs = dir.join("blobs");
+    // Record intent only after the preflight. Each atomic replacement then
+    // leaves exactly one of the two known versions for recovery.
     begin()?;
     for (path, from, to) in pending {
         ensure!(
