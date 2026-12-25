@@ -38,6 +38,12 @@ async fn run(command: &mut Command) -> Result<Vec<u8>> {
     Ok(output.stdout)
 }
 
+fn snapshot_lock(root: &Path) -> Result<fs::File> {
+    let file = store::private(&root.join("lock"))?;
+    file.lock_shared()?;
+    Ok(file)
+}
+
 pub async fn snapshot(cfg: &Config, work: &Path) -> Result<String> {
     fs::create_dir(work)?;
     run(git(work).args(["init", "-q"])).await?;
@@ -57,7 +63,11 @@ pub async fn snapshot(cfg: &Config, work: &Path) -> Result<String> {
         );
         stage.arg(format!(":(exclude,literal){}", relative.display()));
     }
+    // git add reads the caller's files one by one. Share the jobs lock with
+    // other snapshots, excluding apply/revert only until the index is private.
+    let reader = snapshot_lock(&crate::control::workspace_dir(cfg).join("jobs"))?;
     run(&mut stage).await?;
+    drop(reader);
     let tree = run(git(work).arg("write-tree")).await?;
     run(git(work).args(["checkout-index", "-a"])).await?;
     // Give the worker a clean baseline for git status and git diff.
@@ -262,5 +272,33 @@ pub fn apply(
             fs::File::open(path.parent().unwrap())?.sync_all()?;
         }
     }
+    Ok(())
+}
+
+#[test]
+fn snapshot_observations() -> Result<()> {
+    let root = std::env::temp_dir().join(format!("tny-lock-{}", tny_kernel::journal::id()?));
+    let reader = snapshot_lock(&root)?;
+    let other = store::private(&root.join("lock"))?;
+    other.try_lock_shared()?;
+    other.unlock()?;
+    let write_during_read = super::lock(&root).is_ok();
+    drop(reader);
+    let writer = super::lock(&root)?;
+    let read_during_write = other.try_lock_shared().is_ok();
+    drop(writer);
+    fs::remove_dir_all(root)?;
+    if let Some(path) = std::env::var_os("TNY_SNAPSHOT_TLA") {
+        let flag = |value| if value { "TRUE" } else { "FALSE" };
+        fs::write(
+            path,
+            format!(
+                "---- MODULE RustSnapshot ----\nWriteDuringRead == {}\nReadDuringWrite == {}\n====\n",
+                flag(write_during_read),
+                flag(read_during_write)
+            ),
+        )?;
+    }
+    assert!(!write_during_read && !read_during_write);
     Ok(())
 }
