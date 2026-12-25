@@ -406,7 +406,7 @@ def test_cancel_warning():
 
         assert warning not in render("cancel")
         for stage in ("planning", "working", "verifying"):
-            run = dict(session=session, stage=stage, started=1, report="")
+            run = {"session": session, "stage": stage, "started": 1, "report": ""}
             current.update(phase=stage, runs=[run])
             path.write_text(json.dumps(board))
             cancelled = render("cancel")
