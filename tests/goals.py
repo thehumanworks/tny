@@ -122,7 +122,26 @@ def until(f):
     raise AssertionError("goal did not reach expected state")
 
 
-def test_interrupted_worker():
+def check_pause(root, env, goal, stderr, *options):
+    planner, worker = goal["runs"]
+    command = f"tny session {worker['session']}"
+    before = goals(root, env, "list", *options)
+    assert before["reconcile"] == goal["id"]
+    assert "tny session" not in json.dumps(before)
+    listing = cli(root, env, "goals", "list", *options).stdout.decode()
+    with terminal(BIN, root, env, *options, cols=120, rows=35) as t:
+        notice = t.expect_all("Workspace paused", command)
+        t.send("/goals\r")
+        view = t.expect("queued")
+        assert view.count(command) == 2, view
+    for output in (stderr.decode(), listing, notice, view):
+        assert command in output and planner["session"] not in output, output
+        if goal["phase"] == "cancelled":
+            assert "cancel that goal again" in output and "resume" not in output
+    assert goals(root, env, "list", *options) == before
+
+
+def test_interrupted_worker(cancel=False):
     requests = []
 
     def fixture(h):
@@ -145,11 +164,24 @@ def test_interrupted_worker():
             finally:
                 supervisor.kill()
         second = goals(root, env, "add", "wait for reconciliation")
-        cli(root, env, "goals", "run")
+        if cancel:
+            goals(root, env, "cancel", goal["id"])
+        restart = cli(root, env, "goals", "run")
         assert goals(root, env, "list")["reconcile"] == goal["id"]
         assert goals(root, env, "show", second["id"])["phase"] == "queued"
         recovered = goals(root, env, "show", goal["id"])
-        assert recovered["phase"] == "blocked" and "unknown" in recovered["update"]
+        check_pause(root, env, recovered, restart.stderr)
+        if cancel:
+            assert recovered["phase"] == "cancelled"
+        else:
+            assert recovered["phase"] == "blocked" and "unknown" in recovered["update"]
+            session = recovered["runs"][-1]["session"]
+            (root / ".tny/runs" / session).rename(root / "missing")
+            fallback = f"tny goals show {goal['id']}"
+            listing = cli(root, env, "goals", "list").stdout.decode()
+            assert fallback in listing and "tny session" not in listing
+            with terminal(BIN, root, env, cols=120) as t:
+                assert "tny session" not in t.expect(fallback)
         until((root / "finished").exists)
         assert len(requests) == 2
         assert (root / "deliveries").read_text() == "delivered\n"
@@ -176,9 +208,12 @@ def test_unknown_remote():
 
         first = remote("add", "Deliver once")
         second = remote("add", "Wait for reconciliation")
-        cli(root, client, "goals", "run", "--remote", target, "--remote-cwd", root)
+        options = ("--remote", target, "--remote-cwd", root)
+        run = cli(root, client, "goals", "run", *options)
         assert remote("list")["reconcile"] == first["id"]
-        assert remote("show", first["id"])["phase"] == "blocked"
+        recovered = remote("show", first["id"])
+        assert recovered["phase"] == "blocked"
+        check_pause(root, client, recovered, run.stderr, *options)
         assert remote("show", second["id"])["phase"] == "queued"
         assert len(requests) == 2 and (root / "receipt").read_text() == "delivered\n"
         remote("cancel", first["id"])
@@ -353,6 +388,7 @@ if __name__ == "__main__":
         sys.exit(0)
     test_delegation()
     test_interrupted_worker()
+    test_interrupted_worker(cancel=True)
     test_effort()
     test_service()
     test_previous_cycle()
