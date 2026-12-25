@@ -3,6 +3,7 @@
 import hashlib
 import itertools
 import json
+import shutil
 import subprocess
 import threading
 import time
@@ -93,6 +94,40 @@ def test_delegation():
     )
 
 
+def test_launch_failure():
+    requests = []
+
+    def fixture(h):
+        requests.append(h.body())
+        answer(h, "recovered")
+
+    with service(fixture) as (root, env):
+        cli(root, env, "agent", "define", "worker", "Review")
+        # JSON accepts NUL, but the worker's --model argument cannot contain it.
+        settings = root / ".tny/settings.json"
+        settings.write_text(json.dumps({"openai": {"model": "bad\0model"}}))
+
+        def failed_launch(attempt, *args):
+            status = json.loads(cli(root, env, *args, status=1).stdout)
+            assert status["state"] == "failed" and status["attempt"] == attempt
+            assert status["result"].startswith("worker launch failed:")
+            shown = json.loads(cli(root, env, "jobs", "show", status["id"]).stdout)
+            assert shown == {**status, "task": "review"}
+            assert json.loads(cli(root, env, "jobs", "list").stdout) == [status]
+            return status["id"]
+
+        job = failed_launch(1, "delegate", "worker", "--background", "review")
+        assert failed_launch(2, "jobs", "retry", job) == job
+        assert not requests
+        settings.unlink()
+        queued = json.loads(cli(root, env, "jobs", "retry", job).stdout)
+        assert queued["id"] == job and queued["state"] == "queued"
+        done = wait(root, env, job)
+        assert done["state"] == "done" and done["attempt"] == 3, done
+        assert done["result"] == "recovered" and len(requests) == 1
+    print("ok  launch failures report saved status and retry once")
+
+
 def test_recovery():
     with service(None) as (root, env):
         # Selecting a subdirectory must not cause Git to silently skip paths.
@@ -122,8 +157,27 @@ end""")
         # A retry pins the submitted agent and starts with a fresh workspace.
         cli(project, env, "agent", "define", "worker", "replacement", "--project")
         (project / "ready").touch()
-        cli(project, env, "jobs", "retry", job)
+        # Probe the actual Git read, without racing a fast git add. Concurrent
+        # snapshots can enter, but a patch writer must see the workspace busy.
+        git = root / "git"
+        git.write_text("""#!/usr/bin/env python3
+import fcntl, os, pathlib, sys
+if "--work-tree" in sys.argv:
+    jobs = next(pathlib.Path.home().glob(".tny/workspaces/*/jobs"))
+    with (jobs / "lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        fcntl.flock(lock, fcntl.LOCK_UN)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            (jobs / "snapshot-locked").touch()
+os.execv(os.environ["REAL_GIT"], sys.argv)
+""")
+        git.chmod(0o700)
+        probe = dict(env, REAL_GIT=shutil.which("git"), PATH=f"{root}:{env['PATH']}")
+        cli(project, probe, "jobs", "retry", job)
         done = wait(project, env, job)
+        assert list((root / ".tny").glob("workspaces/*/jobs/snapshot-locked"))
         assert done["state"] == "done" and done["attempt"] == 2, done
         assert b"+changed" in cli(project, env, "jobs", "diff", job).stdout
         assert target.read_text() == "uncommitted work\n" and not new.exists()
@@ -256,5 +310,6 @@ def test_interrupted_worker():
 
 if __name__ == "__main__":
     test_delegation()
+    test_launch_failure()
     test_recovery()
     test_interrupted_worker()

@@ -75,7 +75,21 @@ async fn run(
     Ok(report.output)
 }
 
-pub async fn command(cfg: &Config, args: &[String], notify: &Notify) -> Result<String> {
+pub struct Output {
+    pub text: String,
+    pub launch_failed: bool,
+}
+
+impl Output {
+    fn success(text: String) -> Self {
+        Self {
+            text,
+            launch_failed: false,
+        }
+    }
+}
+
+pub async fn command(cfg: &Config, args: &[String], notify: &Notify) -> Result<Output> {
     ensure!(
         !cfg.delegated && !cfg.goal_worker,
         "workers cannot delegate"
@@ -93,7 +107,9 @@ pub async fn command(cfg: &Config, args: &[String], notify: &Notify) -> Result<S
             );
             let source = definitions::load(cfg, name)?;
             if !background {
-                return run(cfg.clone(), &source, &task, notify, None).await;
+                return run(cfg.clone(), &source, &task, notify, None)
+                    .await
+                    .map(Output::success);
             }
             unattended(cfg)?;
             controller::validate(&source)?;
@@ -111,8 +127,7 @@ pub async fn command(cfg: &Config, args: &[String], notify: &Notify) -> Result<S
             fs::create_dir_all(dir.parent().unwrap())?;
             fs::DirBuilder::new().mode(0o700).create(&dir)?;
             let _lock = lock(&dir)?;
-            job.launch(cfg, &dir)?;
-            Ok(job.status().to_string())
+            job.launch(cfg, &dir)
         }
         ["jobs", rest @ ..] => jobs(cfg, rest),
         _ => bail!("use delegate NAME [--background] TEXT or jobs list"),
@@ -210,7 +225,7 @@ impl Job {
                "changes":self.changes,"result":self.result})
     }
 
-    fn launch(&mut self, cfg: &Config, dir: &Path) -> Result<()> {
+    fn launch(&mut self, cfg: &Config, dir: &Path) -> Result<Output> {
         let queued = self.state.next(Action::Launch)?;
         let attempt = self.attempt.checked_add(1).context("attempts exhausted")?;
         if self.attempt != 0 {
@@ -227,7 +242,10 @@ impl Job {
             self.result = format!("worker launch failed: {error}");
             self.save(dir)?;
         }
-        Ok(())
+        Ok(Output {
+            text: self.status().to_string(),
+            launch_failed: self.state == State::Failed,
+        })
     }
 
     fn inspect(dir: &Path) -> Result<Self> {
@@ -246,7 +264,7 @@ impl Job {
     }
 }
 
-fn jobs(cfg: &Config, args: &[&str]) -> Result<String> {
+fn jobs(cfg: &Config, args: &[&str]) -> Result<Output> {
     ensure!(!cfg.ephemeral, "jobs disabled in ephemeral mode");
     let root = control::workspace_dir(cfg).join("jobs");
     if matches!(args, [] | ["list"]) {
@@ -259,7 +277,7 @@ fn jobs(cfg: &Config, args: &[&str]) -> Result<String> {
                 }
             }
         }
-        return Ok(serde_json::to_string(&list)?);
+        return Ok(Output::success(serde_json::to_string(&list)?));
     }
     let [action, id] = args else {
         bail!("use jobs list, show, diff, retry, apply or revert ID")
@@ -270,7 +288,7 @@ fn jobs(cfg: &Config, args: &[&str]) -> Result<String> {
         let job = Job::inspect(&dir)?;
         let mut status = job.status();
         status["task"] = json!(job.task);
-        return Ok(status.to_string());
+        return Ok(Output::success(status.to_string()));
     }
     let _lock = lock(&dir)?;
     let mut job = Job::read(&dir)?;
@@ -278,9 +296,9 @@ fn jobs(cfg: &Config, args: &[&str]) -> Result<String> {
     match *action {
         "retry" => {
             unattended(cfg)?;
-            job.launch(cfg, &dir)?;
+            return job.launch(cfg, &dir);
         }
-        "diff" if job.changes => return Ok(fs::read_to_string(patch)?),
+        "diff" if job.changes => return Ok(Output::success(fs::read_to_string(patch)?)),
         "apply" | "revert" if job.changes => {
             let _writer = lock(&root)?;
             let reverse = *action == "revert";
@@ -301,7 +319,7 @@ fn jobs(cfg: &Config, args: &[&str]) -> Result<String> {
         "diff" | "apply" | "revert" => bail!("job has no published changes"),
         _ => bail!("use jobs list, show, diff, retry, apply or revert ID"),
     }
-    Ok(job.status().to_string())
+    Ok(Output::success(job.status().to_string()))
 }
 
 pub async fn worker(cfg: Config, id: &str, attempt: u32) -> Result<()> {
