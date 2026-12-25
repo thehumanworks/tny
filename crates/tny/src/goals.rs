@@ -7,7 +7,7 @@ use serde_json::Value;
 use time::OffsetDateTime;
 use tny_kernel::{
     controller,
-    goals::{Command, Goal, Ledger, Phase},
+    goals::{CANCELLED_DURING_EXECUTION, Command, Goal, Ledger, Phase},
     journal::Session,
     terminal::quote,
 };
@@ -134,6 +134,25 @@ fn summary_at(goal: &Value, now: i64) -> String {
     line
 }
 
+fn cancellation_warning(goal: &Value) -> Option<String> {
+    let run = goal["runs"].as_array()?.last()?;
+    if goal["phase"] != "cancelled"
+        || goal["update"] != CANCELLED_DURING_EXECUTION
+        || run["report"] != CANCELLED_DURING_EXECUTION
+        || !matches!(run["stage"].as_str()?, "planning" | "working" | "verifying")
+        || !run["finished"].is_u64()
+        || !run["metrics"].is_null()
+        || run["passed"] == true
+    {
+        return None;
+    }
+    let mut warning = format!("Warning: {CANCELLED_DURING_EXECUTION}");
+    if let Some(id) = run["session"].as_str().filter(|id| !id.trim().is_empty()) {
+        warning.push_str(&format!(" Session: {}", single(id)));
+    }
+    Some(warning)
+}
+
 pub fn display(cfg: &Config, ledger: &Ledger, result: &Value, detail: bool) -> Result<String> {
     if let Some(list) = result["goals"].as_array() {
         if list.is_empty() {
@@ -147,6 +166,10 @@ pub fn display(cfg: &Config, ledger: &Ledger, result: &Value, detail: bool) -> R
     }
     if result["phase"].is_string() {
         let mut output = summary(result);
+        let warning = cancellation_warning(result);
+        if let Some(message) = &warning {
+            output.push_str(&format!("\n  {message}"));
+        }
         if detail {
             let completed = result["completed"].as_u64().unwrap_or_default() as usize;
             for (i, step) in result["plan"].as_array().into_iter().flatten().enumerate() {
@@ -154,13 +177,18 @@ pub fn display(cfg: &Config, ledger: &Ledger, result: &Value, detail: bool) -> R
                 let task = single(step["task"].as_str().unwrap_or_default());
                 output.push_str(&format!("\n  [{mark}] {task}"));
             }
-            for run in result["runs"].as_array().into_iter().flatten() {
+            let runs = result["runs"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            for (i, run) in runs.iter().enumerate() {
                 let stage = run["stage"].as_str().unwrap_or_default();
                 let id = run["session"].as_str().unwrap_or_default();
                 let model = run["metrics"]["model"].as_str().unwrap_or_default();
                 let effort = run["metrics"]["effort"].as_str().unwrap_or_default();
                 output.push_str(&format!("\n  {stage:<10} {id}  {model} {effort}"));
                 if stage == "working"
+                    && (warning.is_none() || i + 1 != runs.len())
                     && let Some(text) = run["report"].as_str()
                 {
                     output.push_str(&format!("\n    {}", clip(text, 200)));

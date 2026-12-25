@@ -391,6 +391,58 @@ def test_service():
     print("ok  socket SDK, ownership, recurring goals and pinned routes")
 
 
+def test_cancel_warning():
+    with service(None) as (root, env):
+        goal = goals(root, env, "add", "review releases")
+        goal_id = goal["id"]
+        path = next(root.glob(".tny/workspaces/*/goals-v1/ledger.json"))
+        board = json.loads(path.read_text())
+        current = board["goals"][0]
+        session = "0123456789abcdef"
+        warning = "Warning: Cancelled during execution."
+
+        def render(action):
+            return cli(root, env, "goals", action, goal_id).stdout.decode()
+
+        assert warning not in render("cancel")
+        for stage in ("planning", "working", "verifying"):
+            run = dict(session=session, stage=stage, started=1, report="")
+            current.update(phase=stage, runs=[run])
+            path.write_text(json.dumps(board))
+            cancelled = render("cancel")
+            saved = json.loads(path.read_text())["goals"][0]
+            assert goals(root, env, "show", goal_id) == saved
+            assert goals(root, env, "cancel", goal_id) == saved
+            for output in (cancelled, render("show")):
+                assert warning in output and f"Session: {session}" in output
+                assert output.count("possible effects") == 1
+            assert warning not in cli(root, env, "goals", "list").stdout.decode()
+            path.write_text(json.dumps(board))
+            for action in ("cancel", "show"):
+                with terminal(BIN, root, env, cols=130) as t:
+                    t.send(f"/goals {action} {goal_id}\r")
+                    t.expect_all(warning, "possible effects", f"Session: {session}")
+
+        latest = saved["runs"][-1]
+        current.update(phase="cancelled", update=saved["update"])
+        current["runs"] = [latest, dict(latest, session="")]
+        path.write_text(json.dumps(board))
+        output = render("cancel")
+        assert warning in output and session not in output and "Session:" not in output
+
+        for update, report in [
+            (saved["update"], "unrelated"),
+            ("unrelated", saved["update"]),
+            ("arbitrary question", "arbitrary question"),
+        ]:
+            current.update(update=update, runs=[latest, dict(latest, report=report)])
+            path.write_text(json.dumps(board))
+            for action in ("cancel", "show"):
+                output = render(action)
+                assert warning not in output and "arbitrary question" not in output
+    print("ok  cancellation warnings identify only the interrupted run")
+
+
 def test_routine_due():
     with service(None) as (root, env):
         routine = goals(root, env, "every", "28800", "review releases")
@@ -495,6 +547,7 @@ if __name__ == "__main__":
     test_interrupted_worker(cancel=True)
     test_effort()
     test_service()
+    test_cancel_warning()
     test_routine_due()
     test_previous_cycle()
     test_tui()
