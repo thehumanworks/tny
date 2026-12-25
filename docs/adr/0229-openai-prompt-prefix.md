@@ -19,22 +19,32 @@ ChatGPT sign-in and API keys use the same OpenAI endpoint. Keep the existing
 layout for other endpoints, earlier models and the hosted video inspection
 step. Continue sending the active history with `store: false`.
 
-## Policy boundary
+## ChatGPT plan cache affinity
 
-The implicit write normally ends at the latest user message or tool result.
-Two fresh conversations with different first prompts can share the policy
-without sharing that ending. Mark the first developer `input_text` block
-with `prompt_cache_breakpoint` in explicit mode and keep implicit caching
-enabled for later messages. If HTTP 400 identifies that parameter, retry
-once with the plain developer message. Keep the same policy key and tools.
-OpenAI still determines eligibility and reuse.
+The [sign-in guide](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference)
+requires streaming requests to the public Responses endpoint. It omits
+cache routing details. [OpenAI's Codex client](https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/core/src/client.rs#L906-L914)
+identifies the [`session-id` header](https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/codex-api/src/requests/headers.rs#L27-L36)
+as the source of ChatGPT cache affinity. In a [public sign-in trace](https://github.com/openai/sign-in-with-chatgpt-devkit/issues/9#issuecomment-6730173506),
+all 168 responses returned the header value as the cache key even when
+the body specified a different key. Some continuations still missed.
 
-The terminal fixture sends four turns through each credential path and
-checks the actual request prefix, settings, encrypted replay and displayed
-usage. It simulates read and write counts independently. A reported zero
-read can accompany a write or no write. Missing counts stay unknown.
+For ChatGPT credentials, send the existing policy-derived `prompt_cache_key`
+as `session-id` too. Use the journal's conversation ID for `thread-id`.
+This keeps [workspace routing](0078-workspace-shared-prompt-cache.md)
+stable across turns, tools and resumes. API keys use the body key alone.
 
-## Verification
+Keep the original terminal argument strings when replaying Responses calls
+to [preserve the prefix](https://developers.openai.com/api/docs/guides/keep-prefix-unchanged).
+A [second client](https://github.com/openai/sign-in-with-chatgpt-devkit/issues/9#issuecomment-7540126180)
+observed `prefix_mismatch` when it reserialized those strings. Older journals
+fall back to encoding the recorded command.
+
+The sign-in fixture checks four interactive Astra turns with each credential
+type. It verifies outgoing headers, input history, settings and displayed
+read and write counts with synthetic responses. It measures no live hit rate.
+
+## Earlier API-key verification
 
 A live API-key check used `gpt-6.3-astra` at low effort, a synthetic catalog
 in `AGENTS.md`, and three turns in a saved session. The middle turn ran one

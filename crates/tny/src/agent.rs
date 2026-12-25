@@ -316,6 +316,7 @@ impl Runner<'_> {
                         summaries: prompt.columns.is_some(),
                         cfg,
                         auth,
+                        thread_id: self.session.id(),
                         prefix,
                         system: &system,
                         hint,

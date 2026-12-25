@@ -71,7 +71,7 @@ Saving replaces the named Lua file in `~/.tny/agents/` and leaves messages, memo
 
 The cache hit rate is the share of input tokens the provider reused across all model calls in one turn. For example, `cache 0% hit 100% miss · 1500 written` means the provider reused zero tokens and saved 1,500 for possible reuse. Tiny shows `cache n/a` if any call lacks read counts and omits the write count if any call lacks write data. Use `tny ask --json` for `cached_input_tokens`, `uncached_input_tokens` and `cache_write_tokens`. Writes are part of uncached input.
 
-On OpenAI Responses models that append instructions (GPT-6.2 and later), ChatGPT login and API keys both use a [developer message](docs/adr/0229-openai-prompt-prefix.md) with its own cache breakpoint and a stable key derived from its contents. Session IDs and changing hints stay outside that message. Automatic caching still covers the growing conversation. OpenAI requires at least 1,024 eligible tokens. Short prompts, policy changes and cache expiry can still cause misses. The Anthropic provider marks the last user or tool block for ephemeral caching and puts the budget hint after it.
+On OpenAI Responses models that append instructions (GPT-6.2 and later), Tiny derives a stable cache key from the [developer message](docs/adr/0229-openai-prompt-prefix.md). ChatGPT login also sends that key in the `session-id` header for cache affinity. Tiny keeps conversation IDs and changing hints outside the reusable message. OpenAI requires at least 1,024 eligible tokens. Short prompts, policy changes and cache expiry can still cause misses. The Anthropic provider marks the last user or tool block for ephemeral caching and puts the budget hint after it.
 
 ```sh
 nix flake check

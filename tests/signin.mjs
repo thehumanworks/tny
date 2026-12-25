@@ -23,6 +23,9 @@ let pending, fault, host, refreshes = 0, exchanges = 0, revoked, turns = 0, inte
 let client = 'oaiapp_test', expected = 'fixture-access'
 let catalogs = 0, activeRequests = 0, previousInput = []
 let cacheTurns
+const resumeRoutes = []
+let interactiveKey
+const terminalArguments = '{ "command" : "printf visible" }'
 let releaseTurn
 const switched = new Promise(resolve => { releaseTurn = resolve })
 function jwt() {
@@ -58,9 +61,17 @@ const server = createServer(async (req, res) => {
         ] }))
     }
     if (req.url === '/v1/responses') {
+        const request = JSON.parse(body)
+        const key = request.prompt_cache_key
+        assert.match(key, /^tny-[a-f0-9]{32}$/)
+        const apiKey = req.headers.authorization === 'Bearer fixture-user-key'
+        assert.equal(req.headers['session-id'], apiKey ? undefined : key)
+        const thread = req.headers['thread-id']
+        assert.equal(thread, apiKey ? undefined : request.instructions.match(/^Session (\w+)/)[1])
+        if (request.input.at(-1).content === 'resume check')
+            resumeRoutes.push({ key, thread })
         if (cacheTurns) {
             assert.equal(req.headers.authorization, 'Bearer ' + expected)
-            const request = JSON.parse(body)
             const turn = cacheTurns.length
             cacheTurns.push(request)
             const details = [
@@ -80,16 +91,19 @@ const server = createServer(async (req, res) => {
         // and the already queued turn must use the original registration.
         if (interactive) await switched
         assert.equal(req.headers.authorization, 'Bearer ' + (interactive ? 'rotated-access' : expected))
-        const request = JSON.parse(body)
         if (interactive && ++activeRequests === 3)
             assert.equal(request.input.findLast(m => m.role === 'user').content, 'queued turn')
         assert.equal(request.model, interactive ? 'gpt-6.3-astra' : 'gpt-6.2-sol')
         assert.equal(request.input[0].role, 'developer')
-        assert.match(request.input[0].content[0].text, /You are Tiny/)
+        assert.match(request.input[0].content, /You are Tiny/)
         assert.match(request.instructions, /tny context ~/)
         if (interactive) {
+            interactiveKey ??= key
+            assert.equal(key, interactiveKey)
             assert.deepEqual(request.reasoning, {effort: 'high', summary: 'auto'})
             assert.deepEqual(request.input.slice(0, previousInput.length), previousInput)
+            if (activeRequests > 1)
+                assert.equal(request.input.find(m => m.type === 'function_call').arguments, terminalArguments)
             previousInput = request.input
         }
         assert.deepEqual(request.tools.map(tool => tool.name), ['terminal'])
@@ -98,7 +112,7 @@ const server = createServer(async (req, res) => {
         const event = interactive && !request.input.some(x => x.type === 'function_call_output')
             ? { type: 'response.output_item.done', output_index: 0, item: {
                 type: 'function_call', name: 'terminal', call_id: 'tui',
-                arguments: json({ command: 'printf visible' }),
+                arguments: terminalArguments,
             } }
             : { type: 'response.output_text.delta', delta: interactive ? 'answer\u001b[2Jok' : 'done' }
         const done = { type: 'response.completed', response: { status: 'completed' } }
@@ -192,10 +206,12 @@ async function fourTurns(extra = {}) {
     assert.match(policy.prompt_cache_key, /^tny-[a-f0-9]{32}$/)
     assert.equal(policy.model, 'gpt-6.3-astra')
     assert.equal(policy.store, false)
+    assert.equal(policy.stream, true)
+    assert.equal(policy.previous_response_id, undefined)
+    assert.equal(policy.prompt_cache_retention, undefined)
     assert.equal(policy.prompt_cache_options, undefined) // retain implicit history caching
     assert.equal(initial[0].role, 'developer')
-    assert.match(initial[0].content[0].text, /You are Tiny/)
-    assert.deepEqual(initial[0].content[0].prompt_cache_breakpoint, { mode: 'explicit' })
+    assert.match(initial[0].content, /You are Tiny/)
     assert.match(hints, /Display width/)
     for (const [i, request] of cacheTurns.entries()) {
         const { input, instructions, ...settings } = request
@@ -340,6 +356,11 @@ try {
     await assert.rejects(run([...ask, '--wire-api', 'chat']), /API key/)
     assert.equal(turns, 0)
     assert.equal((await run(ask)).stdout.trim(), 'done')
+    const first = await run(['ask', '--json', 'resume check'])
+    await run(['ask', '--resume', JSON.parse(first.stdout).session_id, 'resume check'])
+    assert.equal(resumeRoutes.length, 2)
+    assert.equal(resumeRoutes[0].thread, JSON.parse(first.stdout).session_id)
+    assert.deepEqual(resumeRoutes[0], resumeRoutes[1])
     const loginKey = process.platform === 'linux' && await fourTurns()
     expected = 'fixture-user-key'
     if (loginKey) assert.equal(await fourTurns({ OPENAI_API_KEY: expected }), loginKey)
