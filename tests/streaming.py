@@ -231,7 +231,13 @@ def test_multiline_draft_reflow(full):
             t.send("x")
             suffix += "x"
             t.expect_all(first, middle, last + suffix, "@ files")
+            # A second redraw can be in flight between the visible pane
+            # and scrollback captures. Count a frame with the footer present.
+            deadline = time.monotonic() + 6
             entire = history(t)
+            while " @ files" not in entire and time.monotonic() < deadline:
+                time.sleep(0.02)
+                entire = history(t)
             for label in (first, middle, last, "╭─", " @ files"):
                 assert entire.count(label) == 1, (label, entire)
     print("ok  multi-line draft reflows once, fullscreen =", full)

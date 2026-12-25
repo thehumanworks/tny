@@ -568,6 +568,12 @@ def test_random(seed):
                 elif commands:
                     release(root, rng.choice(commands))
             time.sleep(rng.choice([0, 0, 0.002, 0.01, 0.05]))
+        # A stop can win before the first message reaches the journal.
+        # Always leave at least one message that must survive the last stop.
+        if last_stop == len(sent):
+            sent.append("restart")
+            kinds["restart"] = "steer"
+            t.send("restart\r")
         idle = 0
         limit = time.monotonic() + 20
         while idle < 4:
