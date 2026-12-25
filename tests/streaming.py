@@ -420,9 +420,10 @@ def test_reader(full):
         view = t.expect_all("scrollback", "pending", "result-063")
         assert view.count("pending") == 1, view
         t.tmux("send-keys", "PageUp")
-        view = t.expect("result-048")
+        # Both pages contain result-048. Wait for the second PageUp to redraw.
+        view = t.expect_all("result-040", "result-048", "scrollback")
         assert t.tmux("display-message", "-p", "#{alternate_on}").strip() == "1"
-        assert "result-048" in view and "result-063" not in view, view
+        assert "result-063" not in view, view
         t.tmux("send-keys", "Home")
         t.expect("result-000")
         reply.data.put(" finished\n")
