@@ -40,8 +40,8 @@ stdenv.mkDerivation {
   inherit version;
   dontUnpack = true;
   dontStrip = true;
-  nativeBuildInputs = [ unzip makeWrapper ] ++ lib.optional stdenv.isLinux autoPatchelfHook;
-  buildInputs = lib.optionals stdenv.isLinux [ stdenv.cc.cc.lib zlib ];
+  nativeBuildInputs = [ unzip makeWrapper ] ++ lib.optional stdenv.hostPlatform.isLinux autoPatchelfHook;
+  buildInputs = lib.optionals stdenv.hostPlatform.isLinux [ stdenv.cc.cc.lib zlib ];
   installPhase = ''
     mkdir -p "$out/bin"
     unzip -q ${archive}
@@ -53,7 +53,7 @@ stdenv.mkDerivation {
     makeWrapper "$out/verus/verus" "$out/bin/verus" \
       --set VERUS_USE_RUSTUP 0 \
       --set VERUS_Z3_PATH "$out/verus/z3" \
-      --prefix ${if stdenv.isDarwin then "DYLD_LIBRARY_PATH" else "LD_LIBRARY_PATH"} : "$out/lib" \
+      --prefix ${if stdenv.hostPlatform.isDarwin then "DYLD_LIBRARY_PATH" else "LD_LIBRARY_PATH"} : "$out/lib" \
       --add-flags "--sysroot=$out"
   '';
 }
