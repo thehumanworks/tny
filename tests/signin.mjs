@@ -395,8 +395,10 @@ try {
                 started = true
                 pty.stdin.write('/help\r/logi\rdefault\r')
             }
-            // Do not send commands until sign-in has restored terminal echo.
-            if ((screen.match(/Signed in with ChatGPT/g)?.length ?? 0) > signed) {
+            // Login prints success before the editor re-enters raw mode.
+            // Sending CR earlier can turn it into a newline in the draft.
+            const editorReady = screen.lastIndexOf('\x1b[?2004h') > screen.lastIndexOf('Signed in with ChatGPT')
+            if (editorReady && (screen.match(/Signed in with ChatGPT/g)?.length ?? 0) > signed) {
                 if (++signed === 1) {
                     expire()
                     expected = 'rotated-access'
