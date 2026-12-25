@@ -165,7 +165,7 @@ valgrind: debug
 		python3 tests/steering.py $(BIN)
 
 pre-commit: lint verify-dispatch verify-panel verify-screen verify-steer test
-quality: pre-commit test-ssh
+quality: pre-commit test-ssh verify-verus
 hooks:
 	@path=$$(git config --get core.hooksPath || true); \
 		case "$$path" in ''|.githooks) git config --local core.hooksPath .githooks ;; \
