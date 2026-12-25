@@ -568,6 +568,13 @@ def test_random(seed):
                 elif commands:
                     release(root, rng.choice(commands))
             time.sleep(rng.choice([0, 0, 0.002, 0.01, 0.05]))
+        # Ctrl-C can win before the first user message reaches the journal.
+        # Give every schedule a post-stop message whose persistence we check.
+        if last_stop == len(sent):
+            name = f"m{len(sent):02}"
+            sent.append(name)
+            kinds[name] = "steer"
+            t.send(name + "\r")
         idle = 0
         limit = time.monotonic() + 20
         while idle < 4:

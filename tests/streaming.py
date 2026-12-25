@@ -364,8 +364,8 @@ def test_reflow(full, native):
         t.size(47, 12)
         if not native:
             t.tmux("send-keys", "Home")
-            view = t.expect("end-000")
-            assert "begin-000" in view and "scrollback" in view, view
+            # tmux can expose a partial redraw before the footer arrives.
+            t.expect_all("begin-000", "end-000", "scrollback")
         reply.data.put("last bit")
         reply.data.put(None)
         if native:
