@@ -175,8 +175,13 @@ def compose(binary, local, remote, env, flags, server, model):
         t.expect("@ files", 20)
         incoming, outgoing, cached = totals(server, start)
         t.expect(f"{incoming} in {outgoing} out")
-        hit = int(1000 * cached / incoming + 0.5) / 10
-        t.expect(f"cache {hit:g}% hit {100 - hit:g}% miss")
+        hit = ((2000 * cached + incoming) // (2 * incoming)) / 10
+        if hit == 0 and cached > 0:
+            t.expect("cache <0.1% hit >99.9% miss")
+        elif hit == 100 and cached < incoming:
+            t.expect("cache >99.9% hit <0.1% miss")
+        else:
+            t.expect(f"cache {hit:g}% hit {100 - hit:g}% miss")
         assert t.screen().count(" tok/s") == 1
         if model == "gpt-5.4-nano":
             assert server.effort == "low"

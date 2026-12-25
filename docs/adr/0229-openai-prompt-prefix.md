@@ -44,6 +44,24 @@ The sign-in fixture checks four interactive Astra turns with each credential
 type. It verifies outgoing headers, input history, settings and displayed
 read and write counts with synthetic responses. It measures no live hit rate.
 
+## Bounded verification
+
+`make verify-cache` runs [Cache.tla](../../tests/formal/Cache.tla) with TLC.
+Two conversations each run four Astra turns across a policy edit and a
+credential switch, including a terminal call and resume. The fixture assigns
+equal JSON values the same number, preserving exact strings. TLC compares
+every pair of requests for routing and policy consistency. It reconstructs
+each history from the prior request, the provider's reply and the next
+user prompt or terminal result.
+
+For every sequence of up to three calls drawn from twelve synthetic Responses
+reports, TLC computes token totals independently and checks the Rust meter
+and usage rows at 32 and 160 columns. A missing read makes the rate unknown
+for the turn. A missing write hides the write total. Reads above input
+invalidate both counts, while writes above the uncached remainder invalidate
+only writes. The rate uses total reads divided by total input, rounded half
+up to tenths of a percent. The TUI reserves 0% and 100% for exact endpoints.
+
 ## Earlier API-key verification
 
 A live API-key check used `gpt-6.3-astra` at low effort, a synthetic catalog
