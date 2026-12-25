@@ -575,6 +575,7 @@ def test_random(seed):
             sent.append(name)
             kinds[name] = "steer"
             t.send(name + "\r")
+        required = set(sent[last_stop:])
         idle = 0
         limit = time.monotonic() + 20
         while idle < 4:
@@ -582,7 +583,10 @@ def test_random(seed):
             for name in commands:
                 release(root, name)
             collect(0.1)
-            idle = 0 if open_requests or "ctrl-c" in t.screen() else idle + 1
+            # A slow terminal can still show the previous idle frame while
+            # the final keystrokes wait in its input queue.
+            busy = open_requests or not required <= carried or "ctrl-c" in t.screen()
+            idle = 0 if busy else idle + 1
             while open_requests:
                 respond(final=True)
 
