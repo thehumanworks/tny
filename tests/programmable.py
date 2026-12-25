@@ -811,7 +811,7 @@ def test_peers():
             t.send("/close\r")
             t.expect("/stop before closing")
             release.set()
-            t.expect("background concluded")
+            t.expect_all("background concluded", "@ files")
             t.send("/rename Watcher\r/close\r")
             t.expect("Agent closed")
             t.send("/resume\r")

@@ -1,4 +1,4 @@
-use crate::config::Config;
+use crate::{config::Config, goals};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
@@ -199,7 +199,7 @@ impl ContextState {
         };
         Self { last }
     }
-    fn estimate(&self, s: &Session) -> u64 {
+    fn estimate(&self, s: &Session, cfg: &Config) -> u64 {
         self.last.unwrap_or_else(|| {
             let len = s
                 .history()
@@ -207,12 +207,13 @@ impl ContextState {
                 .map(|m| m.text().len() + 40)
                 .sum::<usize>()
                 + GUIDE.len()
+                + goals::guide(cfg, s).len()
                 + 800;
             (len / 3) as u64
         })
     }
     fn percent(&self, s: &Session, cfg: &Config) -> u64 {
-        self.estimate(s).saturating_mul(100) / cfg.window as u64
+        self.estimate(s, cfg).saturating_mul(100) / cfg.window as u64
     }
     pub fn hint(&self, s: &Session, cfg: &Config) -> String {
         let p = self.percent(s, cfg);
@@ -223,7 +224,7 @@ impl ContextState {
         };
         format!(
             "tny context ~{}/{} tokens · ~{p}% used{action}",
-            self.estimate(s),
+            self.estimate(s, cfg),
             cfg.window
         )
     }
@@ -264,6 +265,7 @@ impl ContextState {
                 }
                 _ => bail!("use tny agent show, apply, rollback or reset"),
             },
+            "goals" => goals::agent_command(cfg, s, &words[2..]),
             "peer" => peer(cfg, s.id(), op, key, value),
             "memory" => {
                 ensure!(s.saved(), "memory disabled in ephemeral mode");
@@ -359,6 +361,7 @@ pub fn internal(cmd: &str) -> bool {
                     | "context"
                     | "memory"
                     | "peer"
+                    | "goals"
                     | "display"
                     | "unsupported-tool"
             )

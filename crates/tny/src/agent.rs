@@ -244,8 +244,9 @@ impl Runner<'_> {
         };
         let session = format!("Session {session}");
         let policy = format!(
-            "{}\nWorkspace: {place}\n{ui}\n{forms}\n{}",
+            "{}{}\nWorkspace: {place}\n{ui}\n{forms}\n{}",
             control::GUIDE,
+            crate::goals::guide(cfg, self.session),
             &instructions[..instructions.floor_char_boundary(32768)]
         );
         loop {
