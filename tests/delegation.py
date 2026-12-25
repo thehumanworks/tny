@@ -1,6 +1,7 @@
 """Exercise terminal delegation and detached workers with no external service."""
 
 import hashlib
+import itertools
 import json
 import subprocess
 import threading
@@ -137,25 +138,41 @@ end""")
         cli(project, env, "jobs", "revert", job)
         assert target.read_text() == "uncommitted work\n" and not new.exists()
 
-        # Replay the durable state left by an interruption after one rename.
+        # Replay both intents with every combination of completed writes,
+        # including a crash after the last rename but before the final save.
         record = next((root / ".tny").glob(f"workspaces/*/jobs/{job}/job.json"))
         data = json.loads(record.read_text())
-        data["state"] = "applying"
-        record.write_text(json.dumps(data))
-        new.write_text("new\n")
-        new.chmod(0o600)
-        cli(project, env, "jobs", "revert", job)
-        assert target.read_text() == "uncommitted work\n" and not new.exists()
-        record.write_text(json.dumps(data))
-        new.write_text("new\n")
-        new.chmod(0o600)
-        cli(project, env, "jobs", "apply", job)
-        assert target.read_text() == "changed\n"
-        cli(project, env, "jobs", "revert", job)
-        assert target.read_text() == "uncommitted work\n" and not new.exists()
-    print(
-        "ok  failed attempt isolation, retry, conflicting edits, atomic apply and revert"
-    )
+        for phase, action, created, changed in itertools.product(
+            ("applying", "reverting"), ("apply", "revert"), (False, True), (False, True)
+        ):
+            data["state"] = phase
+            record.write_text(json.dumps(data))
+            if created:
+                new.write_text("new\n")
+                new.chmod(0o600)
+            else:
+                new.unlink(missing_ok=True)
+            target.write_text("changed\n" if changed else "uncommitted work\n")
+            cli(project, env, "jobs", action, job)
+            saved = json.loads(record.read_text())
+            if action == "apply":
+                assert saved["state"] == "applied"
+                assert target.read_text() == "changed\n" and new.read_text() == "new\n"
+            else:
+                assert saved["state"] == "done"
+                assert target.read_text() == "uncommitted work\n" and not new.exists()
+            assert target.stat().st_mode & 0o777 == 0o600
+
+        new.unlink(missing_ok=True)
+        for phase in ("applying", "reverting"):
+            data["state"] = phase
+            record.write_text(json.dumps(data))
+            target.write_text("outside edit\n")
+            for action in ("apply", "revert", "retry"):
+                cli(project, env, "jobs", action, job, status=1)
+                assert json.loads(record.read_text()) == data
+                assert target.read_text() == "outside edit\n" and not new.exists()
+    print("ok  failed attempt isolation, retry, conflicts and interrupted apply/revert")
 
 
 def test_interrupted_worker():
@@ -195,7 +212,19 @@ def test_interrupted_worker():
                 }
             )
         )
+        record = directory / "job.json"
+        queued = record.read_bytes()
         cli(root, env, "__worker", job, "1", status=1)
+        assert record.read_bytes() == queued
+        # Never wrap a ticket or remove the old workspace on exhaustion.
+        exhausted = dict(json.loads(queued), attempt=2**32 - 1)
+        work = directory / f"work-{exhausted['attempt']}"
+        work.mkdir()
+        record.write_text(json.dumps(exhausted))
+        error = cli(root, env, "jobs", "retry", job, status=1)
+        assert b"attempts exhausted" in error.stderr
+        assert work.is_dir() and json.loads(record.read_text()) == exhausted
+        record.write_bytes(queued)
         with subprocess.Popen(
             [BIN, "__worker", job, "2"], cwd=root, env=env
         ) as process:

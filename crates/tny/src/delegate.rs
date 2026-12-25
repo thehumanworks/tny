@@ -13,6 +13,8 @@ use tny_kernel::{
     store,
 };
 
+#[cfg(test)]
+mod model;
 mod patch;
 
 pub fn guide(cfg: &Config, session: &Session) -> &'static str {
@@ -125,7 +127,7 @@ fn unattended(cfg: &Config) -> Result<()> {
     Ok(())
 }
 
-#[derive(Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 enum State {
     Queued,
@@ -135,6 +137,44 @@ enum State {
     Applying,
     Applied,
     Reverting,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Action {
+    Launch,
+    Claim { attempt: u32, ticket: u32 },
+    Fail,
+    Succeed,
+    Apply,
+    Revert,
+    Commit,
+}
+
+impl State {
+    // The caller owns the job lock. A Running record without its owner
+    // is an interrupted attempt. A late worker still needs its own ticket.
+    fn next(self, action: Action) -> Result<Self> {
+        use Action::*;
+        use State::*;
+        Ok(match (self, action) {
+            (Queued | Running | Failed, Launch) => Queued,
+            (Queued, Claim { attempt, ticket }) if attempt == ticket => Running,
+            (Queued | Running, Fail) => Failed,
+            (Running, Succeed) => Done,
+            (Done | Applying | Reverting, Apply) => Applying,
+            (Applied | Applying | Reverting, Revert) => Reverting,
+            (Applying, Commit) => Applied,
+            (Reverting, Commit) => Done,
+            (_, Launch) => bail!("job already succeeded"),
+            (_, Claim { .. }) => bail!("stale attempt"),
+            (_, Apply | Revert) => bail!("job already in requested state"),
+            _ => bail!("invalid job transition from {self:?}"),
+        })
+    }
+
+    fn interrupted(self) -> bool {
+        matches!(self, Self::Applying | Self::Reverting)
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -171,14 +211,19 @@ impl Job {
     }
 
     fn launch(&mut self, cfg: &Config, dir: &Path) -> Result<()> {
-        self.state = State::Queued;
-        self.attempt += 1;
+        let queued = self.state.next(Action::Launch)?;
+        let attempt = self.attempt.checked_add(1).context("attempts exhausted")?;
+        if self.attempt != 0 {
+            let _ = fs::remove_dir_all(dir.join(format!("work-{}", self.attempt)));
+        }
+        self.state = queued;
+        self.attempt = attempt;
         self.result.clear();
         self.save(dir)?;
         // Publication precedes launch. A caller or worker crash leaves a
         // retryable record, and an old process cannot claim a later attempt.
         if let Err(error) = host::worker(cfg, &self.id, self.attempt) {
-            self.state = State::Failed;
+            self.state = self.state.next(Action::Fail)?;
             self.result = format!("worker launch failed: {error}");
             self.save(dir)?;
         }
@@ -192,7 +237,7 @@ impl Job {
         {
             job = Self::read(dir)?;
             if job.state == State::Running {
-                job.state = State::Failed;
+                job.state = job.state.next(Action::Fail)?;
                 job.result = "worker interrupted, inspect external effects before retrying".into();
                 job.save(dir)?;
             }
@@ -233,32 +278,24 @@ fn jobs(cfg: &Config, args: &[&str]) -> Result<String> {
     match *action {
         "retry" => {
             unattended(cfg)?;
-            // Owning the lock proves a running attempt lost its worker.
-            ensure!(
-                matches!(job.state, State::Failed | State::Queued | State::Running),
-                "job already succeeded"
-            );
-            let _ = fs::remove_dir_all(dir.join(format!("work-{}", job.attempt)));
             job.launch(cfg, &dir)?;
         }
         "diff" if job.changes => return Ok(fs::read_to_string(patch)?),
         "apply" | "revert" if job.changes => {
             let _writer = lock(&root)?;
             let reverse = *action == "revert";
-            let interrupted = matches!(job.state, State::Applying | State::Reverting);
-            ensure!(
-                interrupted || reverse == (job.state == State::Applied),
-                "job already in requested state"
-            );
+            let interrupted = job.state.interrupted();
+            let action = if reverse {
+                Action::Revert
+            } else {
+                Action::Apply
+            };
+            let intent = job.state.next(action)?;
             patch::apply(cfg, &dir, reverse, interrupted, || {
-                job.state = if reverse {
-                    State::Reverting
-                } else {
-                    State::Applying
-                };
+                job.state = intent;
                 job.save(&dir)
             })?;
-            job.state = if reverse { State::Done } else { State::Applied };
+            job.state = job.state.next(Action::Commit)?;
             job.save(&dir)?;
         }
         "diff" | "apply" | "revert" => bail!("job has no published changes"),
@@ -276,11 +313,10 @@ pub async fn worker(cfg: Config, id: &str, attempt: u32) -> Result<()> {
     let owner = store::private(&dir.join("lock"))?;
     owner.lock()?;
     let mut job = Job::read(&dir)?;
-    ensure!(
-        job.state == State::Queued && job.attempt == attempt,
-        "stale attempt"
-    );
-    job.state = State::Running;
+    job.state = job.state.next(Action::Claim {
+        attempt: job.attempt,
+        ticket: attempt,
+    })?;
     job.save(&dir)?;
     let work = dir.join(format!("work-{attempt}"));
     let result: Result<_> = async {
@@ -296,12 +332,12 @@ pub async fn worker(cfg: Config, id: &str, attempt: u32) -> Result<()> {
     .await;
     match result {
         Ok((answer, changes)) => {
-            job.state = State::Done;
+            job.state = job.state.next(Action::Succeed)?;
             job.result = answer;
             job.changes = changes;
         }
         Err(error) => {
-            job.state = State::Failed;
+            job.state = job.state.next(Action::Fail)?;
             job.result = format!("{error:#}");
         }
     }

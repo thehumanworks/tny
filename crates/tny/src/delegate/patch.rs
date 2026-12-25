@@ -202,6 +202,30 @@ fn matches_file(path: &Path, blobs: &Path, version: Option<&Version>) -> Result<
         && fs::read(path)? == fs::read(blobs.join(&version.blob))?)
 }
 
+#[derive(Debug)]
+pub(super) enum Plan {
+    Keep,
+    Write,
+    Conflict,
+}
+
+// Probe lazily. Normal application must match the source, even if the
+// destination happens to be present before we record intent.
+pub(super) fn plan<T>(
+    from: &T,
+    to: &T,
+    interrupted: bool,
+    matches: impl Fn(&T) -> Result<bool>,
+) -> Result<Plan> {
+    if interrupted && matches(to)? {
+        Ok(Plan::Keep)
+    } else if matches(from)? {
+        Ok(Plan::Write)
+    } else {
+        Ok(Plan::Conflict)
+    }
+}
+
 pub fn apply(
     cfg: &Config,
     dir: &Path,
@@ -232,15 +256,12 @@ pub fn apply(
         } else {
             (change.before, change.after)
         };
-        if interrupted && matches_file(&path, &blobs, to.as_ref())? {
-            continue;
+        let matches = |v: &Option<Version>| matches_file(&path, &blobs, v.as_ref());
+        match plan(&from, &to, interrupted, matches)? {
+            Plan::Keep => continue,
+            Plan::Write => pending.push((path, from, to)),
+            Plan::Conflict => anyhow::bail!("conflicting changes in {}", path.display()),
         }
-        ensure!(
-            matches_file(&path, &blobs, from.as_ref())?,
-            "conflicting changes in {}",
-            path.display()
-        );
-        pending.push((path, from, to));
     }
     // Preflight the whole set before recording intent. Each atomic replacement
     // then leaves exactly one of the two known versions for recovery.
