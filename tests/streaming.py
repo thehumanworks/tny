@@ -907,8 +907,7 @@ def test_card_keys():
         t.send("\x1b[5~")
         t.expect("☐ Task 0")
         t.send("\x07\x1b[F ")
-        view = t.expect("☑ Task 11")
-        assert "> Task 11" in view and "↑↓ choose" in view
+        t.expect_all("☑ Task 11", "> Task 11", "↑↓ choose")
         t.send("\x1b[H ")
         t.expect_all("☑ Task 0", "> Task 0, Task 11")
         t.send("\x1b")
