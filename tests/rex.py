@@ -20,7 +20,7 @@ def fixture(h):
         answer(
             h,
             '~~~tny-ui\n{"id":"help","choices":[["Explore","Explore"],'
-            '["Review","Review"]]}\n~~~\n' + "More details\n" * 40,
+            '["Review","Review"]]}\n~~~\n',
         )
     elif any(item.get("content") == "Show controls" for item in request["input"]):
         # The first controls must work over Rex before the record closes.
@@ -105,7 +105,7 @@ def phone(rex, env):
     # report its exact position, including when the keyboard overlays the pane.
     term("write", {"data": "Phone card\r"})
 
-    def check_card(rows):
+    def check_card(rows, draft=""):
         term("resize", {"columns": 46, "rows": rows})
 
         def in_draft(value):
@@ -114,18 +114,22 @@ def phone(rex, env):
                 shown
                 and len(screen) == rows
                 and "○ Explore" in "\n".join(screen)
-                and screen[-2].startswith(" > ")
+                and screen[-2].rstrip() == (" > " + draft).rstrip()
                 and "tap to draft" in screen[-1]
             )
 
-        wait_for(state, in_draft)
+        _, view, _ = wait_for(state, in_draft)
         wait_for(
             lambda: term("format", {"format": "vt", "extra_cursor": True})["content"],
-            lambda vt: vt.endswith(f"\x1b[{rows - 1};4H"),
+            lambda vt: vt.endswith(f"\x1b[{rows - 1};{4 + len(draft)}H"),
         )
+        return "\n".join(view)
 
-    for rows in (37, 19, 37, 19):
-        check_card(rows)
+    check_card(37)
+    view = check_card(19)
+    term("write", {"data": tap(view, "○ Review", 4)})
+    for rows in (19, 37, 19):
+        check_card(rows, "Review")
     rex("kill", session)
     print("ok  Rex phone keyboard keeps the header and input box visible in fullscreen")
 

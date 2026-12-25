@@ -213,7 +213,7 @@ def test_fullscreen():
     )
 
 
-def test_keyboard_over_card(alternate):
+def test_keyboard_over_card(alternate, short=False):
     reply = Stream()
     with (
         service(reply) as (root, env),
@@ -227,11 +227,15 @@ def test_keyboard_over_card(alternate):
             "title": "What can I help with?",
             "choices": [[f"Option {i}", f"Reply {i}"] for i in range(6)],
         }
+        if short:
+            reply.rows(0, 50)
+            t.expect("result-049")
+        details = 0 if short else 40
         reply.data.put(
-            "~~~tny-ui\n" + json.dumps(card) + "\n~~~\n" + "More details\n" * 40
+            "~~~tny-ui\n" + json.dumps(card) + "\n~~~\n" + "More details\n" * details
         )
 
-        def composer(height, draft, footer):
+        def composer(height, draft):
             # An overlay keyboard follows the terminal cursor without sending
             # SIGWINCH. A painted block on the right row cannot substitute.
             limit = time.monotonic() + 6
@@ -244,8 +248,12 @@ def test_keyboard_over_card(alternate):
                 if (
                     len(rows) == height
                     and rows[-2].rstrip() == (" > " + draft).rstrip()
-                    and footer in rows[-1]
-                    and fields.strip() == f"1 {height - 2} {3 + len(draft)}"
+                    and "tap to draft" in rows[-1]
+                    and (
+                        fields.strip() == f"1 {height - 2} {3 + len(draft)}"
+                        if alternate
+                        else fields.startswith("0 ")
+                    )
                     and "○ Option 0" in view
                 ):
                     return view
@@ -254,25 +262,32 @@ def test_keyboard_over_card(alternate):
 
         t.expect("○ Option 0")
         reply.data.put(None)
-        composer(37, "", "tap to draft")
+        view = composer(37, "")
+        if short:
+            first = int(re.search(r"result-(\d+)", view)[1])
+            t.send(point(2, 5, 64))
+            t.expect_all("scrollback", f"result-{first - 3:03}", "result-049")
+            t.tmux("send-keys", "End")
+            composer(37, "")
         t.size(46, 19)
-        view = composer(19, "", "tap to draft")
+        view = composer(19, "")
         t.send(tap(view, "○ Option 1"))
-        composer(19, "Reply 1", "tap to draft")
+        composer(19, "Reply 1")
         for height in [37, 19, 37]:
             t.size(46, height)
-            composer(height, "Reply 1", "tap to draft")
+            composer(height, "Reply 1")
         assert len(reply.requests) == 1
         t.send("\r")
         reply.data.put("All done\n")
         reply.data.put(None)
         t.expect_all("All done", "@ files")
         assert t.tmux("display-message", "-p", "#{alternate_on}").strip() == "0"
-        if alternate:
-            text = history(t)
-            assert text.count("What can I help with?") == 1, text
-            assert text.count("More details") == 40, text
-    print("ok  phone keyboard follows fullscreen card draft, alternate =", alternate)
+        text = history(t)
+        assert text.count("What can I help with?") == 1, text
+        assert text.count("More details") == details, text
+    print(
+        f"ok  phone keyboard and fullscreen card draft, alternate={alternate} short={short}"
+    )
 
 
 def test_multiline_draft_reflow(full):
@@ -900,6 +915,7 @@ if __name__ == "__main__":
     test_fullscreen()
     for alternate in (True, False):
         test_keyboard_over_card(alternate)
+    test_keyboard_over_card(True, short=True)
     for full in (False, True):
         test_multiline_draft_reflow(full)
     for full in (False, True):

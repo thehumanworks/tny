@@ -21,7 +21,10 @@ enum Buffer {
     Borrowed,
     Overlay,
     OpeningCard,
-    Card,
+    Card {
+        visible: usize,
+    },
+    CardRefused,
 }
 
 #[derive(Default)]
@@ -96,9 +99,9 @@ impl Screen {
     pub fn alternate(&mut self, active: bool) {
         if matches!(self.buffer, Buffer::OpeningCard) {
             self.buffer = if active {
-                Buffer::Card
+                Buffer::Card { visible: 0 }
             } else {
-                Buffer::Primary
+                Buffer::CardRefused
             };
         } else if !active {
             self.buffer = match self.buffer {
@@ -110,12 +113,21 @@ impl Screen {
     }
 
     fn close_card(&mut self) {
-        if matches!(self.buffer, Buffer::Card | Buffer::OpeningCard) {
+        if matches!(self.buffer, Buffer::CardRefused) {
+            self.buffer = Buffer::CanSwitch;
+        } else if matches!(self.buffer, Buffer::Card { .. } | Buffer::OpeningCard) {
             self.controls.push_str("\x1b[?1049l");
             self.buffer = Buffer::CanSwitch;
             self.height = 0;
             self.targets.owner = None;
         }
+    }
+
+    fn park_cursor(&self) -> bool {
+        // tmux with alternate-screen off explicitly refused the switch.
+        // Keep its resize anchor above the controls, or tmux will move
+        // temporary rows to native history before delivering SIGWINCH.
+        !self.fullscreen || matches!(self.buffer, Buffer::CardRefused)
     }
 
     pub fn reading(&self) -> bool {
@@ -135,7 +147,10 @@ impl Screen {
             if super::terminal::tmux_history(*key == Key::WheelUp).await {
                 return true;
             }
-            let visible = height.saturating_sub(self.height);
+            let visible = match self.buffer {
+                Buffer::Card { visible } => visible,
+                _ => height.saturating_sub(self.height),
+            };
             let Some(mut reader) = self.history.reader(width, visible) else {
                 return true;
             };
@@ -322,7 +337,7 @@ impl Screen {
         });
         let pointer = !reading && !hits.is_empty();
         let fullscreen_card = self.fullscreen && pointer;
-        if !fullscreen_card || !self.output.is_empty() {
+        if !fullscreen_card || (!self.output.is_empty() && !self.park_cursor()) {
             self.close_card();
         }
         let mut w = Vec::new();
@@ -343,7 +358,7 @@ impl Screen {
             t.drag.clear();
             t.top = None;
         }
-        let measure = if matches!(self.buffer, Buffer::Card) {
+        let measure = if matches!(self.buffer, Buffer::Card { .. }) {
             // Hits in the temporary pane already use screen coordinates.
             t.top = Some(0);
             false
@@ -370,7 +385,7 @@ impl Screen {
                 _ => {}
             }
             write!(w, "\x1b[H")?;
-        } else if matches!(self.buffer, Buffer::Card) {
+        } else if matches!(self.buffer, Buffer::Card { .. }) {
             write!(w, "\x1b[H")?;
         } else {
             self.clear(&mut w)?;
@@ -392,7 +407,7 @@ impl Screen {
             write!(w, "\x1b[?1049h\x1b[?1049$p")?;
             self.buffer = Buffer::OpeningCard;
         }
-        let parked = pointer && !self.fullscreen;
+        let parked = pointer && self.park_cursor();
         if measure || parked {
             // Measure the origin here, before moving to the draft. Phones
             // with an overlay keyboard follow the real terminal cursor.
@@ -669,7 +684,7 @@ impl App {
             && agent.draft.is_none()
             && e.form.is_none()
             && e.menu.kind == Kind::None;
-        let (draft, dy, dx) = draft(e, w, showing && !self.screen.fullscreen);
+        let (draft, dy, dx) = draft(e, w, showing && self.screen.park_cursor());
         let budget = h.saturating_sub(rows.len() + draft.len() + options.len() + 2);
         if let Some((command, _)) = &agent.confirm
             && agent.draft.is_none()
@@ -756,13 +771,14 @@ impl App {
         chat.extend(tail.into_iter().skip(skip));
         if !hits.is_empty()
             && self.screen.fullscreen
-            && matches!(self.screen.buffer, Buffer::Card)
+            && let Buffer::Card { visible } = &mut self.screen.buffer
             && self.screen.output.is_empty()
         {
             // Reflow the visible transcript above the controls. Give unused
             // rows to the gap before the footer, keeping taps and draft stable.
             let available = room - info.len();
             let prior = self.screen.history.tail(w, available - chat.len());
+            *visible = prior.len();
             for hit in &mut hits {
                 hit.row += prior.len();
             }
