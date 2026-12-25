@@ -1,6 +1,6 @@
 //! Tiny owns both the terminal and the unsent composer. Each block has
 //! one live session. No review state is recovered from the journal.
-use super::{App, Key, Stream, WorkerId};
+use super::{App, Key, Stream, WorkerId, history::Entry};
 use std::{
     collections::VecDeque,
     sync::atomic::{AtomicU64, Ordering},
@@ -84,12 +84,21 @@ impl App {
         if !text.contains("tny-ui") && !text.contains("tny-md") {
             return false;
         }
-        let mut reply = Stream::default();
-        let (mut rows, _) = reply.finish_marked(Some(text), width);
-        rows.extend(reply.card.render(width));
+        let mut reply = Stream::with_copy();
+        let (rows, _) = reply.finish_marked(Some(text), width);
+        let mut layout = tny_ui::Layout {
+            rows,
+            copies: reply.take_copies(),
+            ..Default::default()
+        };
+        layout.append(reply.card.chat_copyable(width, usize::MAX, 0));
         worker.reviews.saved = false;
-        self.screen
-            .print(format!(" Saved answer · read-only\n{}", rows.join("\n")));
+        self.screen.print(" Saved answer · read-only");
+        self.screen.entry(Entry {
+            text: layout.rows.join("\n"),
+            copies: layout.copies,
+            section: None,
+        });
         true
     }
 }

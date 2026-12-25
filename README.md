@@ -21,6 +21,8 @@ Open a Kitty graphics terminal or Rex. Sign in with ChatGPT in the browser. Use 
 | Run a task alongside the current one | `/spawn` then Ctrl-T to switch |
 | Delegate a persistent goal | `/goal TEXT` then `/goals start` |
 | Interact with an answer | Ctrl-G |
+| Expand or collapse a terminal result or reasoning summary | Click its header, or Ctrl-Y for the latest section |
+| Copy text, code, tables or a section | Click [Copy] on its frame |
 | Paste an image or attach media | Ctrl-V, `/attach` |
 | Talk with the agent | Ctrl-R |
 | Resume or quote a previous session | `/resume`, `/recall` |
@@ -45,6 +47,8 @@ tny ask --json 'Run the smallest relevant test'
 tny --provider anthropic ask 'Review this change'
 tny --provider local --base-url http://localhost:8000/v1 --model my-model
 ```
+
+Use the arrow keys or Page Up and Page Down to read long sections. Esc returns to the composer. Reasoning appears when the provider returns a readable summary. Copy uses the local clipboard or sends OSC 52 to the terminal over SSH. The receiving terminal must allow clipboard writes.
 
 ### Save and reuse an agent
 

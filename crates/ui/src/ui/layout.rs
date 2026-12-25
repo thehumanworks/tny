@@ -18,10 +18,33 @@ impl Session {
     /// Prepare a frame and install its hit targets. Call after each event and
     /// on resize. Pass usize::MAX as height for the entire transcript.
     pub fn render(&mut self, width: usize, height: usize, theme: &Theme, images: Images) -> Frame {
+        self.frame(width, height, theme, images, false)
+    }
+
+    /// Render host-only copy controls, independent of form interaction and submission.
+    pub fn render_copyable(
+        &mut self,
+        width: usize,
+        height: usize,
+        theme: &Theme,
+        images: Images,
+    ) -> Frame {
+        self.frame(width, height, theme, images, true)
+    }
+
+    fn frame(
+        &mut self,
+        width: usize,
+        height: usize,
+        theme: &Theme,
+        images: Images,
+        copy: bool,
+    ) -> Frame {
         #[cfg(not(feature = "terminal"))]
         let _ = images;
         let width = width.min(1024);
         let mut layout = Layout {
+            copy,
             session: self,
             theme,
             #[cfg(feature = "terminal")]
@@ -71,6 +94,7 @@ impl Session {
 }
 
 struct Layout<'a> {
+    copy: bool,
     session: &'a Session,
     theme: &'a Theme,
     #[cfg(feature = "terminal")]
@@ -102,6 +126,7 @@ impl Layout<'_> {
                 Kind::Check => node.text.width() + 6,
                 _ => 16,
             })
+            .map(|size| if self.copy { size.max(8) } else { size })
             .collect();
         let needed = sizes.iter().sum::<usize>() + gap * nodes.len().saturating_sub(1);
         if needed > width {
@@ -175,6 +200,44 @@ impl Layout<'_> {
     }
 
     fn node(&mut self, node: &Node, width: usize) -> Block {
+        let mut block = self.content(node, width);
+        if self.copy
+            && width >= 8
+            && !block.rows.is_empty()
+            && matches!(
+                node.kind,
+                Kind::Box
+                    | Kind::Text
+                    | Kind::Output
+                    | Kind::Progress
+                    | Kind::Series
+                    | Kind::Image
+                    | Kind::Input
+                    | Kind::Choice
+                    | Kind::Slider
+                    | Kind::Check
+                    | Kind::Button
+            )
+        {
+            let text = match node.kind {
+                Kind::Button => node.text.clone(),
+                Kind::Input => control::display(&self.session.control(key(node)).unwrap().value),
+                Kind::Image => node.attrs["alt"].clone(),
+                _ => {
+                    let mut lines = Vec::new();
+                    self.session
+                        .describe(std::slice::from_ref(node), &mut lines);
+                    lines.join("\n")
+                }
+            };
+            if !text.trim().is_empty() {
+                block.copy_line(&text, width, node.kind == Kind::Box);
+            }
+        }
+        block
+    }
+
+    fn content(&mut self, node: &Node, width: usize) -> Block {
         let mut block = Block::default();
         let gap = node
             .attr("gap")
@@ -197,7 +260,11 @@ impl Layout<'_> {
                 // Preserve links, examples and untrusted entities as literal
                 // Markdown. Only heading markers outside a fence affect style.
                 let mut fence = None;
-                for line in node.text.trim_matches('\n').lines() {
+                let mut table = false;
+                let mut payload = Vec::new();
+                let mut lines = node.text.trim_matches('\n').lines().peekable();
+                while let Some(line) = lines.next() {
+                    let inside = fence.is_some();
                     let trimmed = line.trim_start();
                     let ticks = trimmed
                         .chars()
@@ -220,8 +287,28 @@ impl Layout<'_> {
                         && (1..=6).contains(&prefix)
                         && line[prefix..].starts_with(' ');
                     let text = if heading { &line[prefix + 1..] } else { line };
+                    if self.copy && width >= 8 {
+                        let opening = !inside && fence.is_some();
+                        let closing = inside && fence.is_none();
+                        let starts_table = !inside
+                            && line.contains('|')
+                            && lines.peek().is_some_and(|rule| {
+                                crate::grid::Grid::markdown(line, rule, width).is_some()
+                            });
+                        if opening || starts_table || table && !line.contains('|') {
+                            block.finish_markdown(&mut payload, width);
+                            table = starts_table;
+                        }
+                        if !opening && !closing {
+                            payload.push(line);
+                        }
+                    }
                     block.paragraph(text, width, Role::Ink, heading);
+                    if inside && fence.is_none() {
+                        block.finish_markdown(&mut payload, width);
+                    }
                 }
+                block.finish_markdown(&mut payload, width);
             }
             Kind::Text => {
                 let tone = match node.attr("tone") {
@@ -379,6 +466,49 @@ impl Layout<'_> {
 }
 
 impl Block {
+    fn finish_markdown(&mut self, lines: &mut Vec<&str>, width: usize) {
+        if !lines.is_empty() {
+            let text = lines.join("\n");
+            if !text.trim().is_empty() {
+                self.copy_line(text.trim_matches('\n'), width, false);
+            }
+            lines.clear();
+        }
+    }
+
+    fn copy_line(&mut self, text: &str, width: usize, boxed: bool) {
+        let label = crate::CopyButton::LABEL;
+        let column = width - label.len() - 1;
+        // Use the trailing margin when possible so a short label doesn't
+        // force another control or the submit button out of the viewport.
+        if !boxed && let Some(row) = self.rows.last_mut() {
+            let used = cells(row);
+            if used < column {
+                row.push(Span::new(" ".repeat(column - used), Role::Ink));
+                row.push(Span::new(label, Role::Accent));
+                self.copies.push(crate::CopyButton {
+                    row: self.rows.len() - 1,
+                    column,
+                    text: text.into(),
+                });
+                return;
+            }
+        }
+        if boxed {
+            self.rows.pop();
+        }
+        self.copies.push(crate::CopyButton {
+            row: self.rows.len(),
+            column,
+            text: text.into(),
+        });
+        self.rows.push(vec![
+            Span::new(format!("╰{}", "─".repeat(column - 1)), Role::Border),
+            Span::new(label, Role::Accent),
+            Span::new("╯", Role::Border),
+        ]);
+    }
+
     fn paragraph(&mut self, text: &str, width: usize, role: Role, bold: bool) {
         for line in crate::wrap(text, width) {
             if line.width() <= width {

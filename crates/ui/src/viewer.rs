@@ -76,12 +76,14 @@ async fn edit(
         let dims @ (width, height) = screen.size();
         let use_hint = height >= 4;
         let content = height - usize::from(use_hint);
+        let mut copies = Vec::new();
         let (mut rows, cursor) = if let Some(line) = detail {
             let mut rows = wrap(line, width);
             offset = offset.min(rows.len().saturating_sub(content));
             (rows.drain(offset..).take(content).collect(), None)
         } else {
-            let frame = session.render(width, content, &theme, screen.images(mode));
+            let mut frame = session.render_copyable(width, content, &theme, screen.images(mode));
+            copies = std::mem::take(&mut frame.copies);
             (
                 if screen.colour() {
                     frame.ansi()
@@ -93,7 +95,9 @@ async fn edit(
         };
         if use_hint {
             let footer = if detail.is_some() {
-                "Enter back · ↑↓ scroll · Esc cancel"
+                notice
+                    .as_deref()
+                    .unwrap_or("Enter back · ↑↓ scroll · Esc cancel")
             } else if records.is_some() && session.focus() == Some("sample") {
                 notice
                     .as_deref()
@@ -104,7 +108,21 @@ async fn edit(
                     .unwrap_or_else(|| controls(session.interactive(), width))
             };
             rows.resize(content, String::new());
-            rows.push(clip(footer, width));
+            if let Some(record) = detail
+                && width >= 8
+            {
+                let column = width - CopyButton::LABEL.len() - 1;
+                let hint = clip(footer, column - 1);
+                let pad = " ".repeat(column - hint.width());
+                rows.push(format!("{hint}{pad}{}", CopyButton::LABEL));
+                copies.push(CopyButton {
+                    row: content,
+                    column,
+                    text: record.into(),
+                });
+            } else {
+                rows.push(clip(footer, width));
+            }
         }
         screen.paint(dims, 0, rows, cursor)?;
         let first = tokio::select! {
@@ -118,12 +136,19 @@ async fn edit(
         if matches!(key, Key::Pointer(..)) && dims != screen.size() {
             continue;
         }
+        if let Key::Pointer(input::Pointer::Down, x, y) = key
+            && let Some(button) = copies.iter().find(|button| button.at(x, y))
+        {
+            notice = Some(screen.copy(&button.text).to_owned());
+            continue;
+        }
         if !session.interactive() && matches!(key, Key::Enter) {
             return Ok(json!({"status":"displayed"}));
         }
         let Some(event) = driver::event(&key) else {
             continue;
         };
+        notice = None;
         if matches!(event, ui::Event::Blur) {
             detail = None;
         }
@@ -158,7 +183,7 @@ async fn edit(
                 }
                 return Ok(result);
             }
-            Ok(None) => notice = None,
+            Ok(None) => {}
             Err(error) => notice = Some(error),
         }
     }
@@ -263,6 +288,14 @@ async fn run(server: Option<UnixListener>, mut panel: Option<Panel>) -> Result<V
                 *x = x.saturating_sub(left);
             }
             _ => {}
+        }
+        if let Key::Pointer(input::Pointer::Down, x, y) = key
+            && let Some(panel) = &mut panel
+            && let Some(text) = panel.copy_at(x, y)
+        {
+            let notice = screen.copy(text);
+            panel.copy_notice(notice);
+            continue;
         }
         if let Some(outcome) = panel.as_mut().and_then(|p| p.event(&key)) {
             let result = outcome.json();

@@ -17,6 +17,20 @@ use tny_ui::*;
 use tokio::sync::oneshot;
 
 impl App {
+    fn touch_card(&mut self, event: input::Pointer, x: usize, y: usize) {
+        let a = &mut self.work[self.active];
+        if !self.screen.reading()
+            && a.confirm.is_none()
+            && a.draft.is_none()
+            && a.editor.form.is_none()
+            && a.editor.menu.kind == Kind::None
+            && let Some((hit, dragged)) = self.screen.pointer(a.key, event, x, y)
+            && let Some(text) = a.streaming.card.touch(hit, x, dragged)
+        {
+            a.editor.reply(&text);
+        }
+    }
+
     pub(super) async fn key(&mut self, key: Key) -> Result<()> {
         match key {
             Key::Osc(s) => return self.osc(&s),
@@ -43,6 +57,20 @@ impl App {
                 self.screen.alternate(active);
                 return Ok(());
             }
+            Key::Pointer(input::Pointer::Down, x, y) => {
+                let a = &mut self.work[self.active];
+                if let Some(text) = self.screen.frame_click(a.key, x, y) {
+                    let message =
+                        clipboard::copy(&text, std::io::stdout().lock()).unwrap_or("Copy failed");
+                    self.screen.copied(message);
+                    self.alert = Some(message.into());
+                    return Ok(());
+                }
+                if a.reviews.active.is_none() {
+                    self.touch_card(input::Pointer::Down, x, y);
+                }
+                return Ok(());
+            }
             _ if self.current().reviews.active.is_some() => {
                 self.review_key(&key);
                 return Ok(());
@@ -53,17 +81,7 @@ impl App {
                 return Ok(());
             }
             Key::Pointer(event, x, y) => {
-                let a = &mut self.work[self.active];
-                if !self.screen.reading()
-                    && a.confirm.is_none()
-                    && a.draft.is_none()
-                    && a.editor.form.is_none()
-                    && a.editor.menu.kind == Kind::None
-                    && let Some((hit, dragged)) = self.screen.pointer(a.key, event, x, y)
-                    && let Some(text) = a.streaming.card.touch(hit, x, dragged)
-                {
-                    a.editor.reply(&text);
-                }
+                self.touch_card(event, x, y);
                 return Ok(());
             }
             Key::PageDown | Key::PageUp if !self.screen.reading() => {
@@ -419,7 +437,7 @@ impl App {
             .print(format!("\n {LILAC}◆  {}  {SOFT}{}", single(&a.title), a.id));
         a.unread = false;
         for row in a.backlog.drain(..) {
-            self.screen.print(row);
+            self.screen.entry(row);
         }
         let state = if a.confirm.is_some() {
             State::Permission

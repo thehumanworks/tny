@@ -25,6 +25,37 @@ fn pointer(phase: &str, x: usize, y: usize) -> Event {
 }
 
 #[test]
+fn copy_targets_follow_source_blocks_and_nested_cell_positions() {
+    let source = "Intro\n~~~rust\n  let café = 12;\n~~~\n| A | B |\n| --- | --- |\n| 1 | 2 |\n<box><text>界</text></box>";
+    let mut s = session(source);
+    for width in [16, 64] {
+        let frame = s.render_copyable(width, 100, &Theme::default(), Images::Text);
+        let rows = frame.plain();
+        let payloads: Vec<_> = frame
+            .copies
+            .iter()
+            .map(|button| button.text.as_ref())
+            .collect();
+        assert_eq!(
+            payloads,
+            [
+                "Intro",
+                "  let café = 12;",
+                "| A | B |\n| --- | --- |\n| 1 | 2 |",
+                "界",
+                "界"
+            ]
+        );
+        for button in &frame.copies {
+            let (prefix, _) = rows[button.row].split_once("[Copy]").unwrap();
+            assert_eq!(prefix.width(), button.column);
+            assert!(button.at(button.column + 5, button.row));
+            assert!(!button.at(button.column + 6, button.row));
+        }
+    }
+}
+
+#[test]
 fn light_dark_and_redirected_projections_have_the_same_reading_order() {
     let mut s = session(BUTTON);
     let full = draw(&mut s, 64);

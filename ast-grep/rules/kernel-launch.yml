@@ -9,6 +9,8 @@ ignores:
   - crates/tny/src/host.rs
   # Only fixed user-level setup commands for the standalone CLI.
   - crates/ui/src/install/host.rs
+  # Only fixed system clipboard writers for local pointer events.
+  - crates/ui/src/clipboard/host.rs
 rule:
   kind: call_expression
   has:

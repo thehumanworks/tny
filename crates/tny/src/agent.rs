@@ -19,10 +19,15 @@ use tokio::sync::oneshot;
 
 pub enum Notice {
     Thinking,
+    Reasoning(String),
     Text(String),
     Message(String),
     Running(String),
-    Receipt { ok: bool, text: String },
+    Receipt {
+        command: String,
+        ok: bool,
+        text: String,
+    },
     Image(crate::media::Preview),
     Info(String),
     Confirm(String, oneshot::Sender<bool>),
@@ -308,6 +313,7 @@ impl Runner<'_> {
                     }
                     let history = self.session.history();
                     let req = Request {
+                        summaries: prompt.columns.is_some(),
                         cfg,
                         auth,
                         prefix,
@@ -321,6 +327,9 @@ impl Runner<'_> {
                             (self.notify)(Notice::Text(s.to_owned()))
                         })
                         .await?;
+                    if !reply.summary.trim().is_empty() {
+                        (self.notify)(Notice::Reasoning(std::mem::take(&mut reply.summary)));
+                    }
                     self.context.last = reply.usage["input_tokens"]
                         .as_u64()
                         .or_else(|| reply.usage["prompt_tokens"].as_u64());
@@ -380,6 +389,9 @@ impl Runner<'_> {
         } else {
             "error"
         };
+        // The journal can replace the middle of a long result with a blob
+        // reference. The terminal disclosure still has the captured output.
+        let display = format!("exit: {}\n{}", result.code, result.text);
         let text = format!(
             "exit: {}\n{}",
             result.code,
@@ -395,8 +407,9 @@ impl Runner<'_> {
             })?;
         }
         (self.notify)(Notice::Receipt {
+            command: command.to_owned(),
             ok,
-            text: text.clone(),
+            text: display,
         });
         self.tools.push(
             json!({"name":"terminal","call_id":id,"command":command,"status":status,"output":text}),
@@ -425,6 +438,11 @@ impl Runner<'_> {
                     json!({"name":"terminal","call_id":call.id,"command":cmd,"status":"denied"}),
                 );
                 results[i] = "permission denied".into();
+                (self.notify)(Notice::Receipt {
+                    command: cmd.clone(),
+                    ok: false,
+                    text: results[i].clone(),
+                });
                 continue;
             }
             let invocation = self.session.dispatch(&call.id, cmd)?;

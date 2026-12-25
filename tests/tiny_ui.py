@@ -1,7 +1,10 @@
 """Exercise marked replies in the real Tiny terminal using local SSE responses."""
 
-from programmable import BIN, service, terminal
+import json
+
+from programmable import BIN, answer, service, terminal
 from streaming import Stream, history
+from terminal import point, tap
 
 FORM = """~~~tny-md
 ---
@@ -14,6 +17,78 @@ tny: 1
 </form>
 ~~~
 """
+
+
+def test_host_sections_and_copy():
+    requests = []
+
+    def respond(h):
+        requests.append(h.body())
+        if len(requests) == 1:
+            h.reply(
+                {
+                    "status": "completed",
+                    "output": [
+                        {
+                            "type": "reasoning",
+                            "encrypted_content": "opaque-replay-only",
+                            "summary": [
+                                {
+                                    "type": "summary_text",
+                                    "text": "Inspect files\nSecond summary line",
+                                }
+                            ],
+                        },
+                        {
+                            "type": "function_call",
+                            "name": "terminal",
+                            "call_id": "test",
+                            "arguments": json.dumps(
+                                {"command": "printf 'one\\ntwo\\n'\nprintf three"}
+                            ),
+                        },
+                    ],
+                }
+            )
+        else:
+            answer(h, "Report\n~~~rust\nlet café = 42;\n~~~\n")
+
+    with (
+        service(respond) as (root, env),
+        terminal(BIN, root, dict(env, SSH_TTY="/dev/pts/1"), cols=65, rows=26) as t,
+    ):
+        t.tmux("set-option", "-s", "set-clipboard", "on")
+        t.send("run\r")
+        view = t.expect_all("Reasoning", "exit: 0", "let café", "tok/s")
+        assert "opaque-replay-only" not in view and "Second summary" not in view
+        t.send("draft")
+        view = t.expect("> draft")
+        t.send(tap(view, "Reasoning"))
+        view = t.expect_all("Second summary line", "collapse")
+        t.send(tap(view, "Reasoning", 61))
+        t.expect("Copy sent")
+        assert t.tmux("show-buffer") == "Inspect files\nSecond summary line"
+        t.send(tap(view, "Reasoning"))
+        view = t.expect("> draft")
+        t.send(tap(view, "exit: 0"))
+        view = t.expect_all("printf three", "│ two", "collapse")
+        t.send(tap(view, "exit: 0", 61))
+        t.expect("Copy sent")
+        assert "printf three\nexit: 0\none\ntwo\nthree" in t.tmux("show-buffer")
+        t.send(tap(view, "exit: 0"))
+        view = t.expect("> draft")
+        t.send("\x19")
+        t.expect_all("printf three", "collapse")
+        t.send("\x19")
+        view = t.expect("> draft")
+        code_row = next(
+            i for i, line in enumerate(view.splitlines()) if "let café" in line
+        )
+        t.send(point(code_row + 2, 61) + point(code_row + 2, 61, release=True))
+        t.expect("Copy sent")
+        assert t.tmux("show-buffer") == "let café = 42;"
+        assert len(requests) == 2
+    print("ok  host sections, clipboard contents and draft preservation")
 
 
 def test_edit():
@@ -186,6 +261,7 @@ def test_button_is_literal(label, previous="", *, history_roundtrip=False):
 
 
 if __name__ == "__main__":
+    test_host_sections_and_copy()
     test_edit()
     test_series_draft()
     test_cancel_and_replay()

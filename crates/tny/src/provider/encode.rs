@@ -219,6 +219,9 @@ pub fn body(request: &Request<'_>) -> Result<V> {
     }
     if wire == Wire::Responses && cfg.provider == "openai" && cfg.model.starts_with("gpt-") {
         b["include"] = json!(["reasoning.encrypted_content"]);
+        if request.summaries && (cfg.model.starts_with("gpt-5") || cfg.model.starts_with("gpt-6")) {
+            b["reasoning"]["summary"] = json!("auto");
+        }
     }
     Ok(b)
 }

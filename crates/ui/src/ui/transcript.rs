@@ -27,7 +27,7 @@ impl Session {
         output
     }
 
-    fn describe(&self, nodes: &[Node], lines: &mut Vec<String>) {
+    pub(super) fn describe(&self, nodes: &[Node], lines: &mut Vec<String>) {
         for node in nodes {
             let bound = || self.control(&node.attrs["for"]).expect("validated binding");
             match node.kind {
