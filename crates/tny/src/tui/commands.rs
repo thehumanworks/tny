@@ -6,7 +6,7 @@ use crate::rex::State;
 use crate::{
     agent::Prompt,
     assets::{self, Form},
-    control,
+    control, definitions,
     input::Mode,
     media,
 };
@@ -97,9 +97,21 @@ impl App {
             Key::Ignore | Key::Cursor(_) => return Ok(()),
             _ => {}
         }
+        let tail = if !self.screen.reading()
+            && matches!(key, Key::PageUp | Key::WheelUp)
+            && let Some(mut tail) = self.stream_frame()
+        {
+            let card = &self.work[self.active].streaming.card;
+            if card.controls() > 0 {
+                tail.splice(0..0, card.render(self.screen.dims.0 - 1));
+            }
+            Some(tail)
+        } else {
+            None
+        };
         if self
             .screen
-            .navigation(&key, self.work[self.active].confirm.is_some())
+            .navigation(&key, self.work[self.active].confirm.is_some(), tail)
             .await
         {
             return Ok(());
@@ -697,13 +709,28 @@ impl App {
             "/view" => self.focus_card()?,
             "/voice" => self.voice()?,
             "/agent" | "/harness" if args == "list" => {
-                self.screen.print(control::agents(self.cfg())?)
+                self.screen.print(definitions::list(self.cfg())?)
+            }
+            "/agent" | "/harness" if args.starts_with("show ") => {
+                let source = definitions::load(self.cfg(), args[5..].trim())?;
+                self.screen.print(clean(&source));
             }
             "/agent" | "/harness" | "/rollback" => {
                 ensure!(
                     !self.current().busy(),
                     "wait for the current turn before accessing the agent"
                 );
+                if cmd != "/rollback"
+                    && matches!(
+                        args.split_whitespace().next(),
+                        Some("sync" | "define" | "extend")
+                    )
+                {
+                    let words = shlex::split(args).context("invalid quoting")?;
+                    self.screen
+                        .print(clean(&definitions::edit(self.cfg(), &words, None)?));
+                    return Ok(());
+                }
                 if cmd != "/rollback"
                     && (args.is_empty() || args == "show" || args.starts_with("save "))
                 {
@@ -712,9 +739,10 @@ impl App {
                         None => control::initial(self.cfg(), None)?
                             .unwrap_or_else(|| tny_kernel::controller::DEFAULT.into()),
                     };
-                    if let Some(name) = args.strip_prefix("save ") {
-                        control::save(self.cfg(), name, &source)?;
-                        self.screen.print(format!(" {MINT}✓ Saved agent: {name}"));
+                    if args.starts_with("save ") {
+                        let words = shlex::split(args).context("invalid quoting")?;
+                        let result = definitions::edit(self.cfg(), &words, Some(&source))?;
+                        self.screen.print(format!(" {MINT}✓ {}", clean(&result)));
                     } else {
                         self.screen.print(clean(&source));
                     }
@@ -725,11 +753,13 @@ impl App {
                 } else if args == "reset" {
                     Some(tny_kernel::controller::DEFAULT.to_owned())
                 } else if let Some(selector) = args.strip_prefix("load ") {
-                    Some(control::load(self.cfg(), selector.trim())?)
+                    Some(definitions::load(self.cfg(), selector.trim())?)
                 } else if cmd == "/harness" {
                     Some(std::fs::read_to_string(args)?)
                 } else {
-                    bail!("use /agent show, save NAME, list, load NAME|FILE or reset");
+                    bail!(
+                        "use /agent show [NAME], save NAME, define NAME TEXT, sync NAME, extend NAME TEXT, list, load NAME|FILE or reset"
+                    );
                 };
                 if self.current().session.is_none() {
                     self.current().session = Some(control::open(self.cfg(), None)?);

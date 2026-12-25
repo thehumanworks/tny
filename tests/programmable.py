@@ -236,6 +236,53 @@ end"""
     )
 
 
+def test_definitions():
+    def fixture(h):
+        req = h.body()
+        if not any(m.get("type") == "function_call_output" for m in req["input"]):
+            call(h, "tny agent define --project analyst 'Analyze graphs'")
+        else:
+            answer(h, "saved")
+
+    with service(fixture) as (root, env):
+        other = root / "other"
+        other.mkdir()
+
+        def show(where, name):
+            return cli(where, env, "agent", "show", name).stdout.decode()
+
+        cli(root, env, "agent", "define", "--global", "audit", "First version")
+        cli(root, env, "agent", "sync", "audit")
+        cli(root, env, "agent", "extend", "audit", 'Check "local" invariants')
+        cli(other, env, "agent", "define", "audit", "Updated version")
+        assert "First version" in show(root, "audit")
+        assert "Updated version" in show(root, "global:audit")
+        assert "invariants" not in show(other, "audit")
+        cli(root, env, "agent", "sync", "audit")
+        updated = show(root, "project:audit")
+        assert "Updated version" in updated and "invariants" in updated
+        cli(root, env, "agent", "save", "audit", "--project", "--agent", "audit")
+        cli(other, env, "agent", "define", "audit", "Third version")
+        cli(root, env, "agent", "sync", "audit")
+        assert show(root, "audit") == updated
+        assert "Third version" in show(other, "audit")
+        cli(root, env, "agent", "sync", "../audit", status=1)
+        cli(other, env, "agent", "show", "project:audit", status=1)
+        assert (
+            ask(root, env, "create a specialist")["tool_calls"][0]["status"]
+            == "success"
+        )
+        assert "Analyze graphs" in show(root, "project:analyst")
+        with terminal(BIN, root, env) as t:
+            t.send("/agent load analyst\r")
+            t.expect("Controller installed")
+            t.send("/agent save second --project\r")
+            t.expect("Saved agent: second")
+        assert show(root, "second") == show(root, "analyst")
+        cli(other, env, "agent", "show", "second", status=1)
+    print("ok  global sync, project instructions, overrides and saves from chat")
+
+
 def test_chat_usage():
     # Some gateways repeat the final choice alongside usage instead of sending [].
     extra = {}
@@ -899,6 +946,7 @@ if __name__ == "__main__":
     test_voice_disconnect()
     if "--valgrind" in sys.argv:
         sys.exit(0)
+    test_definitions()
     test_chat_usage()
     test_catalog()
     test_messages()

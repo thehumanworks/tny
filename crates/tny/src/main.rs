@@ -3,6 +3,8 @@ mod assets;
 mod auth;
 mod config;
 mod control;
+mod definitions;
+mod delegate;
 mod goals;
 mod host;
 use tny_ui::input;
@@ -47,6 +49,22 @@ async fn start(args: Args) -> Result<u8> {
     let cfg = Config::new(&args, home)?;
     cfg.workspace().validate()?;
     match args.words.first().map(String::as_str) {
+        Some("__worker") => {
+            ensure!(args.words.len() == 3, "expected job and attempt");
+            delegate::worker(cfg, &args.words[1], args.words[2].parse()?).await?;
+        }
+        Some("delegate" | "jobs") => {
+            let mut words = args.words.clone();
+            if args.background {
+                words.push("--background".into());
+            }
+            let notify = cli_notify(args.json);
+            let result = tokio::select! {
+                _ = tokio::signal::ctrl_c() => return Ok(130),
+                result = delegate::command(&cfg, &words, &notify) => result?,
+            };
+            println!("{}", safe(&result));
+        }
         Some("goals") => goals::cli(cfg, &args).await?,
         Some("login") => {
             ensure!(
@@ -112,29 +130,40 @@ async fn start(args: Args) -> Result<u8> {
         }
         Some("agent" | "harness") => {
             let action = args.words.get(1).map_or("show", String::as_str);
-            if action == "list" {
-                println!("{}", control::agents(&cfg)?);
-            } else {
-                let source = if let Some(id) = &args.resume {
-                    ensure!(args.harness.is_none(), "choose --resume or an agent file");
-                    control::open(&cfg, Some(id))?.source().to_owned()
-                } else {
-                    control::initial(&cfg, args.harness.as_deref())?
-                        .unwrap_or_else(|| tny_kernel::controller::DEFAULT.into())
-                };
-                match (action, args.words.len()) {
-                    ("show", 1 | 2) => print!("{}", safe(&source)),
-                    ("save", 3) => {
-                        ensure!(
-                            args.resume.is_some() || args.harness.is_some() || args.agent.is_some(),
-                            "specify --resume ID or --agent NAME|FILE"
-                        );
-                        let name = &args.words[2];
-                        control::save(&cfg, name, &source)?;
-                        println!("Saved agent: {name}");
-                    }
-                    _ => bail!("use tny agent show, list or save NAME"),
+            match action {
+                "list" => println!("{}", definitions::list(&cfg)?),
+                "show" if args.words.len() == 3 => {
+                    print!("{}", safe(&definitions::load(&cfg, &args.words[2])?))
                 }
+                "show" | "save" | "define" | "sync" | "extend" => {
+                    let source = if let Some(id) = &args.resume {
+                        ensure!(args.harness.is_none(), "choose --resume or an agent file");
+                        Some(control::open(&cfg, Some(id))?.source().to_owned())
+                    } else if action == "show" || args.harness.is_some() || args.agent.is_some() {
+                        control::initial(&cfg, args.harness.as_deref())?
+                    } else {
+                        None
+                    };
+                    if action == "show" {
+                        ensure!(args.words.len() <= 2, "use tny agent show [NAME]");
+                        print!(
+                            "{}",
+                            safe(source.as_deref().unwrap_or(tny_kernel::controller::DEFAULT))
+                        );
+                    } else {
+                        let mut words = args.words[1..].to_vec();
+                        if args.project {
+                            words.push("--project".into());
+                        } else if args.global {
+                            words.push("--global".into());
+                        }
+                        println!(
+                            "{}",
+                            safe(&definitions::edit(&cfg, &words, source.as_deref())?)
+                        );
+                    }
+                }
+                _ => bail!("use tny agent show, list, save, define, sync or extend"),
             }
         }
         Some("ask") | None if !io::stdin().is_terminal() || !args.words.is_empty() => {
@@ -160,22 +189,7 @@ async fn start(args: Args) -> Result<u8> {
             let mut session =
                 control::open_with(&cfg, args.resume.as_deref(), args.harness.as_deref())?;
             let json = args.json;
-            let notify: Notify = Arc::new(move |n| match n {
-                Notice::Confirm(command, tx) => {
-                    let mut input = String::new();
-                    if io::stdin().is_terminal() {
-                        eprint!("Run {}? [y/N] ", safe(&command));
-                        let _ = io::stdin().read_line(&mut input);
-                    }
-                    let _ = tx.send(matches!(input.trim(), "y" | "yes"));
-                }
-                Notice::Image(image) if !json && io::stdout().is_terminal() => {
-                    println!("{}", image.render(72, 20));
-                }
-                Notice::Info(s) => eprintln!("tny: {}", safe(&s)),
-                Notice::Stats(u) if !json => eprintln!(" {}", u.line()),
-                _ => {}
-            });
+            let notify = cli_notify(json);
             let report = agent::turn(
                 &cfg,
                 &mut session,
@@ -209,4 +223,23 @@ async fn start(args: Args) -> Result<u8> {
         _ => bail!("use tny --help"),
     }
     Ok(0)
+}
+
+fn cli_notify(json: bool) -> Notify {
+    Arc::new(move |n| match n {
+        Notice::Confirm(command, tx) => {
+            let mut input = String::new();
+            if io::stdin().is_terminal() {
+                eprint!("Run {}? [y/N] ", safe(&command));
+                let _ = io::stdin().read_line(&mut input);
+            }
+            let _ = tx.send(matches!(input.trim(), "y" | "yes"));
+        }
+        Notice::Image(image) if !json && io::stdout().is_terminal() => {
+            println!("{}", image.render(72, 20));
+        }
+        Notice::Info(s) => eprintln!("tny: {}", safe(&s)),
+        Notice::Stats(u) if !json => eprintln!(" {}", u.line()),
+        _ => {}
+    })
 }

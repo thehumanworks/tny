@@ -2,7 +2,7 @@ use anyhow::{Context, Result, ensure};
 use std::{
     fs::{self, File, OpenOptions},
     io::Write,
-    os::unix::fs::OpenOptionsExt,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::Path,
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -34,6 +34,11 @@ pub fn private(path: &Path) -> Result<File> {
 }
 
 pub fn publish(path: &Path, data: impl AsRef<[u8]>) -> Result<()> {
+    publish_mode(path, data, None)
+}
+
+/// Replace a workspace file atomically, including its permission bits.
+pub fn publish_mode(path: &Path, data: impl AsRef<[u8]>, mode: Option<u32>) -> Result<()> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let dir = path.parent().context("invalid state path")?;
     fs::create_dir_all(dir)?;
@@ -49,6 +54,9 @@ pub fn publish(path: &Path, data: impl AsRef<[u8]>) -> Result<()> {
         .open(&tmp)?;
     let result = (|| -> Result<()> {
         f.write_all(data.as_ref())?;
+        if let Some(mode) = mode {
+            f.set_permissions(fs::Permissions::from_mode(mode & 0o777))?;
+        }
         f.sync_all()?;
         fs::rename(&tmp, path)?;
         File::open(dir)?.sync_all()?;

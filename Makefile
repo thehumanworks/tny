@@ -131,6 +131,7 @@ test: debug
 	node tests/harness.mjs $(dir $(BIN))
 	node tests/signin.mjs $(dir $(BIN))
 	python3 tests/programmable.py $(BIN)
+	python3 -B tests/delegation.py $(BIN)
 	python3 -B tests/goals.py $(BIN)
 	python3 tests/kitty.py $(BIN)
 	python3 tests/workspace.py $(BIN)

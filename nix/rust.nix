@@ -1,9 +1,9 @@
-{ lib, stdenv, cacert, rustPlatform, cmake, makeWrapper, python3, openssh, sox, wl-clipboard, xclip, uiOnly ? false }:
+{ lib, stdenv, cacert, rustPlatform, cmake, makeWrapper, python3, git, openssh, sox, wl-clipboard, xclip, uiOnly ? false }:
 let
   pname = if uiOnly then "tny-ui" else "tny";
   flags = if uiOnly then [ "-p" "tny-ui" ] else [ "--workspace" ];
   manifest = builtins.fromTOML (builtins.readFile ../Cargo.toml);
-  tools = [ openssh ] ++ lib.optionals stdenv.hostPlatform.isLinux [ sox wl-clipboard xclip ];
+  tools = [ git openssh ] ++ lib.optionals stdenv.hostPlatform.isLinux [ sox wl-clipboard xclip ];
   tinyVersion = (builtins.fromJSON (builtins.readFile ../release.json)).version;
   uiVersion = (builtins.fromTOML (builtins.readFile ../crates/ui/Cargo.toml)).package.version;
   version = if uiOnly then uiVersion else tinyVersion;

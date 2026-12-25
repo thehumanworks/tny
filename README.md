@@ -17,6 +17,7 @@ Open a Kitty graphics terminal or Rex. Sign in with ChatGPT in the browser. Use 
 | Choose a model or reasoning effort | `/model`, `/effort` |
 | Insert a newline without sending | Ctrl-J |
 | Steer the agent while it works | Type and press Enter |
+| Read up to the latest streamed character | Page Up or scroll up, then Esc to return live |
 | Send a message after the current turn | `/queue` |
 | Run a task alongside the current one | `/spawn` then Ctrl-T to switch |
 | Delegate a persistent goal | `/goal TEXT` then `/goals start` |
@@ -65,7 +66,41 @@ tny agent list
 
 In Tiny, `/agent list` shows saved names. Use `/agent load reviewer` or `/agent load ./reviewer.lua` to change the current session and `/rollback` to undo the change. Use `/agents` or Ctrl-T to switch between running agents.
 
-Saving replaces the named Lua file in `~/.tny/agents/` and leaves messages, memory, permissions and credentials in place. Only save controllers you trust. Use `/agent save global` to set the default for new conversations across workspaces. To restore the built-in default, run `/agent reset` then `/agent save global`. An explicit `--agent` overrides the default. Resuming uses the session’s own copy, even if a saved agent changes.
+Saving replaces the named Lua file and leaves messages, memory, permissions and credentials in place. Only save controllers you trust. Use `/agent save global` to set the default for new conversations across workspaces. To restore the built-in default, run `/agent reset` then `/agent save global`. An explicit `--agent` overrides the default. Resuming uses the session’s own copy, even if a saved agent changes.
+
+Use `define` to give the built-in controller a role in plain language. You and Tiny can use these commands in a saved chat. In the TUI, replace `tny agent` with `/agent`.
+
+```sh
+tny agent define reviewer --global 'Review changes for regressions and cite the affected lines.'
+tny agent sync reviewer
+tny agent extend reviewer 'Check that the Rust and Lua interfaces agree.'
+tny agent show reviewer
+tny agent save release --project --agent ./release.lua
+```
+
+`save` and `define` default to `--global` in `~/.tny/agents/`. Choose `--project` to write to `.agents/definitions/` in the selected directory. For SSH projects Tiny stores the definition locally with that workspace’s state.
+
+Lookup prefers a project definition, then a synced copy, then the global definition. Use `global:reviewer` or `project:reviewer` to choose a scope. Run `sync` again to refresh the global copy. The project instructions set by `extend` survive a refresh. Saving or defining the same name with `--project` replaces the entire behavior locally and takes precedence over the synced copy.
+
+### Delegate a task
+
+Tiny handles simple tasks directly. For complex work it can create or reuse a specialist. Give the specialist a self-contained task and a completion check. A synchronous call works in the selected workspace and returns the answer. A background call returns a job ID immediately and runs independently of the caller.
+
+```sh
+tny delegate reviewer 'Check how the Lua controller handles failed commands.'
+tny delegate reviewer --background 'Add a regression test for a failed command and run it.'
+tny jobs list
+tny jobs show ID
+tny jobs diff ID
+tny jobs apply ID
+tny jobs revert ID
+```
+
+Background jobs require Git, a local workspace, saved state and auto permissions. Each attempt starts in a private Git snapshot of the current directory, including uncommitted files and excluding ignored files and Tiny state. Review the result and diff before applying. Tiny checks all affected regular files for conflicts and records both versions before replacing files individually. If interrupted, repeat `apply` to finish or `revert` to restore the originals. Run job commands from the same workspace.
+
+Use `tny jobs retry ID` after a failed or interrupted attempt. Tiny reuses the submitted task and controller with a fresh copy of the workspace. Workers run with your account’s permissions. Check for external effects first. Reverting only covers the job’s applied project files.
+
+### Providers and verification
 
 `OPENAI_API_KEY` takes precedence over ChatGPT. Realtime voice and Astra video uploads require an API key. Use `ANTHROPIC_API_KEY` or `OPENROUTER_API_KEY` for those providers. Compatible endpoints support `--wire-api responses` and `--wire-api chat`.
 

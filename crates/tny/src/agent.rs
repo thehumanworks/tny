@@ -222,6 +222,7 @@ impl Runner<'_> {
         let mut step = 0;
         let mut kind = "start";
         let mut outputs = Vec::new();
+        let mut last_batch = 0;
         let question = question(cfg, prompt.text)?;
         // A Lua controller can finish a turn entirely offline.
         let credentials = || prompt.auth.as_ref().map_err(|e| anyhow::anyhow!("{e:#}"));
@@ -232,7 +233,10 @@ impl Runner<'_> {
             text: question.clone(),
             media: prompt.media,
         })?;
-        let instructions = cfg.workspace().instructions().await?;
+        let instructions = match &cfg.job_instructions {
+            Some(inherited) => inherited.clone(),
+            None => cfg.workspace().instructions().await?,
+        };
         let place = cfg.workspace().label();
         let append = cfg.appends_instructions();
         let width = prompt
@@ -249,8 +253,9 @@ impl Runner<'_> {
         };
         let session = format!("Session {session}");
         let policy = format!(
-            "{}{}\nWorkspace: {place}\n{ui}\n{forms}\n{}",
+            "{}{}{}\nWorkspace: {place}\n{ui}\n{forms}\n{}",
             control::GUIDE,
+            crate::delegate::guide(cfg, self.session),
             crate::goals::guide(cfg, self.session),
             &instructions[..instructions.floor_char_boundary(32768)]
         );
@@ -269,6 +274,13 @@ impl Runner<'_> {
                     reply.text = answer.clone();
                     self.record(reply)?;
                     (self.notify)(Notice::Message(answer.clone()));
+                    if cfg.job_instructions.is_some()
+                        && let Some(failed) = self.tools[last_batch..]
+                            .iter()
+                            .find(|tool| tool["status"] != "success")
+                    {
+                        bail!("command failed: {}\n{}", failed["output"], answer);
+                    }
                     return Ok(answer);
                 }
                 Decision::Infer(extra) => {
@@ -361,6 +373,7 @@ impl Runner<'_> {
                     }
                     let calls = reply.calls.clone();
                     self.record(std::mem::take(&mut reply))?;
+                    last_batch = self.tools.len();
                     outputs = self.batch(&calls, &commands, parallel).await?;
                     kind = "results";
                 }
@@ -469,10 +482,10 @@ impl Runner<'_> {
                     Err(e) => Output::failure(e),
                 }
             } else if control::internal(cmd) {
-                invocation.control(|line| {
-                    self.context
-                        .execute(self.cfg, self.session, line, calls.len())
-                })
+                let line = invocation.control(str::to_owned);
+                self.context
+                    .execute(self.cfg, self.session, &line, calls.len(), self.notify)
+                    .await
             } else {
                 invocation.shell(&workspace).await
             };
