@@ -391,6 +391,29 @@ def test_service():
     print("ok  socket SDK, ownership, recurring goals and pinned routes")
 
 
+def test_routine_due():
+    with service(None) as (root, env):
+        routine = goals(root, env, "every", "28800", "review releases")
+        goal_id = routine["id"]
+        listing = goals(root, env, "list")
+        detail = goals(root, env, "show", goal_id)
+        path = next(root.glob(".tny/workspaces/*/goals-v1/ledger.json"))
+        board = json.loads(path.read_text())
+        for goal in (board["goals"][0], listing["goals"][0], detail):
+            goal.update(phase="sleeping", due=946746600)
+        path.write_text(json.dumps(board))
+        # Suppress the proactive notice so only the requested view can match.
+        (path.parents[1] / "goal-notices.json").write_text(json.dumps({goal_id: 0}))
+        expected = "2000-01-01 17:10:00 UTC (overdue)"
+        for args, raw in [(("list",), listing), (("show", goal_id), detail)]:
+            assert goals(root, env, *args) == raw
+            assert expected.encode() in cli(root, env, "goals", *args).stdout
+            with terminal(BIN, root, env) as t:
+                t.send("/goals " + " ".join(args) + "\r")
+                t.expect_all("sleeping", expected)
+    print("ok  sleeping routine due in CLI and TUI, raw timestamps in JSON")
+
+
 def test_previous_cycle():
     replies = iter(
         [
@@ -472,6 +495,7 @@ if __name__ == "__main__":
     test_interrupted_worker(cancel=True)
     test_effort()
     test_service()
+    test_routine_due()
     test_previous_cycle()
     test_tui()
     test_tui_reopen()

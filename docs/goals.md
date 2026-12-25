@@ -67,8 +67,12 @@ inspect and cancel, while submission and supervision require auto mode.
    request up to two rounds of repair, or pass. The reviewer can suggest
    a follow-up idea. Only an explicit goal authorizes pursuing that idea.
 4. A pass completes a one-time goal. A routine sleeps until its interval
-   (60 seconds to 365 days) after the pass. Missed intervals coalesce into one
-   cycle. The previous result is available to the next planner. A malformed
+   (60 seconds to 365 days) after the pass. The CLI and TUI list and show
+   commands display the next due time in UTC while the routine sleeps and
+   mark it overdue once that time passes. This is the earliest time a
+   supervisor can start the next cycle, not a guaranteed start time.
+   Missed intervals coalesce into one cycle. The previous result is available
+   to the next planner. A malformed
    response, execution error, exhausted repairs or uncertain interruption
    blocks the goal until someone provides guidance. Resume instructions
    accumulate in order through retries (16 KiB total). A successful routine
