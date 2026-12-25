@@ -27,13 +27,12 @@ use std::{
 use std::{io::Read, sync::Arc};
 use tny_ui::clean as safe;
 
-#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
-async fn main() -> std::process::ExitCode {
+fn main() -> std::process::ExitCode {
     // SAFETY: this initial umask applies to all future state and subprocesses.
     unsafe {
         libc::umask(0o077);
     }
-    match start(Args::parse()).await {
+    match start(Args::parse()) {
         Ok(code) => code.into(),
         Err(e) => {
             eprintln!("tny: {}", safe(&format!("{e:#}")));
@@ -41,6 +40,8 @@ async fn main() -> std::process::ExitCode {
         }
     }
 }
+
+#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn start(args: Args) -> Result<u8> {
     let home = PathBuf::from(env::var_os("HOME").ok_or_else(|| anyhow::anyhow!("HOME required"))?);
     let cfg = Config::new(&args, home)?;
