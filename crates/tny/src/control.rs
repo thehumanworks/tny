@@ -208,7 +208,7 @@ impl ContextState {
         match group {
             "delegate" | "jobs" => {
                 ensure!(!s.is_goal(), "goal workers cannot delegate");
-                delegate::command(cfg, &words[1..], notify).await
+                Ok(delegate::command(cfg, &words[1..], notify).await?.text)
             }
             "agent" | "harness" => match op {
                 "show" if words.len() == 4 => definitions::load(cfg, key),
