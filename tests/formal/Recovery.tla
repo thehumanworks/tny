@@ -5,6 +5,7 @@ VARIABLES phase, files, foreign, active, todo
 vars == <<phase, files, foreign, active, todo>>
 Paths == 1..2
 Directions == {"Apply", "Revert"}
+Source(d) == IF d = "Apply" THEN "old" ELSE "new"
 Target(d) == IF d = "Apply" THEN "new" ELSE "old"
 Intent(d) == IF d = "Apply" THEN "Applying" ELSE "Reverting"
 Stable(d) == IF d = "Apply" THEN "Applied" ELSE "Done"
@@ -47,6 +48,14 @@ Spec == Init /\ [][Next]_vars
 
 NoClobber == \A i \in foreign : files[i] = "other"
 Preflight == foreign # {} => \A d \in Directions : ~Allowed(d)
+\* Only recorded intent permits keeping a file already at the target.
+Fresh == \A d \in Directions :
+    LET initial == IF d = "Apply" THEN "Done" ELSE "Applied"
+    IN phase = initial =>
+        /\ Step(phase, d) = Intent(d)
+        /\ Step(phase, IF d = "Apply" THEN "Revert" ELSE "Apply") = "Reject"
+        /\ Plan(phase, d, Source(d)) = "Write"
+        /\ Plan(phase, d, Target(d)) = "Conflict"
 Complete == \A d \in Directions : phase = Stable(d) =>
                 \A i \in Paths \ foreign : files[i] = Target(d)
 Ordered == /\ phase \in {"Done", "Applied", "Applying", "Reverting"}

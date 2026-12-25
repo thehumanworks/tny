@@ -25,7 +25,7 @@ check Delegation None "CurrentOwner Tickets Final Recoverable" ""
 check Delegation Stale CurrentOwner witness
 check Delegation BusyRetry CurrentOwner witness
 check Delegation None NoRetrySuccess witness
-check Recovery None "NoClobber Preflight Complete Ordered Recoverable" ""
+check Recovery None "NoClobber Preflight Fresh Complete Ordered Recoverable" ""
 check Recovery NoPreflight Preflight witness
 check Recovery NoRecheck NoClobber witness
 check Recovery EarlyCommit Complete witness

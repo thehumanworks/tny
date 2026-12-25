@@ -125,7 +125,7 @@ new series, update that version, the workspace version and the lockfile together
 Automatic patch tags include a version-only commit so source builds match the
 downloads. Re-run the failed release job to resume an interrupted upload.
 
-## Checking the interactive UI
+## Verification
 
 `nix develop -c make quality` runs the terminal and MCP tests, reproducible input sequences and bounded TLA+ models using Rust-generated transitions. The models cover terminal dispatch, persistent goals, steering, live revisions, panels, screen layout and background jobs.
 
