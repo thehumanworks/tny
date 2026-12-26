@@ -55,6 +55,8 @@ def test_foreground_goals():
         assert all(t["status"] == "success" for t in report["tool_calls"])
         routine, once = goals(root, env, "list")["goals"]
         assert routine["every"] == 3600 and routine["text"] == "Report failed imports"
+        added = json.loads(report["tool_calls"][2]["output"].split("\n", 1)[1])
+        assert added == goals(root, env, "show", routine["id"])
         assert once["every"] is None and once["phase"] == "queued"
         assert once["id"] in report["tool_calls"][1]["output"]
         commands.append(f"tny goals show {once['id']}")
@@ -477,6 +479,38 @@ def test_cancel_warning():
     print("ok  cancellation warnings identify only the interrupted run")
 
 
+def test_queued_intervals():
+    text = "Report failed imports"
+    for seconds in (None, 3600, 61):
+        add = ("every", str(seconds), text) if seconds else ("add", text)
+        with service(None) as (root, env):
+            queued = cli(root, env, "goals", *add)
+            assert b"tny goals serve" in queued.stderr
+            listing = goals(root, env, "list")
+            goal_id = listing["goals"][0]["id"]
+            detail = goals(root, env, "show", goal_id)
+            assert detail["every"] == seconds and detail["text"] == text
+            outputs = [queued.stdout.decode()]
+            for args in [("list",), ("show", goal_id)]:
+                outputs.append(cli(root, env, "goals", *args).stdout.decode())
+                with terminal(BIN, root, env) as t:
+                    t.send("/goals " + " ".join(args) + "\r")
+                    outputs.append(t.expect_all(goal_id, "queued", text))
+            assert goals(root, env, "list") == listing
+            assert goals(root, env, "show", goal_id) == detail
+            with terminal(BIN, root, env) as t:
+                t.send("/goals " + " ".join(add) + "\r")
+                outputs.append(t.expect_all("queued", text, "/goals start"))
+            for output in outputs:
+                assert "queued" in output and "  due  " not in output
+                if seconds:
+                    interval = f"repeat  {seconds} seconds after each pass"
+                    assert output.count(interval) == 1
+                else:
+                    assert "repeat" not in output
+    print("ok  CLI and TUI confirm stored intervals before supervision")
+
+
 def test_routine_due():
     with service(None) as (root, env):
         routine = goals(root, env, "every", "28800", "review releases")
@@ -491,12 +525,15 @@ def test_routine_due():
         # Suppress the proactive notice so only the requested view can match.
         (path.parents[1] / "goal-notices.json").write_text(json.dumps({goal_id: 0}))
         expected = "2000-01-01 17:10:00 UTC (overdue)"
+        interval = "28800 seconds after each pass"
         for args, raw in [(("list",), listing), (("show", goal_id), detail)]:
             assert goals(root, env, *args) == raw
-            assert expected.encode() in cli(root, env, "goals", *args).stdout
+            output = cli(root, env, "goals", *args).stdout.decode()
+            assert output.count(expected) == output.count(interval) == 1
             with terminal(BIN, root, env) as t:
                 t.send("/goals " + " ".join(args) + "\r")
-                t.expect_all("sleeping", expected)
+                screen = t.expect_all("sleeping", expected, interval)
+                assert screen.count(expected) == screen.count(interval) == 1
     print("ok  sleeping routine due in CLI and TUI, raw timestamps in JSON")
 
 
@@ -575,6 +612,7 @@ if __name__ == "__main__":
     if "--ssh" in sys.argv:
         test_unknown_remote()
         sys.exit(0)
+    test_queued_intervals()
     test_foreground_goals()
     test_goal_steps()
     test_delegation()
