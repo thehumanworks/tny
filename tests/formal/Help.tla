@@ -42,6 +42,8 @@ Scope == path # <<>> /\ Showing =>
        /\ ("--background" \in flags <=> group = "delegate")
        /\ ("--pcm" \in flags <=> group = "voice")
        /\ ("--ui" \in flags <=> group = "ask")
+       /\ ("--continue" \in flags <=> "--resume" \in flags)
+       /\ (group \in {"ask", "voice"} => "--resume" \in flags)
        /\ ("--project" \in flags <=> group \in {"agent", "harness"}
                                /\ (Len(path) = 1 \/ path[2] \in {"save", "define"}))
        /\ (group \in {"ask", "voice", "delegate"} \/ path \in {<<"goals","run">>, <<"goals","serve">>}

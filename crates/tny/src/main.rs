@@ -44,7 +44,10 @@ fn main() -> std::process::ExitCode {
 }
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
-async fn start(args: Args) -> Result<u8> {
+async fn start(mut args: Args) -> Result<u8> {
+    if args.continue_session {
+        args.resume = Some("last".into());
+    }
     if args.ui {
         ensure!(
             args.words == ["ask"] && !io::stdin().is_terminal(),

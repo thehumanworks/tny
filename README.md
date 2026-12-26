@@ -11,6 +11,8 @@ Open a Kitty graphics terminal or Rex. Sign in with ChatGPT in the browser. Use 
 
 Run `tny --help` to list commands. Add `--help` or `-h` at any level to see the arguments and applicable flags. For example, `tny goals --help` lists actions and `tny goals every --help` explains the interval and goal text. Use `tny ask -- --help` to send the literal prompt `--help`.
 
+Run `tny --continue` (or `tny -c`) to resume the foreground conversation with the most recent user message in this workspace. Like `tny --resume last`, it fails if there is no saved conversation or the latest one is in use. Use `tny --resume ID` to choose a specific session.
+
 **Commands run with your permissions on the selected host.** Use a trusted workspace. Add `--permission-mode ask` to review each agent call. Ephemeral runs can still change files.
 
 | Action | Shortcut |

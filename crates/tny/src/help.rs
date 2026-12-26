@@ -23,8 +23,8 @@ const TURN: &[&str] = &[
     "context_window",
     "permission_mode",
 ];
-const SESSION: &[&str] = &["resume", "agent", "ephemeral", "attach"];
-const SOURCE: &[&str] = &["resume", "agent"];
+const SESSION: &[&str] = &["continue_session", "resume", "agent", "ephemeral", "attach"];
+const SOURCE: &[&str] = &["continue_session", "resume", "agent"];
 const SCOPE: &[&str] = &["project", "global"];
 
 // Keep even hidden options parseable at every level, so an option value
@@ -98,7 +98,7 @@ fn agents(name: &'static str) -> ClapCommand {
         .arg(arg!([NAME] "Agent name")),
         page(
             "save",
-            "Save a controller from --resume ID or --agent NAME|FILE",
+            "Save a controller from --continue, --resume ID or --agent NAME|FILE",
             &[WORKSPACE, SOURCE, SCOPE],
         )
         .arg(arg!(<NAME> "Use global to set the default for new sessions")),
