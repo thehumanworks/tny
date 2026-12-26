@@ -9,6 +9,8 @@ nix run .
 
 Open a Kitty graphics terminal or Rex. Sign in with ChatGPT in the browser. Use `tny login --device` over SSH. Tiny 1.0 starts with fresh accounts and sessions. Your earlier data stays in place.
 
+Run `tny --help` to list commands. Add `--help` or `-h` at any level to see the arguments and applicable flags. For example, `tny goals --help` lists actions and `tny goals every --help` explains the interval and goal text. Use `tny ask -- --help` to send the literal prompt `--help`.
+
 **Commands run with your permissions on the selected host.** Use a trusted workspace. Add `--permission-mode ask` to review each agent call. Ephemeral runs can still change files.
 
 | Action | Shortcut |

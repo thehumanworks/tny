@@ -25,6 +25,7 @@ integration test probes the lock during the worker's actual Git command.
 
 | Target | Features and constraints |
 | --- | --- |
+| `verify-help` | [CLI help](Help.tla) follows arguments to the requested command, checks usage, visible children and representative flags, and distinguishes help from literal text after `--`. [Probes](help.py) run both help spellings on every CLI path without HOME so reaching startup is observable. |
 | `verify-dispatch` | [Journal](Dispatch.tla) checks single-use dispatch and recovery of uncertain outcomes. [Goals](Goals.tla) checks work before review, terminal phases and the pause after a lost command. |
 | `verify-steer` | [Turn input](Steer.tla) checks steering, queued input, cancellation, ordering and delivery under fairness assumptions. |
 | `verify-panel` | [Panel](Panel.tla) checks drag capture and one submission. [Live](Live.tla) checks focus and selections across streaming revisions. |
