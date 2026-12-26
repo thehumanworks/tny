@@ -147,6 +147,9 @@ def test_delegation():
             json.loads(cli(root, env, "session", "last").stdout)["session_id"]
             == foreground["session_id"]
         )
+        replies.append("foreground again")
+        continued = ask(root, env, "--continue", "back to normal")
+        assert continued["session_id"] == foreground["session_id"]
         memory = goals(root, env, "memory")
         assert not memory["saved"]
         candidate = memory["pending"][0]["id"]

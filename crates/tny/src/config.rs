@@ -58,6 +58,9 @@ pub struct Args {
     /// Choose the working directory on the SSH host
     #[arg(long)]
     pub remote_cwd: Option<String>,
+    /// Resume the latest foreground session in this workspace (same as --resume last)
+    #[arg(short = 'c', long = "continue", conflicts_with_all = ["resume", "agent"])]
+    pub continue_session: bool,
     /// Continue a saved session by ID
     #[arg(long)]
     pub resume: Option<String>,

@@ -58,7 +58,11 @@ pub fn open_with(cfg: &Config, resume: Option<&str>, file: Option<&Path>) -> Res
         sessions(cfg)?
             .into_iter()
             .find(|s| (name == "last" && s.goal.is_none()) || name == s.id)
-            .context("unknown session for this workspace")?
+            .context(if name == "last" {
+                "no saved foreground session in this workspace"
+            } else {
+                "unknown session for this workspace"
+            })?
             .id
     } else {
         journal::id()?

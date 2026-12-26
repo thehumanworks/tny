@@ -9,6 +9,8 @@ nix run .
 
 Open a Kitty graphics terminal or Rex. Sign in with ChatGPT in the browser. Use `tny login --device` over SSH. Tiny 1.0 starts with fresh accounts and sessions. Your earlier data stays in place.
 
+Run `tny --continue` (or `tny -c`) to resume the foreground conversation with the most recent user message in this workspace. Like `tny --resume last`, it fails if there is no saved conversation or the latest one is in use. Use `tny --resume ID` to choose a specific session.
+
 **Commands run with your permissions on the selected host.** Use a trusted workspace. Add `--permission-mode ask` to review each agent call. Ephemeral runs can still change files.
 
 | Action | Shortcut |

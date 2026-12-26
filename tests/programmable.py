@@ -150,6 +150,33 @@ def call(h, command, tag="terminal_1"):
     )
 
 
+def test_continue():
+    with service(lambda h: answer(h, "ok")) as (root, env):
+        for flag in ("--continue", "-c"):
+            empty = cli(root, env, "ask", flag, "hello", status=1)
+            assert b"no saved foreground session" in empty.stderr
+            cli(root, env, flag, "--resume", "last", status=2)
+            cli(root, env, flag, "--agent", "reviewer", status=2)
+        first = ask(root, env, "first")["session_id"]
+        second = ask(root, env, "second")["session_id"]
+        assert first != second
+        assert ask(root, env, "-c", "latest")["session_id"] == second
+        ephemeral = cli(root, env, "ask", "-c", "--ephemeral", "more", status=1)
+        assert b"cannot resume in ephemeral mode" in ephemeral.stderr
+        ui = cli(root, env, "ask", "--ui", "--continue", data=b"more", status=1)
+        assert b"explicit session ID" in ui.stderr
+        assert ask(root, env, "--resume", first, "again")["session_id"] == first
+        other = root / "other"
+        other.mkdir()
+        ask(other, env, "another workspace")
+        for flag in ("--continue", "-c"):
+            assert ask(root, env, flag, "more")["session_id"] == first
+        with terminal(BIN, root, env, "-c"):
+            busy = cli(root, env, "ask", "--continue", "more", status=1)
+            assert b"session busy" in busy.stderr
+    print("ok  continue most recently used foreground session")
+
+
 def test_controller():
     code = """
 return function(e)
@@ -946,6 +973,7 @@ if __name__ == "__main__":
     test_voice_disconnect()
     if "--valgrind" in sys.argv:
         sys.exit(0)
+    test_continue()
     test_definitions()
     test_chat_usage()
     test_catalog()
