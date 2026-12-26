@@ -55,6 +55,10 @@ inspect and cancel, while submission and supervision require auto mode.
 
 ## How a goal runs
 
+Goal stages have no step limit by default. To set a limit, start the supervisor
+with `tny goals serve --max-steps 20` or `tny goals run --max-steps 20`.
+Each planner, worker and reviewer turn gets its own allowance.
+
 1. A planner returns one to six ordered assignments. Each has an optional
    `deep` flag for harder reasoning.
 2. Each assignment gets a new saved session. Workers share the workspace,

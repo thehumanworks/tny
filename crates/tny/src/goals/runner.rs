@@ -31,9 +31,6 @@ fn configure(base: &Config, job: &Job<'_>) -> Config {
         .effort
         .filter(|s| s != "default");
     cfg.goal_worker = true;
-    if cfg.max_steps == 0 {
-        cfg.max_steps = 16;
-    }
     cfg
 }
 
