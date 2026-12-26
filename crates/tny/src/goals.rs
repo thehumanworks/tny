@@ -157,13 +157,21 @@ fn cancellation_warning(goal: &Value) -> Option<String> {
 }
 
 pub fn display(cfg: &Config, ledger: &Ledger, result: &Value, detail: bool) -> Result<String> {
+    display_result(result, detail, |id| recovery_notice(cfg, ledger, id))
+}
+
+fn display_result(
+    result: &Value,
+    detail: bool,
+    recovery: impl FnOnce(&str) -> String,
+) -> Result<String> {
     if let Some(list) = result["goals"].as_array() {
         if list.is_empty() {
             return Ok("No goals in this workspace".into());
         }
         let mut lines = list.iter().map(summary).collect::<Vec<_>>();
         if let Some(id) = result["reconcile"].as_str() {
-            lines.insert(0, recovery_notice(cfg, ledger, id));
+            lines.insert(0, recovery(id));
         }
         return Ok(lines.join("\n"));
     }
@@ -187,9 +195,19 @@ pub fn display(cfg: &Config, ledger: &Ledger, result: &Value, detail: bool) -> R
             for (i, run) in runs.iter().enumerate() {
                 let stage = run["stage"].as_str().unwrap_or_default();
                 let id = run["session"].as_str().unwrap_or_default();
-                let model = run["metrics"]["model"].as_str().unwrap_or_default();
-                let effort = run["metrics"]["effort"].as_str().unwrap_or_default();
-                output.push_str(&format!("\n  {stage:<10} {id}  {model} {effort}"));
+                let metrics = &run["metrics"];
+                let model = metrics["model"].as_str().unwrap_or_default();
+                let effort = metrics["effort"].as_str().unwrap_or_default();
+                let count = |key: &str| {
+                    metrics[key]
+                        .as_u64()
+                        .map_or_else(|| "unknown".into(), |n| n.to_string())
+                };
+                output.push_str(&format!(
+                    "\n  {stage:<10} {id}  {model} {effort}  requests: {}  tokens: {}",
+                    count("requests"),
+                    count("tokens")
+                ));
                 if stage == "working"
                     && (warning.is_none() || i + 1 != runs.len())
                     && let Some(text) = run["report"].as_str()
@@ -332,8 +350,60 @@ pub async fn cli(cfg: Config, args: &Args) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::summary_at;
+    use super::{CANCELLED_DURING_EXECUTION, display_result, summary_at};
     use serde_json::json;
+
+    #[test]
+    fn only_details_show_usage_for_each_retained_run() {
+        let goal = json!({
+            "id":"g", "phase":"done", "text":"greet", "repairs":1,
+            "runs":[
+                {"stage":"planning", "session":"p", "metrics":{"model":"m","effort":"high","requests":1,"tokens":123}},
+                {"stage":"working", "session":"w", "metrics":{"requests":2,"tokens":456}},
+                {"stage":"working", "session":"w2", "metrics":{"requests":0,"tokens":0}},
+                {"stage":"verifying", "session":"v", "metrics":{"requests":3,"tokens":null}},
+                {"stage":"working", "session":"fix", "report":"fixed", "metrics":{"requests":4,"tokens":789}},
+                {"stage":"verifying", "session":"v2", "metrics":{"requests":5,"tokens":987}}
+            ]
+        });
+        let show = display_result(&goal, true, |_| unreachable!()).unwrap();
+        let lines = show
+            .lines()
+            .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            lines,
+            [
+                "g done greet",
+                "planning p m high requests: 1 tokens: 123",
+                "working w requests: 2 tokens: 456",
+                "working w2 requests: 0 tokens: 0",
+                "verifying v requests: 3 tokens: unknown",
+                "working fix requests: 4 tokens: 789",
+                "fixed",
+                "verifying v2 requests: 5 tokens: 987",
+            ]
+        );
+        for result in [&goal, &json!({"goals":[goal]})] {
+            assert_eq!(
+                display_result(result, false, |_| unreachable!()).unwrap(),
+                "g  done  greet"
+            );
+        }
+    }
+
+    #[test]
+    fn cancelled_run_keeps_warning_and_shows_unknown_usage() {
+        let goal = json!({
+            "phase":"cancelled", "update":CANCELLED_DURING_EXECUTION,
+            "runs":[{"stage":"working", "session":"s", "finished":1,
+                "report":CANCELLED_DURING_EXECUTION, "metrics":null}]
+        });
+        let show = display_result(&goal, true, |_| unreachable!()).unwrap();
+        assert!(show.contains(&format!("Warning: {CANCELLED_DURING_EXECUTION} Session: s")));
+        assert_eq!(show.matches(CANCELLED_DURING_EXECUTION).count(), 1);
+        assert!(show.ends_with("requests: unknown  tokens: unknown"));
+    }
 
     #[test]
     fn sleeping_routine_is_overdue_only_after_its_stored_due_time() {
