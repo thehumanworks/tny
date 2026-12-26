@@ -276,6 +276,18 @@ fn jobs(cfg: &Config, args: &[&str]) -> Result<Output> {
     match *action {
         "retry" => {
             unattended(cfg)?;
+            if job.state.partial() {
+                let operation = if job.state == State::Applying {
+                    "applying"
+                } else {
+                    "reverting"
+                };
+                bail!(
+                    "job {id} stopped while {operation} changes. Inspect with tny jobs show {id} \
+                     and tny jobs diff {id}. Use tny jobs apply {id} to finish applying changes \
+                     or tny jobs revert {id} to restore the originals."
+                );
+            }
             // Owning the lock proves a running attempt lost its worker.
             ensure!(
                 matches!(job.state, State::Failed | State::Queued | State::Running),

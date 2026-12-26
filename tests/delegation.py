@@ -68,7 +68,8 @@ def test_delegation():
                 json.loads(cli(root, env, "jobs", "list").stdout)[0]["state"]
                 == "running"
             )
-            cli(root, env, "jobs", "retry", job, status=1)
+            busy = cli(root, env, "jobs", "retry", job, status=1)
+            assert b"job busy" in busy.stderr
         finally:
             release.set()
         done = wait(root, env, job)
@@ -180,7 +181,8 @@ os.execv(os.environ["REAL_GIT"], sys.argv)
         assert done["state"] == "done" and done["attempt"] == 2, done
         assert b"+changed" in cli(project, env, "jobs", "diff", job).stdout
         assert target.read_text() == "uncommitted work\n" and not new.exists()
-        cli(project, env, "jobs", "retry", job, status=1)
+        refused = cli(project, env, "jobs", "retry", job, status=1)
+        assert b"job already succeeded" in refused.stderr
         target.write_text("concurrent change\n")
         cli(project, env, "jobs", "apply", job, status=1)
         assert target.read_text() == "concurrent change\n" and not new.exists()
@@ -188,19 +190,37 @@ os.execv(os.environ["REAL_GIT"], sys.argv)
         cli(project, env, "jobs", "apply", job)
         assert target.read_text() == "changed\n" and new.read_text() == "new\n"
         assert target.stat().st_mode & 0o777 == 0o600
+        refused = cli(project, env, "jobs", "retry", job, status=1)
+        assert b"job already succeeded" in refused.stderr
         cli(project, env, "jobs", "revert", job)
         assert target.read_text() == "uncommitted work\n" and not new.exists()
 
         # Replay the durable state left by an interruption after one rename.
         record = next((root / ".tny").glob(f"workspaces/*/jobs/{job}/job.json"))
         data = json.loads(record.read_text())
-        data["state"] = "applying"
-        record.write_text(json.dumps(data))
         new.write_text("new\n")
         new.chmod(0o600)
+
+        def refused_retry(state):
+            saved = json.dumps({**data, "state": state})
+            record.write_text(saved)
+            refused = cli(project, env, "jobs", "retry", job, status=1)
+            message = refused.stderr.decode()
+            assert not refused.stdout and "already succeeded" not in message
+            assert f"job {job} stopped while {state}" in message
+            assert f"tny jobs show {job}" in message
+            assert f"tny jobs diff {job}" in message
+            assert f"tny jobs apply {job} to finish applying" in message
+            assert f"tny jobs revert {job} to restore" in message
+            assert record.read_text() == saved
+            assert target.read_text() == "uncommitted work\n"
+            assert new.read_text() == "new\n"
+
+        refused_retry("reverting")
+        refused_retry("applying")
         cli(project, env, "jobs", "revert", job)
         assert target.read_text() == "uncommitted work\n" and not new.exists()
-        record.write_text(json.dumps(data))
+        record.write_text(json.dumps({**data, "state": "applying"}))
         new.write_text("new\n")
         new.chmod(0o600)
         cli(project, env, "jobs", "apply", job)
