@@ -71,6 +71,37 @@ def test_foreground_goals():
     print("ok  foreground goals use the workspace ledger and session permissions")
 
 
+def test_goal_steps():
+    requests = 0
+
+    def fixture(h):
+        nonlocal requests
+        h.body()
+        requests += 1
+        if requests == 1:
+            answer(h, '{"steps":[{"task":"inspect"}]}')
+        elif requests <= 17:
+            call(h, "tny agent show", f"call_{requests}")
+        elif requests == 18:
+            answer(h, '{"status":"complete","report":"inspected"}')
+        else:
+            answer(h, '{"verdict":"pass","evidence":"verified"}')
+
+    with service(fixture) as (root, env):
+        goal = goals(root, env, "add", "long worker")
+        cli(root, env, "goals", "run")
+        assert goals(root, env, "show", goal["id"])["phase"] == "done"
+        assert requests == 19
+
+        requests = 0
+        goal = goals(root, env, "add", "limited worker")
+        cli(root, env, "goals", "run", "--max-steps", "2")
+        result = goals(root, env, "show", goal["id"])
+        assert result["phase"] == "blocked" and "step limit reached" in result["update"]
+        assert requests == 3
+    print("ok  goal workers can exceed 16 requests and inherit the supervisor limit")
+
+
 def test_delegation():
     requests = []
     replies = [
@@ -545,6 +576,7 @@ if __name__ == "__main__":
         test_unknown_remote()
         sys.exit(0)
     test_foreground_goals()
+    test_goal_steps()
     test_delegation()
     test_interrupted_worker()
     test_interrupted_worker(cancel=True)

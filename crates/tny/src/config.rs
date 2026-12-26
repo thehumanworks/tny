@@ -75,7 +75,7 @@ pub struct Args {
     /// Stream native UI JSON lines for a literal piped prompt. Commands are denied.
     #[arg(long, conflicts_with_all = ["json", "attach"])]
     pub ui: bool,
-    /// Limit model and controller steps. Zero leaves the loop open.
+    /// Limit steps per turn (model requests or independent Lua batches). Zero means unlimited.
     #[arg(long, default_value_t = 0)]
     pub max_steps: usize,
     /// Let goal planners see up to six recent foreground session titles

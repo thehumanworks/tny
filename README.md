@@ -55,6 +55,8 @@ tny --provider anthropic ask 'Review this change'
 tny --provider local --base-url http://localhost:8000/v1 --model my-model
 ```
 
+Turns have no step limit by default. Use `tny ask --max-steps 20 'Run the tests'` to cap a turn at 20 steps. Each model request counts as one step, including any commands it requests. A command batch started independently by a Lua controller also counts as one step. `--max-steps 0` means unlimited.
+
 Use the arrow keys or Page Up and Page Down to read long sections. Esc returns to the composer. Reasoning appears when the provider returns a readable summary. Copy uses the local clipboard or sends OSC 52 to the terminal over SSH. The receiving terminal must allow clipboard writes.
 
 ### Save and reuse an agent

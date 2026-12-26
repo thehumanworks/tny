@@ -263,6 +263,27 @@ end"""
     )
 
 
+def test_controller_steps():
+    with service(lambda h: answer(h, "unexpected request")) as (root, env):
+        agent = root / "steps.lua"
+        agent.write_text("""
+return function(e)
+  if #e.commands > 0 then return {run=e.commands} end
+  if e.step < 1025 then return {run={"tny context read 0"}} end
+  return {answer="done"}
+end""")
+        args = ["--ephemeral", "--agent", agent, "count"]
+        for flags in ([], ["--max-steps", "0"], ["--max-steps", "1025"]):
+            report = ask(root, env, *flags, *args)
+            assert report["output"] == "done" and report["usage"]["requests"] == 0
+            assert len(report["tool_calls"]) == 1025
+        stopped = cli(root, env, "ask", "--json", "--max-steps", "2", *args, status=1)
+        report = json.loads(stopped.stdout)
+        assert report["error"] == "step limit reached"
+        assert len(report["tool_calls"]) == 2
+    print("ok  Lua batches beyond 1024 and explicit step limits")
+
+
 def test_definitions():
     def fixture(h):
         req = h.body()
@@ -974,6 +995,7 @@ if __name__ == "__main__":
     if "--valgrind" in sys.argv:
         sys.exit(0)
     test_continue()
+    test_controller_steps()
     test_definitions()
     test_chat_usage()
     test_catalog()
