@@ -73,9 +73,10 @@ Each planner, worker and reviewer turn gets its own allowance.
    request up to two rounds of repair, or pass. The reviewer can suggest
    a follow-up idea. Only an explicit goal authorizes pursuing that idea.
 4. A pass completes a one-time goal. A routine sleeps until its interval
-   (60 seconds to 365 days) after the pass. The CLI and TUI list and show
-   commands display the next due time in UTC while the routine sleeps and
-   mark it overdue once that time passes. This is the earliest time a
+   (60 seconds to 365 days) after the pass. In the CLI and TUI, the queue
+   confirmation, list and show display this delay in seconds for open routines.
+   While a routine sleeps, list and show also display its next due time in
+   UTC and mark it overdue once that time passes. This is the earliest time a
    supervisor can start the next cycle, not a guaranteed start time.
    Missed intervals coalesce into one cycle. The previous result is available
    to the next planner. A malformed

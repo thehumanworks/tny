@@ -137,6 +137,16 @@ fn summary_at(goal: &Value, now: i64) -> String {
     line
 }
 
+fn requested_summary(goal: &Value) -> String {
+    let mut line = summary(goal);
+    if !matches!(goal["phase"].as_str(), Some("done" | "cancelled"))
+        && let Some(seconds) = goal["every"].as_u64()
+    {
+        line.push_str(&format!("\n  repeat  {seconds} seconds after each pass"));
+    }
+    line
+}
+
 fn cancellation_warning(goal: &Value) -> Option<String> {
     let run = goal["runs"].as_array()?.last()?;
     if goal["phase"] != "cancelled"
@@ -169,14 +179,14 @@ fn display_result(
         if list.is_empty() {
             return Ok("No goals in this workspace".into());
         }
-        let mut lines = list.iter().map(summary).collect::<Vec<_>>();
+        let mut lines = list.iter().map(requested_summary).collect::<Vec<_>>();
         if let Some(id) = result["reconcile"].as_str() {
             lines.insert(0, recovery(id));
         }
         return Ok(lines.join("\n"));
     }
     if result["phase"].is_string() {
-        let mut output = summary(result);
+        let mut output = requested_summary(result);
         let warning = cancellation_warning(result);
         if let Some(message) = &warning {
             output.push_str(&format!("\n  {message}"));
@@ -350,7 +360,7 @@ pub async fn cli(cfg: Config, args: &Args) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{CANCELLED_DURING_EXECUTION, display_result, summary_at};
+    use super::{CANCELLED_DURING_EXECUTION, display_result, summary, summary_at};
     use serde_json::json;
 
     #[test]
@@ -403,6 +413,25 @@ mod tests {
         assert!(show.contains(&format!("Warning: {CANCELLED_DURING_EXECUTION} Session: s")));
         assert_eq!(show.matches(CANCELLED_DURING_EXECUTION).count(), 1);
         assert!(show.ends_with("requests: unknown  tokens: unknown"));
+    }
+
+    #[test]
+    fn only_requested_views_of_open_routines_show_the_delay() {
+        for phase in ["working", "blocked", "sleeping", "done", "cancelled"] {
+            let goal = json!({"id":"g", "text":"check", "phase":phase, "every":61, "due":100});
+            let notice = summary(&goal);
+            assert!(!notice.contains("repeat"));
+            let expected = if matches!(phase, "done" | "cancelled") {
+                notice
+            } else {
+                format!("{notice}\n  repeat  61 seconds after each pass")
+            };
+            for (result, detail) in [(&goal, true), (&json!({"goals":[goal]}), false)] {
+                let output = display_result(result, detail, |_| unreachable!()).unwrap();
+                assert_eq!(output, expected);
+                assert_eq!(output.contains("due"), phase == "sleeping");
+            }
+        }
     }
 
     #[test]
