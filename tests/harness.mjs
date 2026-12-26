@@ -421,6 +421,10 @@ async function test() {
     const defaultModel = 'gpt-6.3-astra'
     const { stdout: help } = await run(binary, ['--help'], opts)
     assert.ok(help.includes(defaultModel))
+    const { stdout: every } = await run(binary, ['goals', '--model', 'show', 'every', '--help'], opts)
+    assert.match(every, /Usage: tny goals every \[OPTIONS\] <SECONDS> <TEXT>/)
+    assert.ok(every.includes('--model') && every.includes('--json'))
+    assert.ok(!every.includes('--device'))
     await ask([], ['--ephemeral'])
     assert.equal(requests[0].model, defaultModel)
     await ask([], ['--ephemeral', '--model', 'gpt-6.2-sol'])

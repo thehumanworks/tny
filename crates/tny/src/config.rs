@@ -16,8 +16,7 @@ use tny_kernel::store;
     name = "tny",
     args_override_self = true,
     version,
-    about = "Tiny · a programmable terminal agent",
-    after_help = "tny login [NAME] [--new|--device|--no-browser]\ntny ask [--json] [PROMPT]\ntny ask --ui [--resume ID] < PROMPT_FILE\ntny goals add TEXT | every SECONDS TEXT | list | show ID | cancel ID | resume ID GUIDANCE\ntny goals serve [SOCKET] | run | api | memory | keep ID | forget ID | eval\ntny voice [--pcm] [--attach FILE]\ntny status | logout [--forget] | sessions | session ID | models\ntny agent show [NAME] | list | save NAME [--project|--global] [--resume ID | --agent NAME|FILE]\ntny agent define NAME TEXT [--project|--global] | sync NAME | extend NAME TEXT\nUse global as NAME to set the default for new sessions.\ntny delegate NAME [--background] TEXT\ntny jobs list | show ID | retry ID | diff ID | apply ID | revert ID\ntny rex [install]    Print the Rex extension or add it to init.lua\n\nIn Tiny   @ files   $ skills   / commands   ctrl-t agents   ctrl-r voice   ctrl-f fullscreen"
+    about = "Tiny · a programmable terminal agent"
 )]
 pub struct Args {
     /// openai, anthropic or a compatible provider

@@ -6,6 +6,7 @@ mod control;
 mod definitions;
 mod delegate;
 mod goals;
+mod help;
 mod host;
 use tny_ui::input;
 mod media;
@@ -17,7 +18,6 @@ mod voice;
 
 use agent::{Notice, Notify, Prompt};
 use anyhow::{Context, Result, bail, ensure};
-use clap::Parser;
 use config::{Args, Config};
 use input::Input;
 use serde_json::json;
@@ -34,7 +34,7 @@ fn main() -> std::process::ExitCode {
     unsafe {
         libc::umask(0o077);
     }
-    match start(Args::parse()) {
+    match start(help::parse()) {
         Ok(code) => code.into(),
         Err(e) => {
             eprintln!("tny: {}", safe(&format!("{e:#}")));
