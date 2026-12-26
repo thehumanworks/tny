@@ -13,6 +13,8 @@ use tny_kernel::{
     store,
 };
 
+#[cfg(test)]
+mod model;
 mod patch;
 
 pub fn guide(cfg: &Config, session: &Session) -> &'static str {
@@ -152,6 +154,12 @@ enum State {
     Reverting,
 }
 
+impl State {
+    fn partial(&self) -> bool {
+        matches!(self, Self::Applying | Self::Reverting)
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct Job {
     id: String,
@@ -219,6 +227,23 @@ impl Job {
     }
 }
 
+/// Another job's edit that stopped partway and can still be finished or undone.
+/// Changing its files now could make both impossible. A job that already
+/// conflicts holds nothing back, so reverting another one can release it.
+fn unfinished(cfg: &Config, root: &Path, id: &str) -> Result<Option<String>> {
+    for entry in fs::read_dir(root)? {
+        let dir = entry?.path();
+        if dir.ends_with(id) || !dir.join("job.json").is_file() {
+            continue;
+        }
+        let job = Job::read(&dir)?;
+        if job.state.partial() && patch::resolvable(cfg, &dir) {
+            return Ok(Some(job.id));
+        }
+    }
+    Ok(None)
+}
+
 fn jobs(cfg: &Config, args: &[&str]) -> Result<Output> {
     ensure!(!cfg.ephemeral, "jobs disabled in ephemeral mode");
     let root = control::workspace_dir(cfg).join("jobs");
@@ -263,11 +288,16 @@ fn jobs(cfg: &Config, args: &[&str]) -> Result<Output> {
         "apply" | "revert" if job.changes => {
             let _writer = lock(&root)?;
             let reverse = *action == "revert";
-            let interrupted = matches!(job.state, State::Applying | State::Reverting);
+            let interrupted = job.state.partial();
             ensure!(
                 interrupted || reverse == (job.state == State::Applied),
                 "job already in requested state"
             );
+            if !interrupted && let Some(other) = unfinished(cfg, &root, &job.id)? {
+                bail!(
+                    "job {other} stopped partway, run tny jobs apply {other} or tny jobs revert {other} first"
+                );
+            }
             patch::apply(cfg, &dir, reverse, interrupted, || {
                 job.state = if reverse {
                     State::Reverting

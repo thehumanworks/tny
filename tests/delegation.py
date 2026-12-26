@@ -212,6 +212,64 @@ os.execv(os.environ["REAL_GIT"], sys.argv)
     )
 
 
+def test_overlapping_jobs():
+    with service(None) as (root, env):
+        project = root / "project"
+        project.mkdir()
+        target = project / "file"
+        target.write_text("original\n")
+        new = project / "added"
+
+        def edit(name, script):
+            source = root / f"{name}.lua"
+            source.write_text(f"""return function(e)
+  if #e.commands > 0 then return {{run=e.commands}} end
+  if e.kind == "start" then return {{run={{"{script}"}}}} end
+  return {{answer="ok"}}
+end""")
+            cli(project, env, "agent", "save", name, "--agent", source, "--project")
+            result = cli(project, env, "delegate", name, "--background", "edit")
+            job = json.loads(result.stdout)["id"]
+            assert wait(project, env, job)["changes"]
+            record = next((root / ".tny").glob(f"workspaces/*/jobs/{job}/job.json"))
+            return job, record
+
+        def interrupt(record):
+            data = json.loads(record.read_text())
+            data["state"] = "applying"
+            record.write_text(json.dumps(data))
+
+        first, record = edit("first", "echo 1 > file && echo 1 > added")
+        second, _ = edit("second", "echo 2 > file")
+        changes = json.loads((record.parent / "files.json").read_text())
+        mode = next(c["after"]["mode"] for c in changes if c["path"] == "added")
+
+        def stop_partway():
+            interrupt(record)
+            new.write_text("1\n")
+            new.chmod(mode)
+
+        # The first job stopped after one of its two files.
+        stop_partway()
+        refused = cli(project, env, "jobs", "apply", second, status=1)
+        assert f"tny jobs revert {first}".encode() in refused.stderr, refused.stderr
+        assert target.read_text() == "original\n"
+        cli(project, env, "jobs", "revert", first)
+        assert not new.exists()
+        cli(project, env, "jobs", "apply", second)
+        assert target.read_text() == "2\n"
+
+        # Earlier versions could apply the second job at that point. Neither
+        # command works on the first until the second is reverted.
+        stop_partway()
+        for command in ["apply", "revert"]:
+            cli(project, env, "jobs", command, first, status=1)
+        cli(project, env, "jobs", "revert", second)
+        cli(project, env, "jobs", "apply", first)
+        assert target.read_text() == new.read_text() == "1\n"
+    print("ok  a job stopped partway stays recoverable when another edits its files")
+
+
 def test_interrupted_worker():
     started = threading.Event()
     release = threading.Event()
@@ -272,4 +330,5 @@ if __name__ == "__main__":
     test_delegation()
     test_launch_failure()
     test_recovery()
+    test_overlapping_jobs()
     test_interrupted_worker()
