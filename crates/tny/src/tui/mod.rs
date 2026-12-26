@@ -519,7 +519,7 @@ impl App {
         let answer = a.return_audio.take();
         let mut prompt = prompt;
         if answer.is_none() {
-            prompt.columns = Some(self.screen.dims.0);
+            prompt.surface = agent::Surface::Terminal(self.screen.dims.0);
         }
         let cfg = a.cfg.clone();
         let waiting = a.waiting.clone();

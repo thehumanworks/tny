@@ -5,6 +5,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    collections::HashSet,
     fs::File,
     path::PathBuf,
     time::{SystemTime, UNIX_EPOCH},
@@ -371,6 +372,33 @@ impl Board {
             .context("unknown goal")
     }
 
+    fn candidate(&self, drain: Option<&HashSet<String>>) -> Option<&Goal> {
+        if self.reconcile.is_some() || self.executing.is_some() {
+            return None;
+        }
+        self.goals
+            .iter()
+            .filter(|g| g.phase.runnable() && drain.is_none_or(|ids| ids.contains(&g.id)))
+            .min_by_key(|g| g.due)
+    }
+
+    fn claim_due(
+        &mut self,
+        drain: Option<&HashSet<String>>,
+        now: u64,
+    ) -> Result<Option<(Goal, Vec<Note>)>> {
+        let Some(next) = self.candidate(drain).filter(|g| g.due <= now) else {
+            return Ok(None);
+        };
+        let id = next.id.clone();
+        let goal = self.goal(&id)?;
+        goal.claim(now)?;
+        let goal = goal.clone();
+        self.executing = Some(id);
+        let memories = self.memory.recall(&goal.text);
+        Ok(Some((goal, memories)))
+    }
+
     fn apply(&mut self, cmd: Command, now: u64) -> Result<Value> {
         use Command::*;
         match cmd {
@@ -588,7 +616,7 @@ pub struct Supervisor {
     ledger: Ledger,
     _owner: File,
     idle: Option<Idle>,
-    drain: Option<std::collections::HashSet<String>>,
+    drain: Option<HashSet<String>>,
 }
 
 struct Idle {
@@ -634,35 +662,16 @@ impl Supervisor {
             return Ok(None);
         }
         let board = self.ledger.read()?;
-        if board.reconcile.is_some() || board.executing.is_some() {
-            self.idle = Some(Idle { stamp, wake: None });
-            return Ok(None);
-        }
-        let next = board
-            .goals
-            .into_iter()
-            .filter(|g| {
-                g.phase.runnable() && self.drain.as_ref().is_none_or(|ids| ids.contains(&g.id))
-            })
-            .min_by_key(|g| g.due)
-            .map(|g| (g.id, g.due));
-        let wake = next.as_ref().map(|(_, due)| *due);
-        let Some((id, _)) = next.filter(|(_, due)| *due <= time) else {
+        let drain = self.drain.as_ref();
+        let wake = board.candidate(drain).map(|g| g.due);
+        if wake.is_none_or(|due| due > time) {
             self.idle = Some(Idle { stamp, wake });
             return Ok(None);
-        };
+        }
         self.idle = None;
-        let claim = self.ledger.edit(|board, now| {
-            let goal = board.goal(&id)?;
-            if goal.phase == Phase::Cancelled || goal.due > now {
-                return Ok(None);
-            }
-            goal.claim(now)?;
-            let goal = goal.clone();
-            board.executing = Some(id);
-            let memories = board.memory.recall(&goal.text);
-            Ok(Some((goal, memories)))
-        })?;
+        // A client may cancel the first candidate before we acquire the edit
+        // lock. Returning None here would end a one-shot run for every goal.
+        let claim = self.ledger.edit(|board, now| board.claim_due(drain, now))?;
         Ok(claim.map(|(goal, memories)| Job {
             owner: self,
             goal,

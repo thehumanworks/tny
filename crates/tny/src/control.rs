@@ -83,13 +83,21 @@ pub fn workspace_dir(cfg: &Config) -> PathBuf {
 
 pub fn inbox(cfg: &Config, id: &str) -> Result<Vec<Value>> {
     let path = workspace_dir(cfg).join("mail").join(store::name(id)?);
+    read_inbox(&path)
+}
+
+fn read_inbox(path: &Path) -> Result<Vec<Value>> {
     let mut mail = Vec::new();
     if path.is_dir() {
         let mut items = fs::read_dir(path)?
             .filter_map(Result::ok)
             .map(|e| e.path())
+            // store::publish stages bytes in this directory. A staged file
+            // can still be incomplete, or left behind by a crashed sender.
+            .filter(|file| file.extension().is_some_and(|ext| ext == "json"))
             .collect::<Vec<_>>();
         items.sort();
+        items.dedup();
         for file in items.iter().rev().take(32).rev() {
             if let Some(s) = store::read(file)? {
                 mail.push(serde_json::from_str(&s)?);
@@ -208,7 +216,7 @@ impl ContextState {
         match group {
             "delegate" | "jobs" => {
                 ensure!(!s.is_goal(), "goal workers cannot delegate");
-                delegate::command(cfg, &words[1..], notify).await
+                Ok(delegate::command(cfg, &words[1..], notify).await?.text)
             }
             "agent" | "harness" => match op {
                 "show" if words.len() == 4 => definitions::load(cfg, key),
@@ -341,4 +349,40 @@ pub fn internal(cmd: &str) -> bool {
                     | "unsupported-tool"
             )
         )
+}
+
+#[test]
+fn inbox_observations() -> Result<()> {
+    let root = std::env::temp_dir().join(format!("tny-inbox-{}", journal::id()?));
+    let mut module = String::from("---- MODULE RustInbox ----\nRead(a, b) == CASE\n");
+    let mut sep = "  ";
+    for a in 0..=3 {
+        for b in 0..=3 {
+            let dir = root.join(format!("{a}-{b}"));
+            fs::create_dir_all(&dir)?;
+            store::publish(&dir.join("0-old.json"), "0")?;
+            for (id, phase) in [(1, a), (2, b)] {
+                let stage = dir.join(format!(".stage-{id}-0"));
+                match phase {
+                    0 => {}
+                    1 => fs::write(stage, "{")?,
+                    2 => fs::write(stage, id.to_string())?,
+                    _ => store::publish(&dir.join(format!("{id}-new.json")), id.to_string())?,
+                }
+            }
+            let mail = read_inbox(&dir)?;
+            let ids = mail.iter().map(Value::to_string).collect::<Vec<_>>();
+            module.push_str(&format!(
+                "{sep} a = {a} /\\ b = {b} -> <<{}>>\n",
+                ids.join(",")
+            ));
+            sep = "[]";
+            assert_eq!(mail.len(), 1 + usize::from(a == 3) + usize::from(b == 3));
+        }
+    }
+    fs::remove_dir_all(root)?;
+    if let Some(path) = std::env::var_os("TNY_INBOX_TLA") {
+        fs::write(path, module + "====\n")?;
+    }
+    Ok(())
 }

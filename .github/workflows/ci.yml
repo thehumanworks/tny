@@ -51,6 +51,9 @@ jobs:
             codesign --verify build/tny
           fi
           if grep -E '/nix/store/|/opt/homebrew/|lib(crypto|ssl)\.' linked; then exit 1; fi
+      - name: Exercise the Apple client against two local Tiny turns
+        if: runner.os == 'macOS'
+        run: TNY_BIN=build/tny apps/apple/build.sh test
       - name: Check the macOS Nix package with the same terminal settings
         if: runner.os == 'macOS'
         run: |

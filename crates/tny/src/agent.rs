@@ -38,9 +38,16 @@ pub type Notify = Arc<dyn Fn(Notice) + Send + Sync>;
 /// Messages sent during a turn, shared with the task that runs it.
 pub type Inputs = Arc<Mutex<Waiting<Prompt>>>;
 
+#[derive(Clone, Copy)]
+pub enum Surface {
+    Plain,
+    Terminal(usize),
+    Native,
+}
+
 pub struct Prompt {
     pub text: String,
-    pub columns: Option<usize>,
+    pub surface: Surface,
     media: Vec<Media>,
     auth: Result<Credentials>,
 }
@@ -50,7 +57,7 @@ impl Prompt {
         // Pin the registration before queueing work. Tokens can still refresh.
         Self {
             text,
-            columns: None,
+            surface: Surface::Plain,
             media,
             auth: cfg.credentials(),
         }
@@ -66,8 +73,12 @@ impl Prompt {
     }
 }
 
-fn question(cfg: &Config, text: String) -> Result<String> {
-    let text = crate::assets::expand(cfg, text)?;
+fn question(cfg: &Config, text: String, surface: Surface) -> Result<String> {
+    // A native draft may contain agent-authored labels, including $skill names.
+    let text = match surface {
+        Surface::Native => text,
+        _ => crate::assets::expand(cfg, text)?,
+    };
     ensure!(text.len() <= 4 << 20, "prompt exceeds 4 MiB");
     Ok(text)
 }
@@ -92,6 +103,7 @@ struct Runner<'a> {
     notify: &'a Notify,
     waiting: &'a Inputs,
     uploads: Uploads,
+    terminal: bool,
     tools: Vec<Value>,
     // A dropped batch may leave a remote command running even without a receipt.
     outstanding: usize,
@@ -114,6 +126,7 @@ pub async fn turn(
         waiting,
         meter: Meter::new(),
         uploads: Uploads::new(cfg),
+        terminal: !matches!(prompt.surface, Surface::Native),
         context,
         tools: vec![],
         outstanding: 0,
@@ -199,7 +212,7 @@ impl Runner<'_> {
             // Release the lock before reading a skill or writing the journal.
             let next = self.waiting.lock().unwrap().join();
             let Some(prompt) = next else { break };
-            match question(self.cfg, prompt.text) {
+            match question(self.cfg, prompt.text, prompt.surface) {
                 Ok(text) => {
                     self.session.message(Message::User {
                         text,
@@ -223,7 +236,7 @@ impl Runner<'_> {
         let mut kind = "start";
         let mut outputs = Vec::new();
         let mut last_batch = 0;
-        let question = question(cfg, prompt.text)?;
+        let question = question(cfg, prompt.text, prompt.surface)?;
         // A Lua controller can finish a turn entirely offline.
         let credentials = || prompt.auth.as_ref().map_err(|e| anyhow::anyhow!("{e:#}"));
         if self.session.source() == controller::DEFAULT {
@@ -239,11 +252,14 @@ impl Runner<'_> {
         };
         let place = cfg.workspace().label();
         let append = cfg.appends_instructions();
-        let width = prompt
-            .columns
-            .map_or_else(String::new, |n| format!("Display width {n} columns. "));
-        let ui = prompt.columns.map_or("", |_| tny_ui::GUIDE);
-        let forms = prompt.columns.map_or("", |_| tny_ui::document::GUIDE);
+        let width = match prompt.surface {
+            Surface::Terminal(n) => format!("Display width {n} columns. "),
+            _ => String::new(),
+        };
+        let (ui, forms) = match prompt.surface {
+            Surface::Plain => ("", ""),
+            _ => (tny_ui::GUIDE, tny_ui::document::GUIDE),
+        };
         // Goal sessions carry their unique ID in the stage prompt so identical
         // workspace instructions can share a prefix across independent turns.
         let session = if cfg.goal_worker {
@@ -252,11 +268,20 @@ impl Runner<'_> {
             self.session.id()
         };
         let session = format!("Session {session}");
+        let (guide, delegates, goals) = match prompt.surface {
+            Surface::Native => (
+                "You are Tiny. Answer directly. This client denies all terminal commands.",
+                "",
+                "",
+            ),
+            _ => (
+                control::GUIDE,
+                crate::delegate::guide(cfg, self.session),
+                crate::goals::guide(cfg, self.session),
+            ),
+        };
         let policy = format!(
-            "{}{}{}\nWorkspace: {place}\n{ui}\n{forms}\n{}",
-            control::GUIDE,
-            crate::delegate::guide(cfg, self.session),
-            crate::goals::guide(cfg, self.session),
+            "{guide}{delegates}{goals}\nWorkspace: {place}\n{ui}\n{forms}\n{}",
             &instructions[..instructions.floor_char_boundary(32768)]
         );
         loop {
@@ -325,7 +350,8 @@ impl Runner<'_> {
                     }
                     let history = self.session.history();
                     let req = Request {
-                        summaries: prompt.columns.is_some(),
+                        offer_terminal: self.terminal,
+                        summaries: matches!(prompt.surface, Surface::Terminal(_)),
                         cfg,
                         auth,
                         thread_id: self.session.id(),
@@ -383,6 +409,10 @@ impl Runner<'_> {
     }
 
     async fn approve(&self, command: &str) -> bool {
+        // Also reject unsolicited calls and commands from a saved Lua controller.
+        if !self.terminal {
+            return false;
+        }
         if !self.cfg.confirm {
             return true;
         }
