@@ -213,6 +213,9 @@ pub fn body(request: &Request<'_>) -> Result<V> {
             json!({"model":cfg.model,"system":system,"messages":messages,"tools":[terminal],"max_tokens":16384})
         }
     };
+    if !request.offer_terminal && !uploads.hosted() {
+        b["tools"] = json!([]);
+    }
     if let Some(e) = &cfg.effort {
         match wire {
             Wire::Responses => b["reasoning"] = json!({"effort":e}),

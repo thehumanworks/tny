@@ -28,6 +28,8 @@ Open a Kitty graphics terminal or Rex. Sign in with ChatGPT in the browser. Use 
 | Talk with the agent | Ctrl-R |
 | Resume or quote a previous session | `/resume`, `/recall` |
 
+Try the [SwiftUI client](apps/apple) on macOS to chat with Tiny and review cards and forms. It stages editable replies and disables terminal commands. The iPhone and iPad builds support offline review.
+
 For [persistent goals](docs/goals.md), run `tny goals serve` in a trusted workspace to keep working after closing the TUI. From another terminal, try `tny goals add 'Check the release checklist and report blockers'`. Use `/goals` or `tny goals list` to see progress, review evidence and questions. The same ledger is available over JSON lines and a local socket with a Python client.
 
 A message you send while Tiny works joins the running turn before its next model request, after the current commands finish. If the turn ends first, the message starts the next one. Use `/queue` to keep a message for a turn of its own. Audio and video attachments always get their own turn. Ctrl-C stops the turn and discards messages that are still waiting. See [how steering works](docs/adr/0230-steering.md).

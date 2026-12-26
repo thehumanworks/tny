@@ -642,13 +642,7 @@ impl Canvas {
                     *v = !*v;
                 } else {
                     let pair = &c.choices[index - c.checks.len()];
-                    values.choice = if (action == Action::Toggle || pointer.is_some())
-                        && values.choice.as_ref() == Some(&pair.key)
-                    {
-                        None
-                    } else {
-                        Some(pair.key.clone())
-                    };
+                    values.choose(&pair.key, action == Action::Toggle || pointer.is_some());
                 }
             }
             if matches!(action, Action::Accept | Action::Toggle) {

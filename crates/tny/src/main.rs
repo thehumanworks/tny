@@ -45,6 +45,20 @@ fn main() -> std::process::ExitCode {
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn start(args: Args) -> Result<u8> {
+    if args.ui {
+        ensure!(
+            args.words == ["ask"] && !io::stdin().is_terminal(),
+            "use tny ask --ui with the prompt on stdin"
+        );
+        ensure!(
+            args.resume.as_deref() != Some("last"),
+            "use an explicit session ID with --ui"
+        );
+        ensure!(
+            args.permission_mode.as_deref() != Some("auto"),
+            "--ui denies all commands"
+        );
+    }
     let home = PathBuf::from(env::var_os("HOME").ok_or_else(|| anyhow::anyhow!("HOME required"))?);
     let cfg = Config::new(&args, home)?;
     cfg.workspace().validate()?;
@@ -190,11 +204,17 @@ async fn start(args: Args) -> Result<u8> {
             let mut session =
                 control::open_with(&cfg, args.resume.as_deref(), args.harness.as_deref())?;
             let json = args.json;
-            let notify = cli_notify(json);
+            let mut prompt = Prompt::new(&cfg, text, media);
+            let notify = if args.ui {
+                prompt.surface = agent::Surface::Native;
+                native_notify()
+            } else {
+                cli_notify(json)
+            };
             let report = agent::turn(
                 &cfg,
                 &mut session,
-                Prompt::new(&cfg, text, media),
+                prompt,
                 &agent::Inputs::default(),
                 &notify,
                 async {
@@ -202,7 +222,15 @@ async fn start(args: Args) -> Result<u8> {
                 },
             )
             .await;
-            if json {
+            if args.ui {
+                println!(
+                    "{}",
+                    json!({
+                        "type": "done", "session_id": report.session_id,
+                        "output": report.output, "error": report.error
+                    })
+                );
+            } else if json {
                 println!("{}", serde_json::to_string(&report)?);
             } else if !report.output.is_empty() {
                 println!("{}", safe(&report.output));
@@ -224,6 +252,15 @@ async fn start(args: Args) -> Result<u8> {
         _ => bail!("use tny --help"),
     }
     Ok(0)
+}
+
+// A turn can include several inferences. Only the final report is authoritative.
+fn native_notify() -> Notify {
+    Arc::new(|n| match n {
+        Notice::Thinking => println!("{}", json!({"type":"reset"})),
+        Notice::Text(text) => println!("{}", json!({"type":"delta","text":text})),
+        _ => {}
+    })
 }
 
 fn cli_notify(json: bool) -> Notify {
