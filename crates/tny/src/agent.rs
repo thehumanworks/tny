@@ -232,7 +232,8 @@ impl Runner<'_> {
     async fn run(&mut self, prompt: Prompt) -> Result<String> {
         let cfg = self.cfg;
         let mut reply = Reply::default();
-        let mut step = 0;
+        let mut event_index = 0;
+        let mut steps = 0;
         let mut kind = "start";
         let mut outputs = Vec::new();
         let mut last_batch = 0;
@@ -286,14 +287,30 @@ impl Runner<'_> {
         );
         loop {
             tokio::task::yield_now().await;
-            ensure!(step < 1024, "controller step limit reached");
             let text = if kind == "reply" {
                 &reply.text
             } else {
                 &question
             };
-            let action = self.decision(kind, step, text, &reply.calls, &outputs)?;
-            step += 1;
+            let action = self.decision(kind, event_index, text, &reply.calls, &outputs)?;
+            event_index += 1;
+            // Finish the last allowed request, including its commands or final
+            // answer. Only a new request or an independent Lua batch costs a step.
+            let starts_step = match &action {
+                Decision::Infer(_) => true,
+                Decision::Run { .. } => reply.calls.is_empty(),
+                Decision::Answer(_) => false,
+            };
+            if starts_step && cfg.max_steps > 0 {
+                if steps == cfg.max_steps {
+                    if kind == "reply" {
+                        (self.notify)(Notice::Message(reply.text.clone()));
+                        self.record(reply)?;
+                    }
+                    bail!("step limit reached");
+                }
+                steps += 1;
+            }
             match action {
                 Decision::Answer(answer) => {
                     reply.text = answer.clone();
@@ -312,9 +329,6 @@ impl Runner<'_> {
                     if kind == "reply" {
                         (self.notify)(Notice::Message(reply.text.clone()));
                         self.record(reply)?;
-                    }
-                    if cfg.max_steps > 0 && self.meter.requests() >= cfg.max_steps {
-                        bail!("step limit reached");
                     }
                     (self.notify)(Notice::Thinking);
                     let auth = credentials()?;
