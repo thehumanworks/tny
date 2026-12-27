@@ -698,6 +698,28 @@ def test_changes_around_apply():
         cli(project, env, "jobs", "revert", job)
         made.rmdir()
 
+        # An edit is in a folder that cannot be read for a while. The link to
+        # itself stops every user, unlike permissions.
+        kept = project / "kept"
+        copy = kept / f".stage-{job}-0"
+
+        def hide():
+            with copy.open("ab") as late:
+                late.write(b"mine\n")
+            kept.rename(root / "kept")
+            kept.symlink_to(kept)
+
+        code, error = during(hide)
+        kept.unlink()
+        (root / "kept").rename(kept)
+        assert code == 1 and "stopped partway" in error and state() == "applying", error
+        assert copy.read_text() == "a\nmine\n"
+        refused = cli(project, env, "jobs", "revert", job, status=1).stderr
+        assert f"{copy} is not Tiny's copy".encode() in refused, refused
+        copy.rename(root / "edit")
+        cli(project, env, "jobs", "revert", job)
+        assert (kept / "file").read_text() == "a\n" and state() == "done"
+
         # The files are in place, but their record cannot be replaced.
         saved = root / "saved.json"
 

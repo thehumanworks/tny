@@ -251,20 +251,31 @@ pub fn restore(cfg: &Config, dir: &Path) -> Result<Option<String>> {
     Ok(None)
 }
 
+/// Nothing there is None. Any other failure says nothing about the file.
+fn stat(path: &Path) -> Result<Option<fs::Metadata>> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        meta => meta
+            .map(Some)
+            .with_context(|| format!("read {}", path.display())),
+    }
+}
+
 fn matches_file(path: &Path, blobs: &Path, version: Option<&Version>) -> Result<bool> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(version.is_none()),
-        Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+    let meta = stat(path)?;
+    let (Some(meta), Some(version)) = (&meta, version) else {
+        return Ok(meta.is_none() && version.is_none());
     };
-    let Some(version) = version else {
+    if !meta.is_file() || meta.permissions().mode() & 0o777 != version.mode {
         return Ok(false);
-    };
-    Ok(meta.is_file()
-        && meta.permissions().mode() & 0o777 == version.mode
-        && fs::read(blobs.join(&version.blob))? == fs::read(path)?
-        // Reading a large file takes long enough for an edit to land.
-        && fs::symlink_metadata(path).is_ok_and(|now| stamp(&now) == stamp(&meta)))
+    }
+    let expected = fs::read(blobs.join(&version.blob))?;
+    let found = fs::read(path);
+    // Reading a large file takes long enough for an edit to land.
+    if stat(path)?.is_none_or(|now| stamp(&now) != stamp(meta)) {
+        return Ok(false);
+    }
+    Ok(found.with_context(|| format!("read {}", path.display()))? == expected)
 }
 
 pub struct Edit {
@@ -297,10 +308,15 @@ impl Edit {
             return Ok(());
         };
         let dir = self.path.parent().unwrap();
-        let missing = dir.ancestors().take_while(|d| !d.exists());
-        let missing = missing.map(Path::to_owned).collect::<Vec<_>>();
+        let mut missing = Vec::new();
+        for dir in dir.ancestors() {
+            if stat(dir)?.is_some() {
+                break;
+            }
+            missing.push(dir.to_owned());
+        }
         made.extend(missing.into_iter().rev());
-        fs::create_dir_all(dir)?;
+        fs::create_dir_all(dir).with_context(|| dir.display().to_string())?;
         let bytes = fs::read(blobs.join(&version.blob))?;
         store::publish_via(&self.part(), &self.stage, bytes, Some(version.mode))
     }
@@ -310,9 +326,8 @@ impl Edit {
     }
 
     /// Whether the file that was swapped out is the old version.
-    fn intact(&self, blobs: &Path) -> bool {
-        fs::symlink_metadata(&self.stage).is_err()
-            || matches_file(&self.stage, blobs, self.from.as_ref()).unwrap_or(false)
+    fn intact(&self, blobs: &Path) -> Result<bool> {
+        Ok(stat(&self.stage)?.is_none() || matches_file(&self.stage, blobs, self.from.as_ref())?)
     }
 
     /// Put the new version in place, or change nothing and return false if the
@@ -336,7 +351,7 @@ impl Edit {
             Err(e) => return Err(e.into()),
         }
         self.done = true;
-        if self.intact(blobs) {
+        if self.intact(blobs)? {
             return Ok(true);
         }
         store::rename_keeping(b, a, swap)?;
@@ -346,17 +361,21 @@ impl Edit {
 
     // A directory that is gone or cannot be read cannot be synced.
     fn sync(&self) -> Result<()> {
-        if let Ok(dir) = fs::File::open(self.path.parent().unwrap()) {
-            dir.sync_all()?;
+        use std::io::ErrorKind::{NotFound, PermissionDenied};
+        let dir = self.path.parent().unwrap();
+        match fs::File::open(dir) {
+            Err(e) if matches!(e.kind(), NotFound | PermissionDenied) => Ok(()),
+            file => file
+                .and_then(|file| file.sync_all())
+                .with_context(|| format!("sync {}", dir.display())),
         }
-        Ok(())
     }
 
     /// Delete this job's copies. Anything else under their names belongs to
     /// the user. It can be an edit that was swapped out just before a crash.
     pub fn clear(&self, blobs: &Path) -> Result<()> {
         for copy in [self.stage.clone(), self.part()] {
-            let Ok(meta) = fs::symlink_metadata(&copy) else {
+            let Some(meta) = stat(&copy)? else {
                 continue;
             };
             let mut ours = false;
@@ -396,7 +415,7 @@ pub fn plan(cfg: &Config, dir: &Path, reverse: bool, interrupted: bool) -> Resul
             );
             path.push(part);
             ensure!(
-                !path.is_symlink(),
+                stat(&path)?.is_none_or(|meta| !meta.is_symlink()),
                 "symlink in job path: {}",
                 path.display()
             );
@@ -460,7 +479,7 @@ pub fn apply(
         }
         for edit in &edits {
             // A program that had the old file open may have written to it.
-            ensure!(edit.intact(&blobs), edit.conflict());
+            ensure!(edit.intact(&blobs)?, edit.conflict());
             edit.clear(&blobs)?;
         }
         edits.iter().try_for_each(Edit::sync)
@@ -484,11 +503,10 @@ pub fn undo(edits: &mut [Edit], blobs: &Path, mut made: Vec<PathBuf>) -> Result<
     let mut result = Ok(());
     for edit in edits.iter_mut().rev().filter(|edit| edit.done) {
         std::mem::swap(&mut edit.from, &mut edit.to);
-        let staged = if fs::symlink_metadata(&edit.stage).is_ok() {
-            Ok(())
-        } else {
-            edit.stage(blobs, &mut made)
-        };
+        let staged = stat(&edit.stage).and_then(|found| match found {
+            Some(_) => Ok(()),
+            None => edit.stage(blobs, &mut made),
+        });
         // A file that changed again after it was replaced stays as it is.
         let restored = staged.and_then(|()| Ok(edit.check(blobs)? && edit.swap(blobs)?));
         result = result.and(restored.map(drop));
