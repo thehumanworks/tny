@@ -259,36 +259,27 @@ pub fn recovery_notice(cfg: &Config, ledger: &Ledger, id: &str) -> String {
 }
 
 fn pause_guidance(cfg: &Config, id: &str, goal: Option<&Goal>) -> String {
-    let inspect = match goal.and_then(|g| interrupted_session(cfg, g)) {
+    let mut inspect = match goal.and_then(|g| interrupted_session(cfg, g)) {
         Some(session) => format!("tny session {session}"),
         None => format!("tny goals show {id}"),
     };
-    let at = location(cfg);
+    if std::env::current_dir().as_ref().ok() != Some(&cfg.cwd)
+        && let Some(cwd) = cfg.cwd.to_str()
+    {
+        inspect.push_str(&format!(" --cwd {}", quote(cwd)));
+    }
+    if let Some(remote) = &cfg.remote {
+        inspect.push_str(&format!(" --remote {}", quote(remote)));
+    }
+    if let Some(cwd) = &cfg.remote_cwd {
+        inspect.push_str(&format!(" --remote-cwd {}", quote(cwd)));
+    }
     let action = if goal.is_some_and(|g| g.phase == Phase::Cancelled) {
         "cancel that goal again to confirm"
     } else {
         "resume or cancel that goal"
     };
-    format!(
-        "Workspace paused. Inspect any surviving commands for {id}, then {action}.\n{inspect}{at}"
-    )
-}
-
-/// The options that make a suggested command find this workspace.
-pub fn location(cfg: &Config) -> String {
-    let mut at = String::new();
-    if std::env::current_dir().as_ref().ok() != Some(&cfg.cwd)
-        && let Some(cwd) = cfg.cwd.to_str()
-    {
-        at.push_str(&format!(" --cwd {}", quote(cwd)));
-    }
-    if let Some(remote) = &cfg.remote {
-        at.push_str(&format!(" --remote {}", quote(remote)));
-    }
-    if let Some(cwd) = &cfg.remote_cwd {
-        at.push_str(&format!(" --remote-cwd {}", quote(cwd)));
-    }
-    at
+    format!("Workspace paused. Inspect any surviving commands for {id}, then {action}.\n{inspect}")
 }
 
 pub async fn cli(cfg: Config, args: &Args) -> Result<()> {

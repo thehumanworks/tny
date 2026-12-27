@@ -1,7 +1,7 @@
 use crate::{
     agent::{self, Notice, Notify, Prompt},
     config::Config,
-    control, definitions, goals, host,
+    control, definitions, host,
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -224,15 +224,12 @@ impl Job {
 
     fn removable(&self, cfg: &Config, dir: &Path) -> Result<()> {
         let id = &self.id;
-        let at = goals::location(cfg);
         match self.state {
             State::Queued => bail!(
-                "job {id} is queued and its worker may still start. Check tny jobs show {id}{at}. \
-                 If it stays queued, run tny jobs retry {id}{at} and remove it once that attempt ends."
+                "job {id} is queued and its worker may still start. Remove it once it has ended. \
+                 If it stays queued, retry it in auto permission mode first."
             ),
-            State::Running => bail!(
-                "job {id} is running. Wait until tny jobs show {id}{at} reports that it finished."
-            ),
+            State::Running => bail!("job {id} is running. Remove it once it has ended."),
             State::Applying | State::Reverting => bail!(settle(cfg, dir, id)),
             State::Failed | State::Done | State::Applied => Ok(()),
         }
@@ -296,14 +293,12 @@ fn unfinished(cfg: &Config, root: &Path, id: &str) -> Result<Option<String>> {
     Ok(others.find(|other| patch::resolvable(cfg, &root.join(other)).is_ok()))
 }
 
-/// Say that a job stopped partway and how to get it out of that state.
+/// Say that a job stopped partway and how to get it out of that state. This
+/// names no command, because the workspace may not be the reader's own.
 fn settle(cfg: &Config, dir: &Path, id: &str) -> String {
-    let at = goals::location(cfg);
     let stopped = format!("job {id} stopped partway in {}", cfg.cwd.display());
     match patch::resolvable(cfg, dir) {
-        Ok(()) => {
-            format!("{stopped}. Run tny jobs apply {id}{at} or tny jobs revert {id}{at} first.")
-        }
+        Ok(()) => format!("{stopped}. Apply or revert it first."),
         Err(e) => {
             let fix = patch::restore(cfg, dir).ok().flatten();
             let fix = fix.unwrap_or("Fix that.".into());
@@ -380,10 +375,6 @@ fn remove(cfg: &Config, root: &Path, dir: &Path) -> Result<()> {
 
 pub fn jobs(cfg: &Config, args: &[&str]) -> Result<Output> {
     ensure!(!cfg.ephemeral, "jobs disabled in ephemeral mode");
-    // An agent repeats the advice below word for word, with its options.
-    let at = shlex::split(&goals::location(cfg)).unwrap_or_default();
-    let at = at.iter().map(String::as_str).collect::<Vec<_>>();
-    let args = args.strip_suffix(at.as_slice()).unwrap_or(args);
     let root = control::workspace_dir(cfg).join("jobs");
     if matches!(args, [] | ["list"]) {
         let mut list = Vec::new();

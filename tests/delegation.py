@@ -5,7 +5,6 @@ import hashlib
 import json
 import os
 import re
-import shlex
 import shutil
 import signal
 import subprocess
@@ -311,7 +310,8 @@ end""")
         # Restoring the file is the other way out.
         target.write_text("original\n")
         refused = cli(project, env, "jobs", "remove", separate, status=1)
-        assert f"Run tny jobs apply {first} or".encode() in refused.stderr
+        assert f"job {first} stopped partway".encode() in refused.stderr
+        assert b"Apply or revert it first" in refused.stderr
         target.write_text("2\n")
         cli(project, env, "jobs", "revert", second)
         cli(project, env, "jobs", "apply", first)
@@ -325,7 +325,8 @@ end""")
         for state in ["applying", "reverting"]:
             interrupt(record, state)
             refused = cli(project, env, "jobs", "remove", first, status=1)
-            assert f"Run tny jobs apply {third} or".encode() in refused.stderr
+            assert f"job {third} stopped partway".encode() in refused.stderr
+            assert b"Apply or revert it first" in refused.stderr
         # A job that was never applied holds nothing that another one needs.
         cli(project, env, "jobs", "remove", spare)
         cli(project, env, "jobs", "revert", third)
@@ -419,7 +420,7 @@ def test_partway_conflict():
                     shutil.copyfile(copies[1 + 2 * version], path)
                     path.chmod(int(copies[2 + 2 * version], 8))
                     assert path.read_text() == ["original\n", "job\n"][version]
-                assert f"Run tny jobs apply {job} or" in refusal()
+                assert "Apply or revert it first" in refusal()
                 for left in [root / "away", root / "elsewhere"]:
                     if left.is_dir() and not left.is_symlink():
                         shutil.rmtree(left)
@@ -435,15 +436,15 @@ def test_partway_conflict():
             assert f"conflicting changes in {path}" in text, text
             assert text.endswith("Then run this command again.\n"), text
             path.write_text("original\n")
-        assert f"Run tny jobs apply {job} or" in refusal()
+        assert "Apply or revert it first" in refusal()
         cli(project, env, "jobs", "revert", job)
         assert all(path.read_text() == "original\n" for path in paths)
         assert not added.exists()
     print("ok  a file that blocks a partway job can be replaced as the message says")
 
 
-def test_advice_elsewhere():
-    """Advice from another folder names the workspace, for users and agents."""
+def test_agent_removal():
+    """An agent can follow a refusal however it reached the job's workspace."""
     commands = []
 
     def fixture(h):
@@ -454,36 +455,45 @@ def test_advice_elsewhere():
             answer(h, "ok")
 
     with service(fixture) as (root, env):
-        project = root / "project"
+        env["PATH"] = f"{BIN.parent}:{env['PATH']}"
+        project, other = root / "its project", root / "other"
         project.mkdir()
+        other.mkdir()
         job = edit(project, env, "echo job > added")
         record = next((root / ".tny").glob(f"workspaces/*/jobs/{job}/job.json"))
         data = json.loads(record.read_text())
-        options = ["--cwd", project]
-        at = f" --cwd '{project.resolve()}'"
+        for cwd, options, command in [
+            (project, [], "tny jobs"),
+            (root, ["--cwd", project], "tny jobs"),
+            (other, [], f"tny --cwd '{project}' jobs"),
+            (other, [], f"cd '{project}' && tny jobs"),
+            (project, [], f"cd '{other}' && tny --cwd '{project}' jobs"),
+        ]:
 
-        def advice(state, command):
-            record.write_text(json.dumps({**data, "state": state}))
-            run = cli(root, env, *options, "jobs", "remove", job, status=1)
-            assert (command + at).encode() in run.stderr, run.stderr
-            return command + at
+            def run(action, cwd=cwd, options=options, command=command):
+                commands.append(f"{command} {action} {job}")
+                (reply,) = ask(cwd, env, *options, "go")["tool_calls"]
+                return reply["output"]
 
-        with (record.parent / "lock").open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            show = advice("running", f"tny jobs show {job}")
-            assert b"running" in cli(root, env, *shlex.split(show)[1:]).stdout
-        advice("queued", f"tny jobs retry {job}")
-        advice("queued", f"tny jobs show {job}")
-        advice("applying", f"tny jobs apply {job}")
-        (project / "added").write_text("mine\n")
-        refused = cli(root, env, *options, "jobs", "remove", job, status=1)
-        assert b"Then run this command again" in refused.stderr
-        (project / "added").unlink()
-        commands.append(advice("applying", f"tny jobs revert {job}"))
-        (reply,) = ask(root, env, *options, "revert it")["tool_calls"]
-        assert '"state":"done"' in reply["output"], reply
-        assert json.loads(record.read_text())["state"] == "done"
-    print("ok  job advice works from another folder and inside an agent")
+            for state, expected in [
+                ("queued", "retry it in auto permission mode"),
+                ("applying", "Apply or revert it first"),
+            ]:
+                record.write_text(json.dumps({**data, "state": state}))
+                refused = run("remove")
+                assert expected in refused, refused
+                # A command would need the workspace, in a form for this caller.
+                assert "tny jobs" not in refused, refused
+            assert '"state":"done"' in run("revert")
+
+        # Only auto permission mode can retry, as the refusal says.
+        record.write_text(json.dumps({**data, "state": "queued"}))
+        retry = ["jobs", "retry", job]
+        cli(project, env, "--permission-mode", "ask", *retry, status=1)
+        cli(project, env, *retry)
+        wait(project, env, job)
+        cli(project, env, "jobs", "remove", job)
+    print("ok  an agent can follow the advice of a refused job removal")
 
 
 def pause(project, env, job, action, ready, early):
@@ -789,9 +799,9 @@ end""")
             refused("", name)
         refused("unknown job", cwd=root)
         for state, expected in [
-            ("queued", f"tny jobs retry {job}"),
-            ("applying", f"tny jobs revert {job}"),
-            ("reverting", f"tny jobs apply {job}"),
+            ("queued", "If it stays queued, retry it"),
+            ("applying", "Apply or revert it first"),
+            ("reverting", "Apply or revert it first"),
         ]:
             record.write_text(json.dumps({**data, "state": state}))
             refused(expected)
@@ -1029,7 +1039,7 @@ if __name__ == "__main__":
     test_recovery()
     test_overlapping_jobs()
     test_partway_conflict()
-    test_advice_elsewhere()
+    test_agent_removal()
     test_busy()
     test_edits_while_applying()
     test_changes_around_apply()
