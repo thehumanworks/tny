@@ -5,12 +5,13 @@ import re
 import subprocess
 import sys
 
-COMMANDS = "ask mcp voice login logout status session models delegate __worker"
+COMMANDS = "ask voice login logout status session models delegate __worker"
 AGENTS = "list show save define sync extend"
 GROUPS = {
     "agent": AGENTS,
     "harness": AGENTS,
     "goals": "add every list show cancel resume serve run api memory keep forget eval",
+    "mcp": "install",
     "jobs": "list show retry diff apply revert remove",
     "sessions": "remove",
     "rex": "install",

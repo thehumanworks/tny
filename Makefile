@@ -141,6 +141,7 @@ test: debug
 	python3 tests/programmable.py $(BIN)
 	python3 -B tests/delegation.py $(BIN)
 	python3 -B tests/agent_mcp.py $(BIN)
+	python3 -B tests/mcp_install.py $(BIN)
 	python3 -B tests/goals.py $(BIN)
 	python3 tests/kitty.py $(BIN)
 	python3 tests/workspace.py $(BIN)
