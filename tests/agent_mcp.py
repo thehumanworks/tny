@@ -54,7 +54,7 @@ def connect(process):
     return client
 
 
-def ask_schema(listing):
+def tool_schemas(listing):
     tools = {tool["name"]: tool for tool in listing["tools"]}
     assert set(tools) == {"tny_ask", "tny_job"}
     schema = tools["tny_ask"]["inputSchema"]
@@ -71,11 +71,28 @@ def ask_schema(listing):
     assert "foreground" in resume and "explicit saved session ID" in resume
     assert 'not "last" or a job ID' in resume
     assert "Omit agent" in resume and "background unset or false" in resume
-    return schema
+    job = tools["tny_job"]["inputSchema"]
+    assert job["required"] == ["id"] and job["additionalProperties"] is False
+    assert set(job["properties"]) == {"id", "action"}
+    action = job["properties"]["action"]
+    assert action["enum"] == ["show", "diff", "apply", "revert", "retry"]
+    assert action["default"] == "show"
+    assert "Review the diff before you apply" in action["description"]
+    assert "action=diff before action=apply" in tools["tny_job"]["description"]
+    return schema, job
 
 
 def ask(client, **arguments):
     return client.reply(client.send("tools/call", name="tny_ask", arguments=arguments))
+
+
+def job(client, job_id, **arguments):
+    arguments["id"] = job_id
+    return client.reply(client.send("tools/call", name="tny_job", arguments=arguments))
+
+
+def refused(result, message):
+    assert result["isError"] and message in result["content"][0]["text"], result
 
 
 def test_stdio():
@@ -147,6 +164,109 @@ def test_permissions():
         assert ask(client, prompt="run", background=True)["isError"]
 
 
+def test_job_actions():
+    def fixture(h):
+        request = h.body()
+        done = any(i.get("type") == "function_call_output" for i in request["input"])
+        if "edit task" in str(request["input"]) and not done:
+            call(h, "echo changed > file")
+        else:
+            answer(h, "job result")
+
+    with service(fixture) as (root, env):
+        project = root / "project"
+        project.mkdir()
+        target = project / "file"
+        target.write_text("original\n")
+
+        def start(client, prompt):
+            queued = ask(client, prompt=prompt, background=True)["structuredContent"]
+            return wait(project, env, queued["id"])
+
+        with server(project, env) as process:
+            client = connect(process)
+            edited = start(client, "edit task")
+            assert edited["state"] == "done" and edited["changes"], edited
+            plain = start(client, "read task")
+            assert plain["state"] == "done" and not plain["changes"], plain
+            name = edited["id"]
+            for arguments in ({}, {"action": "show"}):
+                assert job(client, name, **arguments)["structuredContent"] == edited
+            diff = job(client, name, action="diff")["structuredContent"]
+            assert set(diff) == {"id", "patch"} and diff["id"] == name
+            assert "-original\n+changed\n" in diff["patch"]
+            assert target.read_text() == "original\n"
+
+            refused(job(client, "missing", action="apply"), "unknown job")
+            for action in ("diff", "apply", "revert"):
+                result = job(client, plain["id"], action=action)
+                refused(result, "job has no published changes")
+            refused(job(client, name, action="retry"), "job already succeeded")
+
+            target.write_text("mine\n")
+            refused(job(client, name, action="apply"), "conflicting changes in")
+            assert target.read_text() == "mine\n"
+            target.write_text("original\n")
+
+            applied = job(client, name, action="apply")["structuredContent"]
+            assert applied["id"] == name and applied["state"] == "applied"
+            assert target.read_text() == "changed\n"
+            result = job(client, name, action="apply")
+            refused(result, "job already in requested state")
+            reverted = job(client, name, action="revert")["structuredContent"]
+            assert reverted["id"] == name and reverted["state"] == "done"
+            assert target.read_text() == "original\n"
+
+            # Another job that stopped partway must be finished or undone first.
+            record = next(root.glob(f".tny/**/jobs/{plain['id']}/job.json"))
+            saved = record.read_text()
+            record.write_text(json.dumps({**json.loads(saved), "state": "applying"}))
+            (record.parent / "files.json").write_text("[]")
+            result = job(client, name, action="apply")
+            refused(result, f"job {plain['id']} stopped partway")
+            record.write_text(saved)
+
+        with server(project, env, "--permission-mode", "ask") as process:
+            client = connect(process)
+            assert job(client, name)["structuredContent"] == edited
+            assert job(client, name, action="diff")["structuredContent"] == diff
+            for action in ("apply", "revert", "retry"):
+                result = job(client, name, action=action)
+                refused(result, f"--permission-mode ask refuses job {action}")
+            assert target.read_text() == "original\n"
+            assert job(client, name)["structuredContent"] == edited
+
+        with server(project, env, "--ephemeral") as process:
+            client = connect(process)
+            for action in ("show", "diff", "apply"):
+                result = job(client, name, action=action)
+                refused(result, "jobs disabled in ephemeral mode")
+
+        # JSON accepts NUL, but the worker's --model argument cannot contain it.
+        settings = root / ".tny/settings.json"
+        settings.write_text(json.dumps({"openai": {"model": "bad\0model"}}))
+        with server(project, env) as process:
+            client = connect(process)
+            failed = ask(client, prompt="read task", background=True)
+            assert failed["isError"]
+            name = failed["structuredContent"]["id"]
+            result = job(client, name, action="retry")
+            assert result["isError"]
+            status = result["structuredContent"]
+            assert status["id"] == name and status["state"] == "failed"
+            assert status["attempt"] == 2
+            assert status["result"].startswith("worker launch failed:")
+        settings.unlink()
+        with server(project, env) as process:
+            client = connect(process)
+            result = job(client, name, action="retry")
+            assert not result["isError"], result
+            status = result["structuredContent"]
+            assert status["id"] == name and status["state"] == "queued"
+            done = wait(project, env, name)
+            assert done["state"] == "done" and done["attempt"] == 3, done
+
+
 def test_background_and_http():
     started = threading.Event()
     release = threading.Event()
@@ -164,7 +284,7 @@ def test_background_and_http():
         try:
             with server(root, env) as process:
                 client = connect(process)
-                stdio_schema = ask_schema(client.reply(client.send("tools/list")))
+                stdio_schema = tool_schemas(client.reply(client.send("tools/list")))
                 queued = ask(client, prompt="slow task", background=True)[
                     "structuredContent"
                 ]
@@ -219,7 +339,7 @@ def test_background_and_http():
                 post("initialize", HELLO, 403, Host="untrusted.example")
                 assert post("initialize", HELLO)["serverInfo"]["name"] == "tny"
                 post("notifications/initialized", {}, 202)
-                assert ask_schema(post("tools/list", {})) == stdio_schema
+                assert tool_schemas(post("tools/list", {})) == stdio_schema
                 status = post(
                     "tools/call", {"name": "tny_job", "arguments": {"id": job["id"]}}
                 )
@@ -235,5 +355,8 @@ def test_background_and_http():
 if __name__ == "__main__":
     test_stdio()
     test_permissions()
+    test_job_actions()
     test_background_and_http()
-    print("ok  MCP stdio, session resume, permissions, detached job recovery and HTTP")
+    print(
+        "ok  MCP stdio, session resume, permissions, job review and apply, detached job recovery and HTTP"
+    )

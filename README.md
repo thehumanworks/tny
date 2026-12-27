@@ -126,9 +126,11 @@ Register `tny mcp` as a stdio server in your MCP client. Choose the workspace an
 | --- | --- | --- |
 | `tny_ask` | `{"prompt":"Review the staged changes"}` | Wait for `output` and a `session_id`. Pass that ID as `session_id` to continue. |
 | `tny_ask` | `{"prompt":"Add a regression test","background":true}` | Get an `id` immediately. The job runs in a private snapshot and survives client and server exit. |
-| `tny_job` | `{"id":"JOB_ID"}` | Check `state`, `result` and `changes` from the same workspace. Use `tny jobs diff ID` and `tny jobs apply ID` to review and apply edits. |
+| `tny_job` | `{"id":"JOB_ID"}` | Check `state`, `result` and `changes` from the same workspace. |
+| `tny_job` | `{"id":"JOB_ID","action":"diff"}` | Read the job's `patch` before applying it. |
+| `tny_job` | `{"id":"JOB_ID","action":"apply"}` | Write the changes to the workspace. `revert` undoes them and `retry` reruns a failed job. |
 
-New turns and jobs use Tiny's default controller or the server's `--agent`. Pass an `agent` name to choose a saved specialist. The [background job requirements](#delegate-a-task) apply. With `--permission-mode ask`, Tiny denies commands that need confirmation. Use `--ephemeral` for foreground calls without saved sessions.
+New turns and jobs use Tiny's default controller or the server's `--agent`. Pass an `agent` name to choose a saved specialist. The [background job requirements](#delegate-a-task) apply. With `--permission-mode ask`, Tiny denies commands that need confirmation and refuses `apply`, `revert` and `retry`. Use `--ephemeral` for foreground calls without saved sessions.
 
 For Streamable HTTP, run `tny mcp --http` and connect to `http://127.0.0.1:8080/mcp`. Override either setting with `--host` or `--port`. Port `0` selects a free port and Tiny prints the endpoint on stderr. Set `TNY_MCP_TOKEN` to require an `Authorization: Bearer <token>` header. A non-loopback bind requires this token. Use a trusted network or a TLS proxy for remote access.
 

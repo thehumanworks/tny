@@ -26,7 +26,7 @@ use rmcp::{
         },
     },
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::sync::Arc;
 use tny_kernel::{controller, store};
@@ -57,6 +57,34 @@ struct Ask {
 struct Job {
     /// Job ID returned by tny_ask with background=true.
     id: String,
+    /// show returns status. diff returns the patch. apply writes it to the workspace and revert
+    /// undoes that. retry reruns a failed job. Review the diff before you apply.
+    #[serde(default)]
+    action: Action,
+}
+
+#[derive(Clone, Copy, Default, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "lowercase")]
+#[schemars(inline)]
+enum Action {
+    #[default]
+    Show,
+    Diff,
+    Apply,
+    Revert,
+    Retry,
+}
+
+impl Action {
+    fn word(self) -> &'static str {
+        match self {
+            Self::Show => "show",
+            Self::Diff => "diff",
+            Self::Apply => "apply",
+            Self::Revert => "revert",
+            Self::Retry => "retry",
+        }
+    }
 }
 
 #[tool_router(server_handler)]
@@ -71,12 +99,10 @@ impl Server {
         self.ask(ask, context).await.map_err(|e| format!("{e:#}"))
     }
 
-    /// Check a background job's state, result and whether it produced changes. Review changes with tny jobs diff ID before applying them.
+    /// Check a background job's state, result and whether it produced changes, or act on it. Review the patch with action=diff before action=apply.
     #[tool]
-    fn tny_job(&self, Parameters(job): Parameters<Job>) -> Result<CallToolResult, String> {
-        delegate::jobs(&self.cfg, &["show", &job.id])
-            .and_then(job_result)
-            .map_err(|e| format!("{e:#}"))
+    async fn tny_job(&self, Parameters(job): Parameters<Job>) -> Result<CallToolResult, String> {
+        self.job(job).await.map_err(|e| format!("{e:#}"))
     }
 }
 
@@ -90,6 +116,25 @@ fn job_result(output: delegate::Output) -> Result<CallToolResult> {
 }
 
 impl Server {
+    async fn job(&self, Job { id, action }: Job) -> Result<CallToolResult> {
+        ensure!(
+            !self.cfg.confirm || matches!(action, Action::Show | Action::Diff),
+            "--permission-mode ask refuses job {}: nobody can confirm it over MCP",
+            action.word()
+        );
+        let cfg = self.cfg.clone();
+        // Job actions read, write and sync files. Keep them off the async workers.
+        tokio::task::spawn_blocking(move || {
+            let output = delegate::jobs(&cfg, &[action.word(), &id])?;
+            if matches!(action, Action::Diff) {
+                let result = json!({"id":id, "patch":output.text});
+                return Ok(CallToolResult::structured(result));
+            }
+            job_result(output)
+        })
+        .await?
+    }
+
     async fn ask(&self, ask: Ask, context: RequestContext<RoleServer>) -> Result<CallToolResult> {
         ensure!(
             !ask.prompt.trim().is_empty() && ask.prompt.len() <= 4 << 20,
