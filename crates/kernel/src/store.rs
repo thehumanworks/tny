@@ -37,24 +37,30 @@ pub fn private(path: &Path) -> Result<File> {
         .with_context(|| format!("open {}", path.display()))
 }
 
-/// Write and sync a new file that a rename can then publish. A failure leaves
-/// nothing behind, and an existing file is never replaced.
-pub fn stage(path: &Path, data: impl AsRef<[u8]>, mode: Option<u32>) -> Result<()> {
+/// Write and sync `tmp`, then rename it, so `path` is always complete. A
+/// failure leaves no `tmp` behind, and an existing one is never replaced.
+pub fn publish_via(
+    tmp: &Path,
+    path: &Path,
+    data: impl AsRef<[u8]>,
+    mode: Option<u32>,
+) -> Result<()> {
     let mut f = OpenOptions::new()
         .create_new(true)
         .write(true)
         .mode(0o600)
-        .open(path)
-        .with_context(|| format!("create {}", path.display()))?;
+        .open(tmp)
+        .with_context(|| format!("create {}", tmp.display()))?;
     let result = (|| -> Result<()> {
         f.write_all(data.as_ref())?;
         if let Some(mode) = mode {
             f.set_permissions(fs::Permissions::from_mode(mode & 0o777))?;
         }
-        Ok(f.sync_all()?)
+        f.sync_all()?;
+        Ok(fs::rename(tmp, path)?)
     })();
     if result.is_err() {
-        let _ = fs::remove_file(path);
+        let _ = fs::remove_file(tmp);
     }
     result
 }
@@ -66,11 +72,7 @@ pub fn publish(path: &Path, data: impl AsRef<[u8]>) -> Result<()> {
     // A random name, because process IDs come back and a killed process can
     // leave its file.
     let tmp = dir.join(format!(".stage-{}", journal::id()?));
-    stage(&tmp, data, None)?;
-    if let Err(error) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(tmp);
-        return Err(error.into());
-    }
+    publish_via(&tmp, path, data, None)?;
     Ok(File::open(dir)?.sync_all()?)
 }
 

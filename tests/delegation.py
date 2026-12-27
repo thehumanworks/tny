@@ -476,10 +476,94 @@ def test_edits_while_applying():
                     assert not (project / "new").exists()
                 for name in victims:
                     (project / name).write_bytes(old[name])
+            # An editor that had the file open writes to the one swapped out.
+            (project / "a").write_bytes(old["a"])
+            with (project / "a").open("ab") as late:
+                process = pause(project, env, job, action, replaced, early)
+                late.write(b"mine\n")
+                late.flush()
+                process.send_signal(signal.SIGCONT)
+                _, error = process.communicate(timeout=30)
+            same(files(), {**old, "a": old["a"] + b"mine\n"})
+            assert process.returncode == 1 and state() == saved, error
+            assert b"conflicting changes in" in error, error
+            (project / "a").write_bytes(old["a"])
             # The refusals above leave nothing to repair.
             cli(project, env, "jobs", action, job)
             same(files(), new)
     print("ok  an edit saved during apply or revert survives and nothing else changes")
+
+
+def test_changes_around_apply():
+    with service(None) as (root, env):
+        project = root / "project"
+        (project / "kept").mkdir(parents=True)
+        (project / "kept/file").write_text("a\n")
+        big = project / "z"
+        original = b"x\n" * 20_000_000
+        big.write_bytes(original)
+        job = edit(
+            project,
+            env,
+            "echo job >> kept/file; mkdir made; echo job > made/file; echo job >> z",
+        )
+        record = next((root / ".tny").glob(f"workspaces/*/jobs/{job}/job.json"))
+        made = project / "made"
+        # Without permission to list a directory, it cannot be synced.
+        (project / "kept").chmod(0o311)
+
+        def during(change):
+            process = pause(
+                project,
+                env,
+                job,
+                "apply",
+                (made / "file").exists,
+                lambda: big.read_bytes() == original,
+            )
+            change()
+            process.send_signal(signal.SIGCONT)
+            _, error = process.communicate(timeout=30)
+            return process.returncode, error.decode()
+
+        def state():
+            return json.loads(cli(project, env, "jobs", "show", job).stdout)["state"]
+
+        def conflict():
+            shutil.rmtree(made)
+            (root / "mine").write_text("mine\n")
+            (root / "mine").rename(big)
+
+        code, error = during(conflict)
+        assert code == 1 and "conflicting changes" in error and state() == "done", error
+        assert big.read_text() == "mine\n" and not made.exists()
+        assert (project / "kept/file").read_text() == "a\n"
+        big.write_bytes(original)
+
+        code, error = during(lambda: made.rename(root / "made"))
+        assert code == 0 and state() == "applied" and not made.exists(), error
+        (root / "made").rename(made)
+        cli(project, env, "jobs", "revert", job)
+        made.rmdir()
+
+        # The files are in place, but their record cannot be replaced.
+        saved = root / "saved.json"
+
+        def block():
+            record.rename(saved)
+            record.mkdir()
+
+        code, error = during(block)
+        record.rmdir()
+        saved.rename(record)
+        assert code == 1 and big.read_bytes() != original
+        assert f"Run tny jobs apply {job} again to finish" in error, error
+        cli(project, env, "jobs", "apply", job)
+        assert state() == "applied"
+        cli(project, env, "jobs", "revert", job)
+        assert big.read_bytes() == original
+        (project / "kept").chmod(0o755)
+    print("ok  deleted folders and a failed record leave a job that can go on")
 
 
 def test_killed_apply():
@@ -517,6 +601,23 @@ def test_killed_apply():
             if action == "apply":
                 cli(project, env, "jobs", "revert", job)
         assert all(path.read_text() == "mine\n" for path in mine)
+
+        # Killed just after it swapped out an edit, before it could look at it.
+        record = next((root / ".tny").glob(f"workspaces/*/jobs/{job}/job.json"))
+        data = json.loads(record.read_text())
+        copy = project / f".stage-{job}-0"
+        for content, mode in [(b"", 0o644), (original[:-2], 0o644), (original, 0o755)]:
+            cli(project, env, "jobs", "apply", job)
+            record.write_text(json.dumps({**data, "state": "applying"}))
+            copy.write_bytes(content)
+            copy.chmod(mode)
+            for action in ["apply", "revert"]:
+                refused = cli(project, env, "jobs", action, job, status=1)
+                assert copy.name.encode() in refused.stderr, refused.stderr
+                assert copy.read_bytes() == content
+                assert copy.stat().st_mode & 0o777 == mode
+            copy.unlink()
+            cli(project, env, "jobs", "revert", job)
     print("ok  the next apply or revert removes what a killed one left")
 
 
@@ -760,6 +861,7 @@ if __name__ == "__main__":
     test_overlapping_jobs()
     test_busy()
     test_edits_while_applying()
+    test_changes_around_apply()
     test_killed_apply()
     test_remove()
     test_remove_waits()

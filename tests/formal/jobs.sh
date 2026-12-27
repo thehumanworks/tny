@@ -27,12 +27,14 @@ check() {
     grep -E 'No error has been found|distinct states found' log
 }
 for base in Same Chain; do
-    check Guard "$base" FALSE FALSE INVARIANT "Conforms Resolvable Whole Unchanged Settles Tidy"
-    check Guard "$base" FALSE TRUE INVARIANT "Conforms Kept Unchanged Settles Tidy"
+    check Guard "$base" FALSE FALSE INVARIANT "Conforms Replaces Restores Resolvable Whole Unchanged Settles Tidy"
+    check Guard "$base" FALSE TRUE INVARIANT "Conforms Replaces Restores Kept Unchanged Settles Tidy"
     check Guard "$base" TRUE FALSE INVARIANT "Conforms Whole Tidy"
     check Guard "$base" TRUE FALSE PROPERTY Untangles
-    # Checking only at the start lets a command overwrite a later edit.
+    # Without a look at what was swapped out, a command deletes a late edit.
     check Blind "$base" FALSE TRUE INVARIANT Kept Kept
+    # So does one that takes every copy left by a crash for its own.
+    check Careless "$base" FALSE TRUE INVARIANT Kept Kept
     # Stopping at a conflict without undoing leaves a job that cannot go on.
     check Stop "$base" FALSE TRUE INVARIANT Settles Settles
     # Without a guard, another job can overwrite a file that recovery needs.

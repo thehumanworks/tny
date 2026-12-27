@@ -456,7 +456,12 @@ pub fn jobs(cfg: &Config, args: &[&str]) -> Result<Output> {
                 job.save(&dir)
             })?;
             job.state = if reverse { State::Done } else { State::Applied };
-            job.save(&dir)?;
+            job.save(&dir).with_context(|| {
+                format!(
+                    "every file is in place, but job {id} may still be recorded as partway. \
+                     Run tny jobs {action} {id} again to finish"
+                )
+            })?;
         }
         _ => bail!("use jobs list, show, diff, retry, apply, revert or remove ID"),
     }

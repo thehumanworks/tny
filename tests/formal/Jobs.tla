@@ -1,27 +1,34 @@
 ------------------------------ MODULE Jobs ------------------------------
 \* Applying and reverting the edits of two background jobs. A command stages a
-\* copy of every new version, checks every file, then replaces one file at a
-\* time. If anything fails it puts back what it replaced. It may die between any
-\* two steps. The outcome of every command is generated from Rust as RustJobs.
+\* copy of every new version, checks every file, then swaps one file at a time
+\* with its copy and compares what came out. The old files stay as copies until
+\* all are replaced. If anything fails it puts back what it replaced. It may die
+\* between any two steps. The outcomes of every command, of replacing one file
+\* and of putting files back are generated from Rust as RustJobs.
 \*
 \* Job 1 changes file 1 and adds file 2. Job 2 changes file 1. A file holds 0
 \* for its original version, the number of the job that wrote it or 3 for an
 \* edit by the user. Job 2 started from the original files ("Same") or from
-\* job 1's result ("Chain"). Checking and replacing a file is one step, because
-\* the command swaps the files and looks at the one it got back.
+\* job 1's result ("Chain").
 EXTENDS Naturals, RustJobs
 CONSTANTS Design, Base, Upgrade, Edits
 VARIABLES file, state, holder, todo, old,
   phase,   \* What the running command does: "Stage", "Write" or "Undo".
   was,     \* The record to restore if it fails.
   done,    \* The files it has replaced.
-  copies,  \* Staged copies on disk, as <<job, file>>.
+  busy,    \* The file it has swapped but not compared yet, or 0.
+  copy,    \* What copy[job][file] on disk holds, Part of a version or None.
   mine,    \* The file the user edited, or 0.
   killed   \* Whether any command died.
-run == <<phase, was, done>>
-vars == <<file, state, holder, todo, old, run, copies, mine, killed>>
+run == <<phase, was, done, busy>>
+vars == <<file, state, holder, todo, old, run, copy, mine, killed>>
 
 Jobs == {1, 2}
+Part == 8
+None == 9
+NoCopies == [f \in {1, 2} |-> None]
+\* The original of file 2 is no file.
+Absent(f, v) == f = 2 /\ v = 0
 Touched(j) == IF j = 1 THEN {1, 2} ELSE {1}
 Version(j, after) == IF after THEN j ELSE IF j = 2 /\ Base = "Chain" THEN 1 ELSE 0
 Partial(j) == state[j] \in {"Applying", "Reverting"}
@@ -30,8 +37,8 @@ Partial(j) == state[j] \in {"Applying", "Reverting"}
 Init == /\ file = IF Base = "Chain" THEN <<1, 1>> ELSE <<0, 0>>
         /\ state = <<IF Base = "Chain" THEN "Applied" ELSE "Done", "Done">>
         /\ holder = 0 /\ todo = {} /\ old = Upgrade
-        /\ phase = "Stage" /\ was = "Done" /\ done = {}
-        /\ copies = {} /\ mine = 0 /\ killed = FALSE
+        /\ phase = "Stage" /\ was = "Done" /\ done = {} /\ busy = 0
+        /\ copy = [j \in Jobs |-> NoCopies] /\ mine = 0 /\ killed = FALSE
 
 \* Each file must hold the version to replace. A job that stopped partway may
 \* already have replaced it.
@@ -45,69 +52,95 @@ Clear(j) == old \/ Design = "None" \/ Partial(j)
 Allowed(j, revert) == /\ Partial(j) \/ (revert <=> state[j] = "Applied")
                       /\ Clear(j) /\ Fits(j, revert)
 
-Others(j) == {c \in copies : c[1] # j}
+\* Any other copy may be an edit that was swapped out just before a crash.
+Ours(j) == \A f \in Touched(j) :
+  copy[j][f] \in {None, Part, Version(j, TRUE), Version(j, FALSE)}
 Begin(j, revert) ==
   /\ holder = 0 /\ Allowed(j, revert) /\ holder' = j
+  /\ Design = "Careless" \/ Ours(j)
   /\ state' = [state EXCEPT ![j] = IF revert THEN "Reverting" ELSE "Applying"]
   /\ todo' = {f \in Touched(j) : file[f] # Version(j, ~revert)}
-  /\ phase' = "Stage" /\ was' = state[j] /\ done' = {}
-  /\ copies' = Others(j)
+  /\ phase' = "Stage" /\ was' = state[j] /\ done' = {} /\ busy' = 0
+  /\ copy' = [copy EXCEPT ![j] = NoCopies]
   /\ UNCHANGED <<file, old, mine, killed>>
 
-New(f) == Version(holder, state[holder] = "Applying")
-Old(f) == Version(holder, state[holder] = "Reverting")
-\* The original of file 2 is no file, so there is nothing to stage for it.
-Unstaged == {f \in todo : <<holder, f>> \notin copies /\ ~(f = 2 /\ New(f) = 0)}
-Conflict == \E f \in todo : file[f] # Old(f)
+Reverts == state[holder] = "Reverting"
+New(f) == Version(holder, ~Reverts)
+Old(f) == Version(holder, Reverts)
+Unstaged == {f \in todo : copy[holder][f] # New(f) /\ ~Absent(f, New(f))}
+Conflict == busy = 0 /\ \E f \in todo : file[f] # Old(f)
 
 Stage == /\ holder # 0 /\ phase = "Stage"
-         /\ \E f \in Unstaged : copies' = copies \cup {<<holder, f>>}
+         /\ \E f \in Unstaged :
+              copy' = [copy EXCEPT ![holder][f] = IF @ = None THEN Part ELSE New(f)]
          /\ UNCHANGED <<file, state, holder, todo, old, run, mine, killed>>
-Check == /\ holder # 0 /\ phase = "Stage" /\ Unstaged = {}
-         /\ Design = "Blind" \/ ~Conflict
+Check == /\ holder # 0 /\ phase = "Stage" /\ Unstaged = {} /\ ~Conflict
          /\ phase' = "Write"
-         /\ UNCHANGED <<file, state, holder, todo, old, was, done, copies, mine, killed>>
-Write == /\ holder # 0 /\ phase = "Write"
-         /\ \E f \in todo :
-              /\ Design = "Blind" \/ file[f] = Old(f)
-              /\ file' = [file EXCEPT ![f] = New(f)]
-              /\ todo' = todo \ {f} /\ done' = done \cup {f}
-              /\ copies' = copies \ {<<holder, f>>}
-         /\ UNCHANGED <<state, holder, old, phase, was, mine, killed>>
+         /\ UNCHANGED <<file, state, holder, todo, old, was, done, busy, copy, mine, killed>>
+\* The user can edit the file at any time before this, also after a last check.
+\* The swap itself only fails if a file is missing or in the way.
+Swap == /\ holder # 0 /\ phase = "Write" /\ busy = 0
+        /\ \E f \in todo :
+             /\ Absent(f, file[f]) <=> Absent(f, Old(f))
+             /\ file' = [file EXCEPT ![f] = New(f)]
+             /\ copy' = [copy EXCEPT ![holder][f] = IF Absent(f, Old(f)) THEN None ELSE file[f]]
+             /\ busy' = f
+        /\ UNCHANGED <<state, holder, todo, old, phase, was, done, mine, killed>>
+Compare ==
+  /\ holder # 0 /\ busy # 0 /\ busy' = 0
+  /\ LET out == copy[holder][busy] IN
+     IF Design = "Blind" \/ out \in {None, Old(busy)}
+     THEN /\ todo' = todo \ {busy} /\ done' = done \cup {busy}
+          /\ UNCHANGED <<file, copy, phase>>
+     ELSE /\ file' = [file EXCEPT ![busy] = out]
+          /\ copy' = [copy EXCEPT ![holder][busy] = IF Absent(busy, New(busy)) THEN None ELSE New(busy)]
+          /\ phase' = "Undo" /\ UNCHANGED <<todo, done>>
+  /\ UNCHANGED <<state, holder, old, was, mine, killed>>
+Discard == /\ holder # 0 /\ phase = "Write" /\ busy = 0 /\ todo = {}
+           /\ copy[holder] # NoCopies /\ copy' = [copy EXCEPT ![holder] = NoCopies]
+           /\ UNCHANGED <<file, state, holder, todo, old, run, mine, killed>>
 Settled(s) == IF s = "Applying" THEN "Applied" ELSE "Done"
-Finish == /\ holder # 0 /\ phase = "Write" /\ todo = {} /\ holder' = 0
+Finish == /\ holder # 0 /\ phase = "Write" /\ busy = 0 /\ todo = {}
+          /\ copy[holder] = NoCopies /\ holder' = 0
           /\ state' = [state EXCEPT ![holder] = Settled(@)]
-          /\ UNCHANGED <<file, todo, old, run, copies, mine, killed>>
+          /\ UNCHANGED <<file, todo, old, run, copy, mine, killed>>
 
 \* After an update, a command that dies or fails is run again until it gets
 \* through.
 Unlucky == Upgrade => old
 \* An edit by the user stops the command, and so may a full disk at any time.
+\* Failing to swap an edit back counts the file as replaced.
 Fail == /\ holder # 0 /\ phase # "Undo" /\ (Conflict \/ Unlucky)
+        /\ busy' = 0 /\ done' = IF busy = 0 THEN done ELSE done \cup {busy}
         /\ IF Design = "Stop"
-           THEN holder' = 0 /\ todo' = {} /\ copies' = Others(holder) /\ UNCHANGED phase
-           ELSE phase' = "Undo" /\ UNCHANGED <<holder, todo, copies>>
-        /\ UNCHANGED <<file, state, old, was, done, mine, killed>>
-\* A file the user edited after it was replaced stays as it is.
+           THEN /\ holder' = 0 /\ todo' = {} /\ UNCHANGED phase
+                /\ copy' = [copy EXCEPT ![holder] = NoCopies]
+           ELSE phase' = "Undo" /\ UNCHANGED <<holder, todo, copy>>
+        /\ UNCHANGED <<file, state, old, was, mine, killed>>
+\* The old file is put back from its copy, or written again if that is gone. A
+\* file the user edited after it was replaced stays as it is.
 Undo == /\ holder # 0 /\ phase = "Undo"
         /\ \E f \in done :
-             /\ file' = [file EXCEPT ![f] = IF @ = New(f) THEN Old(f) ELSE @]
              /\ done' = done \ {f}
-        /\ UNCHANGED <<state, holder, todo, old, phase, was, copies, mine, killed>>
+             /\ IF file[f] # New(f) THEN UNCHANGED <<file, copy>>
+                ELSE /\ file' = [file EXCEPT ![f] =
+                          IF copy[holder][f] = None THEN Old(f) ELSE copy[holder][f]]
+                     /\ copy' = [copy EXCEPT ![holder][f] = None]
+        /\ UNCHANGED <<state, holder, todo, old, phase, was, busy, mine, killed>>
 Undone == /\ holder # 0 /\ phase = "Undo" /\ done = {} /\ holder' = 0 /\ todo' = {}
           /\ state' = [state EXCEPT ![holder] = was]
-          /\ copies' = Others(holder)
+          /\ copy' = [copy EXCEPT ![holder] = NoCopies]
           /\ UNCHANGED <<file, old, run, mine, killed>>
 
 Crash == /\ holder # 0 /\ Unlucky /\ holder' = 0 /\ todo' = {} /\ killed' = TRUE
-         /\ UNCHANGED <<file, state, old, run, copies, mine>>
+         /\ UNCHANGED <<file, state, old, run, copy, mine>>
 Update == /\ old /\ holder = 0 /\ old' = FALSE
-          /\ UNCHANGED <<file, state, holder, todo, run, copies, mine, killed>>
+          /\ UNCHANGED <<file, state, holder, todo, run, copy, mine, killed>>
 UserEdit == /\ Edits /\ mine = 0
             /\ \E f \in {1, 2} : file' = [file EXCEPT ![f] = 3] /\ mine' = f
-            /\ UNCHANGED <<state, holder, todo, old, run, copies, killed>>
+            /\ UNCHANGED <<state, holder, todo, old, run, copy, killed>>
 
-Work == Stage \/ Check \/ Write \/ Finish \/ Undo \/ Undone
+Work == Stage \/ Check \/ Swap \/ Compare \/ Discard \/ Finish \/ Undo \/ Undone
 Next == (\E j \in Jobs, r \in BOOLEAN : Begin(j, r))
         \/ Work \/ Fail \/ Crash \/ Update \/ UserEdit
 \* The user keeps trying every command that is not refused.
@@ -124,13 +157,24 @@ Outcome(j, r) ==
 Conforms == holder = 0 /\ ~old =>
   \A j \in Jobs, r \in BOOLEAN : Step(Base, <<file, state>>, j, r) = Outcome(j, r)
 
+\* Replacing a file either puts the new version in place or changes nothing.
+Replaces == holder # 0 /\ phase = "Write" /\ busy = 0 => \A f \in todo :
+  Swapped(Base, holder, Reverts, f, file[f]) =
+    IF file[f] = Old(f) THEN <<New(f), TRUE>> ELSE <<file[f], FALSE>>
+\* Putting files back changes only those that still hold the new version.
+Restores == holder # 0 /\ phase = "Undo" /\ (\A f \in done : copy[holder][f] \in {None, Old(f)}) =>
+  Restored(Base, holder, Reverts, done, file) =
+    [f \in {1, 2} |-> IF f \in done /\ file[f] = New(f) THEN Old(f) ELSE file[f]]
+
 \* A job that stopped partway can always be finished or undone.
 Resolvable == holder = 0 => \A j \in Jobs : Partial(j) => Allowed(j, TRUE) /\ Allowed(j, FALSE)
 \* Separate jobs never overwrite each other's applied files.
 Whole == Base = "Same" =>
   \A j \in Jobs : state[j] = "Applied" => \A f \in Touched(j) : file[f] = j
-\* An edit by the user is never overwritten.
-Kept == mine # 0 => file[mine] = 3
+\* An edit by the user is never overwritten. It can be in the copy while a
+\* command runs, and only a crash can leave it there.
+Kept == mine # 0 => \/ file[mine] = 3
+                    \/ (holder # 0 \/ killed) /\ \E j \in Jobs : copy[j][mine] = 3
 \* A command that was refused or failed changed nothing. The user's own edit is
 \* the only difference there can be.
 Unchanged == \A j \in Jobs :
@@ -138,8 +182,9 @@ Unchanged == \A j \in Jobs :
   /\ Base = "Same" /\ state[j] = "Applied" => \A f \in Touched(j) : f = mine \/ file[f] = j
 \* Only a command that died leaves its job partway.
 Settles == holder = 0 /\ ~killed => \A j \in Jobs : ~Partial(j)
-\* Staged copies belong to a job that is partway, so apply or revert removes them.
-Tidy == \A c \in copies : Partial(c[1])
+\* Copies belong to a job that is partway, so apply or revert removes them. Only
+\* an edit by the user can make one that they refuse to remove.
+Tidy == \A j \in Jobs : (copy[j] # NoCopies => Partial(j)) /\ (mine = 0 => Ours(j))
 \* Jobs entangled by an older release come apart again.
 Untangles == <>[]Resolvable
 =========================================================================

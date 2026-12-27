@@ -225,31 +225,32 @@ fn matches_file(path: &Path, blobs: &Path, version: Option<&Version>) -> Result<
         && fs::symlink_metadata(path).is_ok_and(|now| stamp(&now) == stamp(&meta)))
 }
 
-struct Edit {
+pub struct Edit {
     path: PathBuf,
-    // The new version waits here, beside the file it replaces. The name holds
-    // the job's random ID, so a later run finds what a killed one left.
+    // The new version waits here, beside the file it replaces, and the old one
+    // stays here until every file is replaced. The name holds the job's random
+    // ID, so a later run finds what a killed one left.
     stage: PathBuf,
     from: Option<Version>,
     to: Option<Version>,
     pending: bool,
+    // The path holds the new version.
+    done: bool,
 }
 
 impl Edit {
-    fn check(&self, blobs: &Path) -> Result<()> {
-        ensure!(
-            matches_file(&self.path, blobs, self.from.as_ref())?,
-            self.conflict()
-        );
-        Ok(())
-    }
-
     fn conflict(&self) -> String {
         format!("conflicting changes in {}", self.path.display())
     }
 
+    /// Where a copy is written before it is complete. It is never swapped, so
+    /// only here can Tiny's own copy be cut short.
+    fn part(&self) -> PathBuf {
+        self.stage.with_extension("part")
+    }
+
     /// Prepare the new version. Adds the directories it had to create to `made`.
-    fn stage(&self, blobs: &Path, made: &mut Vec<PathBuf>) -> Result<()> {
+    pub fn stage(&self, blobs: &Path, made: &mut Vec<PathBuf>) -> Result<()> {
         let Some(version) = &self.to else {
             return Ok(());
         };
@@ -259,17 +260,25 @@ impl Edit {
         made.extend(missing.into_iter().rev());
         fs::create_dir_all(dir)?;
         let bytes = fs::read(blobs.join(&version.blob))?;
-        store::stage(&self.stage, bytes, Some(version.mode))
+        store::publish_via(&self.part(), &self.stage, bytes, Some(version.mode))
+    }
+
+    fn check(&self, blobs: &Path) -> Result<bool> {
+        matches_file(&self.path, blobs, self.from.as_ref())
+    }
+
+    /// Whether the file that was swapped out is the old version.
+    fn intact(&self, blobs: &Path) -> bool {
+        fs::symlink_metadata(&self.stage).is_err()
+            || matches_file(&self.stage, blobs, self.from.as_ref()).unwrap_or(false)
     }
 
     /// Put the new version in place, or change nothing and return false if the
-    /// file no longer holds the old one.
-    fn replace(&self, blobs: &Path) -> Result<bool> {
-        let from = self.from.as_ref();
-        if !matches_file(&self.path, blobs, from)? {
-            return Ok(false);
-        }
-        let swap = from.is_some() && self.to.is_some();
+    /// file no longer holds the old one. The file may have changed since it was
+    /// checked.
+    pub fn swap(&mut self, blobs: &Path) -> Result<bool> {
+        use std::io::ErrorKind::{AlreadyExists, NotFound};
+        let swap = self.from.is_some() && self.to.is_some();
         let (a, b) = if self.to.is_some() {
             (&self.stage, &self.path)
         } else {
@@ -277,52 +286,61 @@ impl Edit {
         };
         match store::rename_keeping(a, b, swap) {
             Ok(true) => {}
-            // Some filesystems cannot swap. An edit saved since the check
-            // above is lost there.
+            // Some filesystems cannot swap. An edit saved since the check is
+            // lost there.
             Ok(false) if self.to.is_some() => fs::rename(a, b)?,
             Ok(false) => fs::remove_file(a)?,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
+            Err(e) if matches!(e.kind(), AlreadyExists | NotFound) => return Ok(false),
             Err(e) => return Err(e.into()),
         }
-        // What was replaced is now the staged file. It may be a later edit.
-        if from.is_some() && fs::symlink_metadata(&self.stage).is_ok() {
-            if !matches_file(&self.stage, blobs, from).unwrap_or(false) {
-                store::rename_keeping(b, a, swap)?;
-                return Ok(false);
-            }
-            fs::remove_file(&self.stage)?;
+        self.done = true;
+        if self.intact(blobs) {
+            return Ok(true);
         }
-        Ok(true)
+        store::rename_keeping(b, a, swap)?;
+        self.done = false;
+        Ok(false)
     }
 
+    // A directory that is gone or cannot be read cannot be synced.
     fn sync(&self) -> Result<()> {
-        Ok(fs::File::open(self.path.parent().unwrap())?.sync_all()?)
+        if let Ok(dir) = fs::File::open(self.path.parent().unwrap()) {
+            dir.sync_all()?;
+        }
+        Ok(())
     }
 
-    /// Delete this job's staged copy, which may be cut short. Anything else
-    /// under that name belongs to the user.
-    fn clear(&self, blobs: &Path) -> Result<()> {
-        let Ok(meta) = fs::symlink_metadata(&self.stage) else {
-            return Ok(());
-        };
-        let mut ours = false;
-        if meta.is_file() {
-            let bytes = fs::read(&self.stage)?;
+    /// Delete this job's copies. Anything else under their names belongs to
+    /// the user. It can be an edit that was swapped out just before a crash.
+    pub fn clear(&self, blobs: &Path) -> Result<()> {
+        for copy in [self.stage.clone(), self.part()] {
+            let Ok(meta) = fs::symlink_metadata(&copy) else {
+                continue;
+            };
+            let mut ours = false;
             for version in [&self.from, &self.to].into_iter().flatten() {
-                ours |= fs::read(blobs.join(&version.blob))?.starts_with(&bytes);
+                ours |= if copy == self.stage {
+                    matches_file(&copy, blobs, Some(version))?
+                } else {
+                    meta.is_file()
+                        && fs::read(blobs.join(&version.blob))?.starts_with(&fs::read(&copy)?)
+                };
             }
+            ensure!(
+                ours,
+                "{} is not Tiny's copy and may be your edit of {}. \
+                 Move it, then run the command again",
+                copy.display(),
+                self.path.display()
+            );
+            fs::remove_file(copy)?;
         }
-        ensure!(
-            ours,
-            "Tiny did not write {}. Move it, then run the command again",
-            self.stage.display()
-        );
-        Ok(fs::remove_file(&self.stage)?)
+        Ok(())
     }
 }
 
 // Preflight the whole set. An interrupted job may hold either version of each file.
-fn plan(cfg: &Config, dir: &Path, reverse: bool, interrupted: bool) -> Result<Vec<Edit>> {
+pub fn plan(cfg: &Config, dir: &Path, reverse: bool, interrupted: bool) -> Result<Vec<Edit>> {
     let changes: Vec<Change> = serde_json::from_slice(&fs::read(dir.join("files.json"))?)?;
     let id = dir.file_name().unwrap().display();
     let blobs = dir.join("blobs");
@@ -353,10 +371,9 @@ fn plan(cfg: &Config, dir: &Path, reverse: bool, interrupted: bool) -> Result<Ve
             path,
             from,
             to,
+            done: false,
         };
-        if edit.pending {
-            edit.check(&blobs)?;
-        }
+        ensure!(!edit.pending || edit.check(&blobs)?, edit.conflict());
         edits.push(edit);
     }
     Ok(edits)
@@ -383,51 +400,64 @@ pub fn apply(
         edit.clear(&blobs)?;
     }
     edits.retain(|edit| edit.pending);
-    // Each atomic replacement leaves exactly one of the two known versions
-    // for recovery. Staged copies exist only while the job is partway.
-    partway(true)?;
     let mut made = Vec::new();
-    let mut written = 0;
     let result = (|| -> Result<()> {
+        // Each atomic replacement leaves exactly one of the two known versions
+        // for recovery. Staged copies exist only while the job is partway.
+        partway(true)?;
         // Writing is slow. Do all of it before the first replacement, then
         // look for edits saved meanwhile.
         for edit in &edits {
             edit.stage(&blobs, &mut made)?;
         }
         for edit in &edits {
-            edit.check(&blobs)?;
+            ensure!(edit.check(&blobs)?, edit.conflict());
+        }
+        for edit in &mut edits {
+            ensure!(edit.check(&blobs)? && edit.swap(&blobs)?, edit.conflict());
         }
         for edit in &edits {
-            ensure!(edit.replace(&blobs)?, edit.conflict());
-            written += 1;
+            // A program that had the old file open may have written to it.
+            ensure!(edit.intact(&blobs), edit.conflict());
+            edit.clear(&blobs)?;
         }
         edits.iter().try_for_each(Edit::sync)
     })();
     let Err(error) = result else {
         return Ok(());
     };
-    let undone = (|| -> Result<()> {
-        for edit in edits[..written].iter_mut().rev() {
-            std::mem::swap(&mut edit.from, &mut edit.to);
-            edit.stage(&blobs, &mut made)?;
-            // This leaves a file that changed again after it was replaced.
-            edit.replace(&blobs)?;
-        }
-        for edit in &edits {
-            edit.clear(&blobs)?;
-        }
-        edits[..written].iter().try_for_each(Edit::sync)?;
-        for dir in made.iter().rev() {
-            let _ = fs::remove_dir(dir);
-        }
-        partway(false)
-    })();
-    match undone {
-        Ok(()) => Err(error),
-        Err(undo) => Err(anyhow!(
-            "{error:#}. Undoing the finished edits failed, so the job stopped partway: {undo:#}"
-        )),
+    undo(&mut edits, &blobs, made)
+        .and_then(|()| partway(false))
+        .map_err(|undo| {
+            anyhow!(
+                "{error:#}. Undoing that failed too, so the job may have stopped partway: {undo:#}"
+            )
+        })?;
+    Err(error)
+}
+
+/// Restore every file that was replaced and delete the staged copies. Goes on
+/// after a failure and returns the first one.
+pub fn undo(edits: &mut [Edit], blobs: &Path, mut made: Vec<PathBuf>) -> Result<()> {
+    let mut result = Ok(());
+    for edit in edits.iter_mut().rev().filter(|edit| edit.done) {
+        std::mem::swap(&mut edit.from, &mut edit.to);
+        let staged = if fs::symlink_metadata(&edit.stage).is_ok() {
+            Ok(())
+        } else {
+            edit.stage(blobs, &mut made)
+        };
+        // A file that changed again after it was replaced stays as it is.
+        let restored = staged.and_then(|()| Ok(edit.check(blobs)? && edit.swap(blobs)?));
+        result = result.and(restored.map(drop));
     }
+    for edit in &*edits {
+        result = result.and(edit.clear(blobs)).and(edit.sync());
+    }
+    for dir in made.iter().rev() {
+        let _ = fs::remove_dir(dir);
+    }
+    result
 }
 
 #[test]
