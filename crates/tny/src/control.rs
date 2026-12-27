@@ -49,13 +49,24 @@ pub fn remove(cfg: &Config, id: &str) -> Result<()> {
     // Mail goes last. Mail without a session is left from a deletion that
     // stopped there, so running it again only has the mail to delete.
     let mail = dir.join("mail").join(id);
-    let stopped = store::name(id).is_ok()
-        && !cfg.root.join("runs").join(id).try_exists()?
-        && mail.try_exists()?;
+    let run = cfg.root.join("runs").join(id);
+    not_link(&run)?;
+    not_link(&mail)?;
+    let stopped = store::name(id).is_ok() && !run.try_exists()? && mail.try_exists()?;
     if !stopped {
         journal::remove(&cfg.root, &cfg.workspace().key(), id)?;
     }
     remove_mail(&mail).context("could not delete the session's peer mail, run the command again")
+}
+/// Deleting a link would report success and leave the data it leads to.
+pub fn not_link(path: &Path) -> Result<()> {
+    ensure!(
+        !path.is_symlink(),
+        "{} is a link, so nothing was deleted. Replace it with its folder or delete the link, \
+         then run the command again",
+        path.display()
+    );
+    Ok(())
 }
 // Peer mail addressed to a removed session has no other reader.
 fn remove_mail(dir: &Path) -> Result<()> {

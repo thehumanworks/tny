@@ -588,6 +588,14 @@ def test_remove_waits():
         def state(name):
             save(json.dumps({**json.loads(data), "state": name}))
 
+        # Deleting a link would leave the data that it leads to.
+        directory.rename(root / "moved")
+        directory.symlink_to(root / "moved")
+        refused = cli(project, env, "jobs", "remove", job, status=1)
+        assert b"is a link" in refused.stderr and record.read_text() == data
+        directory.unlink()
+        (root / "moved").rename(directory)
+
         # A worker holds the lock for a moment after it reported its result. In
         # that time the job can also start a new run.
         for change, held, expected in [

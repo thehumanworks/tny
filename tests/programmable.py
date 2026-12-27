@@ -254,6 +254,15 @@ def test_interrupted_session_removal():
         (letter,) = (root / ".tny").glob(f"workspaces/*/mail/{victim}/*.json")
         mail, text = letter.parent, letter.read_text()
 
+        # Deleting a link would leave the data that it leads to.
+        for path in [directory, mail]:
+            path.rename(root / "moved")
+            path.symlink_to(root / "moved")
+            assert b"is a link" in remove(status=1).stderr
+            assert (directory / "events.jsonl").exists() and letter.exists()
+            path.unlink()
+            (root / "moved").rename(path)
+
         # Stopped before the last step on the session, then on its mail.
         for name in ["events.jsonl", "session.json"]:
             (directory / name).unlink()

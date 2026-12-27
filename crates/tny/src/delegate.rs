@@ -384,6 +384,7 @@ pub fn jobs(cfg: &Config, args: &[&str]) -> Result<Output> {
         return Ok(Output::success(status.to_string()));
     }
     if *action == "remove" {
+        control::not_link(&dir)?;
         remove(cfg, &root, &dir)?;
         return Ok(Output::success(format!("removed job {id}")));
     }
