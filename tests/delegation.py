@@ -1,5 +1,6 @@
 """Exercise terminal delegation and detached workers with no external service."""
 
+import contextlib
 import fcntl
 import hashlib
 import json
@@ -351,6 +352,22 @@ end""")
     return job
 
 
+def test_executable_bits():
+    with service(None) as (root, env):
+        project = root / "project"
+        project.mkdir()
+        target = project / "run.sh"
+        target.write_text("exit\n")
+        # Everyone who may read the file may run it. The rest of the mode stays.
+        for change, before, after in [("-x", 0o750, 0o640), ("+x", 0o640, 0o750)]:
+            target.chmod(before)
+            job = edit(project, env, f"chmod {change} run.sh")
+            for action, mode in [("apply", after), ("revert", before)]:
+                cli(project, env, "jobs", action, job)
+                assert target.stat().st_mode & 0o777 == mode, (change, action)
+    print("ok  a job can add and remove the executable bit")
+
+
 def test_two_partway_jobs():
     with service(None) as (root, env):
         project = root / "project"
@@ -593,6 +610,58 @@ def test_busy():
     print(
         "ok  diff needs no lock and other actions wait briefly for a worker to finish"
     )
+
+
+def test_apply_after_wait():
+    """An apply that waited for another one must see the state that it left."""
+    with service(None) as (root, env):
+        project = root / "project"
+        project.mkdir()
+        target = project / "file"
+        target.write_text("original\n")
+        job = edit(project, env, "echo changed > file")
+        record = next((root / ".tny").glob(f"workspaces/*/jobs/{job}/job.json"))
+        cli(project, env, "jobs", "apply", job)
+        applied = record.read_bytes()
+        cli(project, env, "jobs", "revert", job)
+        done = record.read_bytes()
+        error = b"job busy"
+        # A slow machine can use up the two seconds that an apply waits.
+        while b"job busy" in error:
+            target.write_text("original\n")
+            record.unlink()
+            os.mkfifo(record)
+            with (record.parent / "lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                process = subprocess.Popen(
+                    [BIN, "jobs", "apply", job],
+                    cwd=project,
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
+                # Every read before the lock is free gets the old state.
+                limit = None
+                while limit is None or time.monotonic() < limit:
+                    assert process.poll() is None or limit, process.stderr.read()
+                    # This fails unless the apply has the pipe open.
+                    with contextlib.suppress(OSError):
+                        pipe = os.open(record, os.O_WRONLY | os.O_NONBLOCK)
+                        limit = limit or time.monotonic() + 0.5
+                        try:
+                            os.write(pipe, done)
+                        finally:
+                            os.close(pipe)
+                    time.sleep(0.01)
+                # The other apply finishes and lets go of the job.
+                target.write_text("changed\n")
+                record.unlink()
+                record.write_bytes(applied)
+            _, error = process.communicate(timeout=30)
+            assert process.returncode == 1
+        assert b"job already in requested state" in error, error
+        assert target.read_text() == "changed\n"
+    print("ok  an apply that waited for another one reads the job again")
 
 
 def test_edits_while_applying():
@@ -1138,10 +1207,12 @@ if __name__ == "__main__":
     test_launch_failure()
     test_recovery()
     test_overlapping_jobs()
+    test_executable_bits()
     test_two_partway_jobs()
     test_partway_conflict()
     test_agent_removal()
     test_busy()
+    test_apply_after_wait()
     test_edits_while_applying()
     test_changes_around_apply()
     test_killed_apply()

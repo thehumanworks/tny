@@ -420,7 +420,33 @@ def test_interrupted_session_removal():
                 file.write(info)
             assert "just removed" in sender.result()
         assert not directory.exists() and not mail.exists()
-    print("ok  an interrupted session removal can be finished and leaves no peer mail")
+
+        # Remove a session after `--resume` has found it. The list goes on to
+        # another one behind it, where the pipe holds it.
+        directory.mkdir()
+        (directory / "session.json").write_text(info)
+        (directory / "events.jsonl").touch()
+        extra = 0
+        while (
+            last := [entry.name for entry in os.scandir(directory.parent)][-1]
+        ) == victim:
+            (directory.parent / f"z{extra}").mkdir()
+            extra += 1
+        held = directory.parent / last / "session.json"
+        held.unlink(missing_ok=True)
+        os.link(pipe, held)
+        with ThreadPoolExecutor(1) as pool:
+            resumed = pool.submit(
+                cli, root, env, "ask", "--resume", victim, "more", status=1
+            )
+            with reader() as file:
+                remove()
+                file.write(info)
+            assert b"unknown session" in resumed.result().stderr
+        assert not directory.exists()
+    print(
+        "ok  an interrupted session removal can be finished, leaves no peer mail and is not undone by a resume"
+    )
 
 
 def test_failed_session_removal():
