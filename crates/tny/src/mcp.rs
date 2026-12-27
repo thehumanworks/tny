@@ -44,12 +44,14 @@ struct Ask {
     /// Self-contained assignment for Tiny. Must be nonblank and at most 4 MiB in UTF-8 bytes.
     prompt: String,
     /// Start a detached job in a private Git snapshot and immediately return a job ID for tny_job.
+    /// Requires a saved local workspace in auto permission mode.
     #[serde(default)]
     background: bool,
     /// Saved agent name for a new turn or job, not a file path.
     agent: Option<String>,
     /// Resume a foreground turn with an explicit saved session ID, not "last" or a job ID.
     /// Omit agent. Leave background unset or false. Omit session_id to start fresh.
+    /// In ephemeral mode, session_id is null in the result and you cannot resume a session.
     session_id: Option<String>,
 }
 
@@ -95,7 +97,9 @@ impl Action {
 
 #[tool_router(server_handler)]
 impl Server {
-    /// Ask Tiny to work in the server workspace. Returns output and session_id, or a job ID for background work. Can execute commands and edit files.
+    /// Ask Tiny to work in the server workspace. Can execute commands and edit files.
+    /// Foreground turns return output and session_id. In ephemeral mode, session_id is null and you cannot resume a session.
+    /// Background jobs return a job ID and require a saved local workspace in auto permission mode.
     #[tool]
     async fn tny_ask(
         &self,
