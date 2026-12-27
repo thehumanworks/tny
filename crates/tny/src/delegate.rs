@@ -151,7 +151,7 @@ fn unattended(cfg: &Config) -> Result<()> {
     Ok(())
 }
 
-#[derive(Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 enum State {
     Queued,
@@ -425,11 +425,12 @@ pub fn jobs(cfg: &Config, args: &[&str]) -> Result<Output> {
                     "job {other} stopped partway, run tny jobs apply {other} or tny jobs revert {other} first"
                 );
             }
-            patch::apply(cfg, &dir, reverse, interrupted, || {
-                job.state = if reverse {
-                    State::Reverting
-                } else {
-                    State::Applying
+            let earlier = job.state;
+            patch::apply(cfg, &dir, reverse, interrupted, |partway| {
+                job.state = match (partway, reverse) {
+                    (false, _) => earlier,
+                    (true, true) => State::Reverting,
+                    (true, false) => State::Applying,
                 };
                 job.save(&dir)
             })?;

@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -326,6 +327,31 @@ end""")
     return job
 
 
+def pause(project, env, job, action, ready, early):
+    """Start a job action and stop its process once ready() and still early()."""
+    while True:
+        process = subprocess.Popen(
+            [BIN, "jobs", action, job],
+            cwd=project,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        while process.poll() is None and not ready():
+            pass
+        if process.poll() is None:
+            process.send_signal(signal.SIGSTOP)
+            _, status = os.waitpid(process.pid, os.WUNTRACED)
+            if os.WIFSTOPPED(status):
+                if early():
+                    return process
+                process.send_signal(signal.SIGCONT)
+        # A busy machine let it run on. Undo that and try again.
+        with process:
+            assert process.wait(30) == 0, process.stderr.read()
+        cli(project, env, "jobs", "revert" if action == "apply" else "apply", job)
+
+
 def test_busy():
     with service(None) as (root, env):
         project = root / "project"
@@ -351,6 +377,120 @@ def test_busy():
                 assert process.wait(10) == 0
         assert target.read_text() == "changed\n"
     print("ok  diff needs no lock and apply waits for a worker that is finishing")
+
+
+def test_edits_while_applying():
+    with service(None) as (root, env):
+        project = root / "project"
+        project.mkdir()
+        before = {
+            "a": b"a\n",
+            # Copying and comparing this takes long enough to stop in between.
+            "big": b"x\n" * 20_000_000,
+            "c": b"c\n",
+        }
+        for name, data in before.items():
+            (project / name).write_bytes(data)
+        job = edit(
+            project,
+            env,
+            "for f in a big c; do echo job >> $f; done; "
+            "mkdir -p new/deep; echo job > added; echo job > new/deep/file",
+        )
+        after = {name: data + b"job\n" for name, data in before.items()}
+        after.update({"added": b"job\n", "new/deep/file": b"job\n"})
+
+        def files():
+            found = (p for p in project.rglob("*") if p.is_file())
+            return {str(p.relative_to(project)): p.read_bytes() for p in found}
+
+        def state():
+            return json.loads(cli(project, env, "jobs", "show", job).stdout)["state"]
+
+        def same(found, expected):
+            # Keep the large file out of a failure message.
+            wrong = [n for n in {*found, *expected} if found.get(n) != expected.get(n)]
+            assert not wrong, wrong
+
+        def staged():
+            return list(project.glob(".stage-*"))
+
+        for action, old, new, saved in [
+            ("apply", before, after, "done"),
+            ("revert", after, before, "applied"),
+        ]:
+
+            def replaced(new=new):
+                return (project / "a").read_bytes() == new["a"]
+
+            for ready, victims in [
+                (staged, ["c"]),
+                (staged, ["big"]),
+                (replaced, ["big"]),
+                (replaced, ["c"]),
+                # The edit to a comes after its replacement, so it stays too.
+                (replaced, ["a", "big"]),
+            ]:
+
+                def early(old=old, name=victims[-1]):
+                    return (project / name).read_bytes() == old[name]
+
+                process = pause(project, env, job, action, ready, early)
+                for name in victims:
+                    (root / "mine").write_bytes(b"mine\n")
+                    (root / "mine").rename(project / name)
+                process.send_signal(signal.SIGCONT)
+                _, error = process.communicate(timeout=30)
+                assert process.returncode == 1, (action, victims)
+                same(files(), {**old, **dict.fromkeys(victims, b"mine\n")})
+                assert state() == saved
+                assert b"conflicting changes in" in error, error
+                if action == "apply":
+                    assert not (project / "new").exists()
+                for name in victims:
+                    (project / name).write_bytes(old[name])
+            # The refusals above leave nothing to repair.
+            cli(project, env, "jobs", action, job)
+            same(files(), new)
+    print("ok  an edit saved during apply or revert survives and nothing else changes")
+
+
+def test_killed_apply():
+    with service(None) as (root, env):
+        project = root / "project"
+        project.mkdir()
+        target = project / "big"
+        original = b"x\n" * 20_000_000
+        target.write_bytes(original)
+        job = edit(project, env, "echo job >> big")
+        mine = {project / name for name in [".stage-1-0", f".stage-{job}-x"]}
+        for path in mine:
+            path.write_text("mine\n")
+
+        def staged():
+            return set(project.glob(".stage-*")) - mine
+
+        def early():
+            return target.read_bytes() == original
+
+        for action, data in [("apply", original + b"job\n"), ("revert", original)]:
+            with pause(project, env, job, "apply", staged, early) as process:
+                process.kill()
+            (left,) = staged()
+            assert target.read_bytes() == original
+            # A file Tiny did not write stays, even under that name.
+            copy = left.read_bytes()
+            left.write_text("mine\n")
+            refused = cli(project, env, "jobs", action, job, status=1)
+            assert left.name.encode() in refused.stderr, refused.stderr
+            assert left.read_text() == "mine\n" and target.read_bytes() == original
+            left.write_bytes(copy)
+            cli(project, env, "jobs", action, job)
+            assert target.read_bytes() == data and not staged()
+            if action == "apply":
+                cli(project, env, "jobs", "revert", job)
+        assert all(path.read_text() == "mine\n" for path in mine)
+    print("ok  the next apply or revert removes what a killed one left")
 
 
 def test_remove():
@@ -532,6 +672,8 @@ if __name__ == "__main__":
     test_recovery()
     test_overlapping_jobs()
     test_busy()
+    test_edits_while_applying()
+    test_killed_apply()
     test_remove()
     test_remove_read_only()
     test_interrupted_worker()

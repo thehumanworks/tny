@@ -9,7 +9,8 @@ use clap::Parser;
 use std::os::unix::fs::PermissionsExt;
 
 const STATES: [&str; 4] = ["Done", "Applying", "Applied", "Reverting"];
-// A file holds the original or a job's version. The second file starts absent.
+// A file holds the original, a job's version or the user's edit, which is 3.
+// The second file starts absent.
 const NAMES: [&str; 2] = ["first", "second"];
 
 fn put(path: &Path, value: usize, original: bool) {
@@ -85,6 +86,14 @@ impl Fixture {
                 "attempt":1,"state":states[i].to_lowercase(),"result":"","changes":true});
             fs::write(self.job(i + 1).join("job.json"), record.to_string()).unwrap();
         }
+        // Each job left an unfinished copy when it stopped.
+        for id in [1, 2] {
+            fs::write(self.copy(id), "").unwrap();
+        }
+    }
+
+    fn copy(&self, id: usize) -> std::path::PathBuf {
+        self.cfg.cwd.join(format!(".stage-{id}-0"))
     }
 
     fn record(&self) -> String {
@@ -111,15 +120,22 @@ fn job_transitions() {
     let mut steps = Vec::new();
     for (base, chained) in [("Same", false), ("Chain", true)] {
         let fixture = Fixture::new(chained);
-        for code in 0..3 * 2 * STATES.len() * STATES.len() {
-            let files = [code % 3, code / 3 % 2];
-            let states = [STATES[code / 6 % 4], STATES[code / 24]];
+        for code in 0..4 * 3 * STATES.len() * STATES.len() {
+            let files = [code % 4, [0, 1, 3][code / 4 % 3]];
+            let states = [STATES[code / 12 % 4], STATES[code / 48]];
             let from = tuple(files, states);
             for id in ["1", "2"] {
                 for (command, reverse) in [("apply", "FALSE"), ("revert", "TRUE")] {
                     fixture.load(files, states);
                     let accepted = jobs(&fixture.cfg, &[command, id]).is_ok();
                     let to = fixture.record();
+                    let other = if id == "1" { 2 } else { 1 };
+                    assert!(
+                        fixture.copy(other).exists(),
+                        "{command} {id} took another's copy"
+                    );
+                    let own = fixture.copy(3 - other);
+                    assert_eq!(own.exists(), !accepted, "{command} {id} and its copy");
                     if accepted {
                         steps.push(format!(
                             "b = \"{base}\" /\\ s = {from} /\\ j = {id} /\\ r = {reverse} -> {to}"
