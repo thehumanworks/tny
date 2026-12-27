@@ -268,9 +268,9 @@ end""")
             record = next((root / ".tny").glob(f"workspaces/*/jobs/{job}/job.json"))
             return job, record
 
-        def interrupt(record):
+        def interrupt(record, state="applying"):
             data = json.loads(record.read_text())
-            data["state"] = "applying"
+            data["state"] = state
             record.write_text(json.dumps(data))
 
         first, record = edit("first", "echo 1 > file && echo 1 > added")
@@ -321,9 +321,13 @@ end""")
 
         # A job that can still be finished or undone comes first.
         third, record = edit("third", "echo 3 > file")
-        interrupt(record)
-        refused = cli(project, env, "jobs", "remove", first, status=1)
-        assert f"Run tny jobs apply {third} or".encode() in refused.stderr
+        spare, _ = edit("spare", "echo 4 > spare")
+        for state in ["applying", "reverting"]:
+            interrupt(record, state)
+            refused = cli(project, env, "jobs", "remove", first, status=1)
+            assert f"Run tny jobs apply {third} or".encode() in refused.stderr
+        # A job that was never applied holds nothing that another one needs.
+        cli(project, env, "jobs", "remove", spare)
         cli(project, env, "jobs", "revert", third)
         cli(project, env, "jobs", "remove", first)
         assert target.read_text() == new.read_text() == "1\n"

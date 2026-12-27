@@ -2,6 +2,7 @@
 
 import base64
 import contextlib
+import fcntl
 import hashlib
 import json
 import os
@@ -293,6 +294,16 @@ def test_interrupted_session_removal():
             assert (directory / "events.jsonl").exists() and letter.exists()
             path.unlink()
             (root / "moved").rename(path)
+
+        # A session in use loses nothing, not even its mail and attachments.
+        blob = directory / "blobs/attachment"
+        blob.parent.mkdir(exist_ok=True)
+        blob.write_text("kept")
+        with (directory / "events.jsonl").open("a") as log:
+            fcntl.flock(log, fcntl.LOCK_EX)
+            assert b"session busy" in remove(status=1).stderr
+        assert blob.exists() and letter.exists()
+        shutil.rmtree(blob.parent)
 
         # Stopped before the last step on the session, then on its mail.
         for name in ["events.jsonl", "session.json"]:
