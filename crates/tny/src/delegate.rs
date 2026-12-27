@@ -369,9 +369,26 @@ pub fn jobs(cfg: &Config, args: &[&str]) -> Result<Output> {
         remove(cfg, &root, &dir)?;
         return Ok(Output::success(format!("removed job {id}")));
     }
-    let _lock = lock(&dir)?;
+    let edits = matches!(*action, "diff" | "apply" | "revert");
+    // Changes are published once and stay as they are, so reading them needs
+    // no lock.
+    if edits {
+        ensure!(Job::read(&dir)?.changes, "job has no published changes");
+    }
+    if *action == "diff" {
+        // The patch is for review. Apply uses the exact bytes in blobs.
+        let text = fs::read(dir.join("changes.patch"))?;
+        return Ok(Output::success(String::from_utf8_lossy(&text).into_owned()));
+    }
+    let _lock = if edits {
+        // A worker reports its result just before it lets go of the lock.
+        let file = store::private(&dir.join("lock"))?;
+        file.lock()?;
+        file
+    } else {
+        lock(&dir)?
+    };
     let mut job = Job::read(&dir)?;
-    let patch = dir.join("changes.patch");
     match *action {
         "retry" => {
             unattended(cfg)?;
@@ -395,12 +412,7 @@ pub fn jobs(cfg: &Config, args: &[&str]) -> Result<Output> {
             let _ = fs::remove_dir_all(dir.join(format!("work-{}", job.attempt)));
             return job.launch(cfg, &dir);
         }
-        // The patch is for review. Apply uses the exact bytes in blobs.
-        "diff" if job.changes => {
-            let text = String::from_utf8_lossy(&fs::read(patch)?).into_owned();
-            return Ok(Output::success(text));
-        }
-        "apply" | "revert" if job.changes => {
+        "apply" | "revert" => {
             let _writer = lock(&root)?;
             let reverse = *action == "revert";
             let interrupted = job.state.partial();
@@ -424,7 +436,6 @@ pub fn jobs(cfg: &Config, args: &[&str]) -> Result<Output> {
             job.state = if reverse { State::Done } else { State::Applied };
             job.save(&dir)?;
         }
-        "diff" | "apply" | "revert" => bail!("job has no published changes"),
         _ => bail!("use jobs list, show, diff, retry, apply, revert or remove ID"),
     }
     Ok(Output::success(job.status().to_string()))

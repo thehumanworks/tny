@@ -310,6 +310,49 @@ end""")
     print("ok  a job stopped partway stays recoverable when another edits its files")
 
 
+def edit(project, env, script):
+    """Run a background job that edits its copy with a shell script."""
+    source = project.parent / "edit.lua"
+    source.write_text(f"""return function(e)
+  if #e.commands > 0 then return {{run=e.commands}} end
+  if e.kind == "start" then return {{run={{"{script}"}}}} end
+  return {{answer="ok"}}
+end""")
+    cli(project, env, "agent", "save", "editor", "--agent", source, "--global")
+    result = cli(project, env, "delegate", "editor", "--background", "edit")
+    job = json.loads(result.stdout)["id"]
+    done = wait(project, env, job)
+    assert done["state"] == "done" and done["changes"], done
+    return job
+
+
+def test_busy():
+    with service(None) as (root, env):
+        project = root / "project"
+        project.mkdir()
+        target = project / "file"
+        target.write_text("original\n")
+        job = edit(project, env, "echo changed > file")
+        path = next((root / ".tny").glob(f"workspaces/*/jobs/{job}/lock"))
+        with path.open("a") as lock:
+            # Another reader, then a worker that has just reported its result.
+            for mode in (fcntl.LOCK_SH, fcntl.LOCK_EX):
+                fcntl.flock(lock, mode)
+                assert b"+changed" in cli(project, env, "jobs", "diff", job).stdout
+            with subprocess.Popen(
+                [BIN, "jobs", "apply", job],
+                cwd=project,
+                env=env,
+                stdout=subprocess.DEVNULL,
+            ) as process:
+                time.sleep(0.3)
+                assert process.poll() is None and target.read_text() == "original\n"
+                fcntl.flock(lock, fcntl.LOCK_UN)
+                assert process.wait(10) == 0
+        assert target.read_text() == "changed\n"
+    print("ok  diff needs no lock and apply waits for a worker that is finishing")
+
+
 def test_remove():
     with service(None) as (root, env):
         project = root / "project"
@@ -488,6 +531,7 @@ if __name__ == "__main__":
     test_launch_failure()
     test_recovery()
     test_overlapping_jobs()
+    test_busy()
     test_remove()
     test_remove_read_only()
     test_interrupted_worker()
