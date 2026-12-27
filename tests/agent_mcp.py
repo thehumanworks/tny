@@ -1,5 +1,6 @@
 """Exercise the agent MCP server against a local Responses fixture."""
 
+import fcntl
 import json
 import select
 import subprocess
@@ -506,6 +507,26 @@ def test_job_actions():
             result = job(client, name, action="apply")
             refused(result, f"job {plain['id']} stopped partway")
             record.write_text(saved)
+
+            # The server answers while more actions wait for a job than it has
+            # threads.
+            waiting = set()
+            with next(root.glob(f".tny/**/jobs/{name}/lock")).open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                for _ in range(8):
+                    arguments = {"id": name, "action": "apply"}
+                    params = {"name": "tny_job", "arguments": arguments}
+                    waiting.add(client.send("tools/call", **params))
+                # The first ones can get through before every thread is taken.
+                for _ in range(8):
+                    ping = client.send("ping")
+                    assert client.receive()["id"] == ping
+                    time.sleep(0.05)
+            done = [client.receive() for _ in waiting]
+            assert {message["id"] for message in done} == waiting
+            assert sum(not message["result"].get("isError") for message in done) == 1
+            job(client, name, action="revert")
+            assert target.read_text() == "original\n"
 
         with server(project, env, "--permission-mode", "ask") as process:
             client = connect(process)

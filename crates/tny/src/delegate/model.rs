@@ -317,6 +317,23 @@ fn undo_goes_on_after_a_failure() {
 }
 
 #[test]
+fn a_copy_that_cannot_be_seen_is_not_gone() {
+    let fixture = Fixture::new(false);
+    let blobs = fixture.job(1).join("blobs");
+    let mut edit = fixture.plan(1, false, false).remove(0);
+    edit.stage(&blobs, &mut Vec::new()).unwrap();
+    assert!(edit.swap(&blobs).unwrap());
+    // A link to itself stops every user, unlike permissions.
+    let (project, away) = (&fixture.cfg.cwd, fixture.home.join("away"));
+    fs::rename(project, &away).unwrap();
+    std::os::unix::fs::symlink(project, project).unwrap();
+    assert!(edit.clear(&blobs).is_err());
+    fs::remove_file(project).unwrap();
+    fs::rename(&away, project).unwrap();
+    assert!(fixture.copies(1)[0].exists());
+}
+
+#[test]
 fn a_failed_read_is_not_a_conflict() {
     let fixture = Fixture::new(false);
     let start = ([0, 0], ["Applying", "Done"]);

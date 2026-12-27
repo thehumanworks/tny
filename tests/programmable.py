@@ -116,7 +116,8 @@ def cli(root, env, *args, data=b"", status=0):
         cwd=root,
         input=data,
         capture_output=True,
-        timeout=120 if check else 15,
+        # Only stops a hang. A busy machine can take long for a large file.
+        timeout=120,
         check=False,
     )
     assert r.returncode == status, (r.returncode, r.stdout[:150], r.stderr[:500])

@@ -24,7 +24,7 @@ from programmable import (
 
 
 def wait(project, env, job_id):
-    deadline = time.monotonic() + 10
+    deadline = time.monotonic() + 120
     while time.monotonic() < deadline:
         info = json.loads(cli(project, env, "jobs", "show", job_id).stdout)
         if info["state"] not in ("queued", "running"):
@@ -496,9 +496,14 @@ def test_agent_removal():
     print("ok  an agent can follow the advice of a refused job removal")
 
 
-def pause(project, env, job, action, ready, early):
-    """Start a job action and stop its process once ready() and still early()."""
+def pause(project, env, job, action, ready, early, prepare=lambda: None):
+    """Start a job action and stop its process once ready() and still early().
+
+    Every try starts from the same files and folders and calls prepare() first.
+    """
+    folders = {path for path in project.rglob("*") if path.is_dir()}
     while True:
+        prepare()
         process = subprocess.Popen(
             [BIN, "jobs", action, job],
             cwd=project,
@@ -519,6 +524,10 @@ def pause(project, env, job, action, ready, early):
         with process:
             assert process.wait(30) == 0, process.stderr.read()
         cli(project, env, "jobs", "revert" if action == "apply" else "apply", job)
+        # Undoing an apply leaves the folders it made.
+        made = {path for path in project.rglob("*") if path.is_dir()} - folders
+        for path in sorted(made, reverse=True):
+            path.rmdir()
 
 
 def test_busy():
@@ -632,12 +641,17 @@ def test_edits_while_applying():
                     (project / name).write_bytes(old[name])
             # An editor that had the file open writes to the one swapped out.
             (project / "a").write_bytes(old["a"])
-            with (project / "a").open("ab") as late:
-                process = pause(project, env, job, action, replaced, early)
-                late.write(b"mine\n")
-                late.flush()
-                process.send_signal(signal.SIGCONT)
-                _, error = process.communicate(timeout=30)
+            opened = []
+
+            def prepare(opened=opened):
+                opened.append(os.open(project / "a", os.O_WRONLY | os.O_APPEND))
+
+            process = pause(project, env, job, action, replaced, early, prepare)
+            os.write(opened[-1], b"mine\n")
+            for late in opened:
+                os.close(late)
+            process.send_signal(signal.SIGCONT)
+            _, error = process.communicate(timeout=30)
             same(files(), {**old, "a": old["a"] + b"mine\n"})
             assert process.returncode == 1 and state() == saved, error
             assert b"conflicting changes in" in error, error
@@ -679,6 +693,8 @@ def test_changes_around_apply():
         # Without permission to list a directory, it cannot be synced.
         (project / "kept").chmod(0o311)
 
+        jobs = record.parents[1]
+
         def during(change):
             process = pause(
                 project,
@@ -688,6 +704,15 @@ def test_changes_around_apply():
                 (made / "file").exists,
                 lambda: big.read_bytes() == original,
             )
+            # A new job copies the workspace under this lock, so that it never
+            # sees half of an edit.
+            with (jobs / "lock").open("a") as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    pass
+                else:
+                    raise AssertionError("a job can start during an apply")
             change()
             process.send_signal(signal.SIGCONT)
             _, error = process.communicate(timeout=30)
@@ -734,6 +759,15 @@ def test_changes_around_apply():
         copy.rename(root / "edit")
         cli(project, env, "jobs", "revert", job)
         assert (kept / "file").read_text() == "a\n" and state() == "done"
+
+        # A link could lead the job to files outside the workspace.
+        kept.rename(root / "kept")
+        kept.symlink_to(root / "kept")
+        refused = cli(project, env, "jobs", "apply", job, status=1).stderr
+        assert b"symlink in job path" in refused, refused
+        assert (root / "kept/file").read_text() == "a\n" and state() == "done"
+        kept.unlink()
+        (root / "kept").rename(kept)
 
         # The files are in place, but their record cannot be replaced.
         saved = root / "saved.json"
