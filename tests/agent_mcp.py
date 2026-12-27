@@ -2,6 +2,7 @@
 
 import fcntl
 import json
+import re
 import select
 import subprocess
 import threading
@@ -443,8 +444,11 @@ def test_job_actions():
     def fixture(h):
         request = h.body()
         done = any(i.get("type") == "function_call_output" for i in request["input"])
-        if "edit task" in str(request["input"]) and not done:
+        prompt = str(request["input"])
+        if "edit task" in prompt and not done:
             call(h, r"echo changed > file && printf 'caf\351\n' > latin1")
+        elif (name := re.search(r"apply task (\w+)", prompt)) and not done:
+            call(h, f"tny jobs apply {name[1]}")
         else:
             answer(h, "job result")
 
@@ -526,6 +530,32 @@ def test_job_actions():
             done = [client.receive() for _ in waiting]
             assert {message["id"] for message in done} == waiting
             assert sum(not message["result"].get("isError") for message in done) == 1
+            job(client, name, action="revert")
+            assert target.read_text() == "original\n"
+
+            # The same goes for agents that run the command in their turns.
+            with next(root.glob(f".tny/**/jobs/{name}/lock")).open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                turns = {
+                    client.send(
+                        "tools/call",
+                        name="tny_ask",
+                        arguments={"prompt": f"apply task {name}"},
+                        _meta={"progressToken": token},
+                    )
+                    for token in range(3)
+                }
+                for _ in turns:
+                    progress = client.receive()
+                    assert progress.get("method") == "notifications/progress", progress
+                    message = progress["params"]["message"]
+                    assert message == f"$ tny jobs apply {name}"
+                for _ in range(8):
+                    ping = client.send("ping")
+                    assert client.receive()["id"] == ping
+                    time.sleep(0.05)
+            assert {client.receive()["id"] for _ in turns} == turns
+            assert target.read_text() == "changed\n"
             job(client, name, action="revert")
             assert target.read_text() == "original\n"
 

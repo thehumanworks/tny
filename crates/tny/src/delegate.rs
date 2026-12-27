@@ -119,7 +119,10 @@ pub async fn command(cfg: &Config, args: &[String], notify: &Notify) -> Result<O
             }
             submit(cfg, name, source, task)
         }
-        ["jobs", rest @ ..] => jobs(cfg, rest),
+        // This can wait for a lock or copy large files, so other tasks move to
+        // another thread. A cancelled turn still ends after the command, not
+        // during it, which spawn_blocking would not guarantee.
+        ["jobs", rest @ ..] => tokio::task::block_in_place(|| jobs(cfg, rest)),
         _ => bail!("use delegate NAME [--background] TEXT or jobs list"),
     }
 }
