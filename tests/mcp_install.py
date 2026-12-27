@@ -552,6 +552,37 @@ def test_host_errors():
     print("ok  MCP registration reports a missing or failing host")
 
 
+def test_expansion():
+    """Some hosts replace parts of an entry, so the server would not get what was typed."""
+    expanded = {
+        "claude": [["--model", "a${HOME}b"], ["--model=${NONE:-x}"]],
+        "codex": [],
+        "pi": [["--model", "~/x"], ["--model", "~"]],
+    }
+    cases = [options for some in expanded.values() for options in some]
+    cases += [["--model", "$HOME ${ $(id)"], ["--model=~/x"], ["--model", "a~/x"]]
+    for host in HOSTS:
+        with setup(host) as s:
+            folder = s.root / "a${HOME}b"
+            folder.mkdir()
+            shutil.copy2(BIN, folder / "tny")
+            for program, options in [
+                *[(BIN, options) for options in cases],
+                (folder / "tny", []),
+            ]:
+                bad = options in expanded[host] or (host == "claude" and not options)
+                for dry in (True, False):
+                    run = s.install(*options, dry=dry, program=program, status=int(bad))
+                    if bad:
+                        assert f"{host} would expand" in run.stderr, run.stderr
+                        assert s.config()[1] is None and s.calls() == []
+                if not bad:
+                    assert s.config()[1] == ours(host, program, options)
+                    s.settings.unlink()
+                    s.calls()
+    print("ok  MCP registration refuses what the host would expand")
+
+
 def test_codex_project():
     """Codex also lists the servers of a trusted project, which are not the user's."""
     with setup("codex") as s:
@@ -749,6 +780,7 @@ if __name__ == "__main__":
         test_refusals()
         test_host_errors()
         test_relative_path()
+        test_expansion()
         test_codex_project()
         test_arguments()
         test_rules(awkward, chosen.first, chosen.seeds)

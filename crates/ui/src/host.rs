@@ -143,8 +143,28 @@ impl Agent {
         Ok(servers.get(name).cloned())
     }
 
-    /// Whether the settings already hold this server. Another entry under its name is an error.
+    /// Whether the host puts something else in the place of this text when it starts a server.
+    fn expands(self, text: &str) -> bool {
+        match self {
+            Self::Pi => text == "~" || text.starts_with("~/"),
+            Self::Claude => text
+                .split_once("${")
+                .is_some_and(|(_, rest)| rest.contains('}')),
+            Self::Codex => false,
+        }
+    }
+
+    /// Whether the settings already hold this server. Another entry under its name is an error,
+    /// and so is a server that the host would start with other arguments.
     pub fn installed(self, server: &Server) -> Result<bool> {
+        for text in [&[server.command], server.args].concat() {
+            ensure!(
+                !self.expands(text),
+                "{} would expand {text:?} when it starts the server. Use text without {}",
+                self.name(),
+                if self == Self::Pi { "~" } else { "${...}" }
+            );
+        }
         let name = server.name;
         let path = self.settings()?;
         let entry = self
