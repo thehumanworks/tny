@@ -11,6 +11,7 @@ import json
 import os
 import random
 import re
+import select
 import shlex
 import shutil
 import subprocess
@@ -341,6 +342,38 @@ def test_claude_old_settings():
             for dry in (True, False):
                 assert str(s.settings) in s.install(dry=dry, status=1).stderr
     print("ok  MCP registration in Claude Code's older settings file")
+
+
+def test_host_talks():
+    """A host, or what starts it, may ask something. Only Codex speaks up at the end."""
+    for host in HOSTS:
+        with setup(host) as s:
+            wrapper = s.root / "wrapper" / host
+            wrapper.parent.mkdir()
+            wrapper.write_text(
+                '#!/bin/sh\ncase "$*" in "mcp add"*)\n'
+                'echo "Which profile?" >&2; read -r name; echo "Using $name";;\nesac\n'
+                f'exec {shlex.quote(str(s.bin / host))} "$@"\n'
+            )
+            wrapper.chmod(0o755)
+            s.env["PATH"] = str(wrapper.parent)
+            with subprocess.Popen(
+                [BIN, "mcp", "install", "--agent", host],
+                cwd=s.root,
+                env=s.env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            ) as run:
+                if host != "codex":
+                    asked = select.select([run.stderr], [], [], 20)[0]
+                    assert asked, f"the question of {host} did not arrive"
+                out, err = run.communicate("work\n", timeout=20)
+            assert run.returncode == 0 and err == "Which profile?\n", err
+            assert out.startswith("Using work\n"), out
+            assert s.config()[1] == ours(host)
+    print("ok  MCP registration leaves the terminal to the host")
 
 
 def test_program_path():
@@ -1008,6 +1041,7 @@ if __name__ == "__main__":
         test_register(awkward)
         test_first_settings()
         test_claude_old_settings()
+        test_host_talks()
         test_program_path()
         test_serves_project()
         test_refusals()

@@ -77,18 +77,31 @@ impl Agent {
     }
 
     pub fn register(self, server: &Server) -> Result<()> {
+        // Codex can quote settings when it fails. The others may ask or report progress.
+        let codex = self == Self::Codex;
+        let stderr = if codex {
+            Stdio::piped()
+        } else {
+            Stdio::inherit()
+        };
         let result = self
             .registration_command(server)
             .stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
+            .stderr(stderr)
             .output()
             .with_context(|| format!("could not run {} mcp add", self.name()))?;
         ensure!(
             result.status.success(),
-            "{} mcp add failed ({}). To see the cause, run the command that --dry-run shows.\n{}",
+            "{} mcp add failed ({}){}",
             self.name(),
             result.status,
-            complaint(&result)
+            if codex {
+                let said = complaint(&result);
+                format!(". To see the cause, run the command that --dry-run shows.\n{said}")
+            } else {
+                String::new()
+            }
         );
         // Its warnings. The server is registered, whether or not anyone reads them.
         _ = io::stderr().write_all(&result.stderr);
