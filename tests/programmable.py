@@ -12,6 +12,8 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from terminal import tap, terminal
@@ -222,6 +224,96 @@ def test_remove_session():
         (runs / third / "session.json").unlink()
         assert listed() == []
     print("ok  remove one saved session of this workspace, never one in use")
+
+
+def test_interrupted_session_removal():
+    commands = []
+
+    def fixture(h):
+        h.body()
+        if commands:
+            call(h, commands.pop())
+        else:
+            answer(h, "ok")
+
+    with service(fixture) as (root, env):
+        other = root / "other"
+        other.mkdir()
+        victim = ask(root, env, "victim")["session_id"]
+        directory = root / ".tny/runs" / victim
+        info = (directory / "session.json").read_text()
+
+        def send(*args):
+            commands.append(f"tny peer send {victim} 'private text'")
+            return ask(root, env, *args)["tool_calls"][0]["output"]
+
+        def remove(cwd=root, status=0):
+            return cli(cwd, env, "sessions", "remove", victim, status=status)
+
+        assert "sent" in send("send")
+        (letter,) = (root / ".tny").glob(f"workspaces/*/mail/{victim}/*.json")
+        mail, text = letter.parent, letter.read_text()
+
+        # Stopped before the last step on the session, then on its mail.
+        for name in ["events.jsonl", "session.json"]:
+            (directory / name).unlink()
+        assert not list(directory.iterdir())
+        remove()
+        assert not directory.exists() and not mail.exists()
+        for left in [[], [letter]]:
+            mail.mkdir()
+            for path in left:
+                path.write_text(text)
+            assert b"unknown session" in remove(other, 1).stderr
+            assert mail.exists()
+            remove()
+            assert not mail.exists()
+        assert b"unknown session" in remove(status=1).stderr
+
+        # Mail that cannot be deleted is reported, and a later run finishes.
+        mail.write_text("not a directory")
+        assert b"peer mail" in remove(status=1).stderr
+        mail.unlink()
+        mail.mkdir()
+        remove()
+        assert not mail.exists()
+
+        # Hold a sender at each read of the session list with a pipe.
+        directory.mkdir()
+        (directory / "events.jsonl").touch()
+        pipe = root / "pipe"
+        os.mkfifo(pipe)
+        os.link(pipe, directory / "session.json")
+
+        def feed():
+            deadline = time.monotonic() + 10
+            while True:
+                try:
+                    fd = os.open(pipe, os.O_WRONLY | os.O_NONBLOCK)
+                    break
+                except OSError:
+                    assert time.monotonic() < deadline, "the list was not read"
+                    time.sleep(0.02)
+            with open(fd, "w") as file:
+                file.write(info)
+
+        with ThreadPoolExecutor(1) as pool:
+            sender = pool.submit(send, "late")
+            feed()
+            deadline = time.monotonic() + 10
+            while not list(mail.glob("*.json")):
+                assert time.monotonic() < deadline
+                time.sleep(0.02)
+            (directory / "session.json").unlink()
+            (directory / "session.json").write_text(info)
+            remove()
+            # As if the message had been written just after the removal.
+            mail.mkdir()
+            letter.write_text(text)
+            feed()
+            assert "just removed" in sender.result()
+        assert not directory.exists() and not mail.exists()
+    print("ok  an interrupted session removal can be finished and leaves no peer mail")
 
 
 def test_controller():
@@ -1043,6 +1135,7 @@ if __name__ == "__main__":
         sys.exit(0)
     test_continue()
     test_remove_session()
+    test_interrupted_session_removal()
     test_controller_steps()
     test_definitions()
     test_chat_usage()

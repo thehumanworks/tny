@@ -288,7 +288,11 @@ fn claim(file: &File) -> Result<()> {
 /// again finishes a deletion that was interrupted.
 pub fn remove(root: &Path, workspace: &str, id: &str) -> Result<()> {
     let dir = root.join("runs").join(store::name(id).context(UNKNOWN)?);
-    ensure!(saved(&dir, workspace)?.is_some(), UNKNOWN);
+    if saved(&dir, workspace)?.is_none() {
+        // All that can be left after the metadata is the empty directory, and
+        // this deletes nothing else.
+        return fs::remove_dir(dir).ok().context(UNKNOWN);
+    }
     let path = dir.join("events.jsonl");
     // Listing and resume need the journal, so it goes first. The metadata names
     // the workspace, so it goes last.
@@ -298,9 +302,13 @@ pub fn remove(root: &Path, workspace: &str, id: &str) -> Result<()> {
         fs::remove_file(path)?;
         File::open(&dir)?.sync_all()?;
     }
-    let blobs = dir.join("blobs");
-    if blobs.try_exists()? {
-        fs::remove_dir_all(blobs)?;
+    for entry in fs::read_dir(&dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            fs::remove_dir_all(entry.path())?;
+        } else if entry.file_name() != "session.json" {
+            fs::remove_file(entry.path())?;
+        }
     }
     fs::remove_dir_all(dir)?;
     Ok(())

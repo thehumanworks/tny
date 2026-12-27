@@ -46,10 +46,23 @@ pub fn remove(cfg: &Config, id: &str) -> Result<()> {
             "goal {goal} still depends on this session. Let it finish or run tny goals cancel {goal}."
         );
     }
-    journal::remove(&cfg.root, &cfg.workspace().key(), id)?;
-    // Peer mail addressed to the session has no other reader.
-    let _ = fs::remove_dir_all(dir.join("mail").join(id));
-    Ok(())
+    // Mail goes last. Mail without a session is left from a deletion that
+    // stopped there, so running it again only has the mail to delete.
+    let mail = dir.join("mail").join(id);
+    let stopped = store::name(id).is_ok()
+        && !cfg.root.join("runs").join(id).try_exists()?
+        && mail.try_exists()?;
+    if !stopped {
+        journal::remove(&cfg.root, &cfg.workspace().key(), id)?;
+    }
+    remove_mail(&mail).context("could not delete the session's peer mail, run the command again")
+}
+// Peer mail addressed to a removed session has no other reader.
+fn remove_mail(dir: &Path) -> Result<()> {
+    match fs::remove_dir_all(dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
+    }
 }
 pub fn initial(cfg: &Config, file: Option<&Path>) -> Result<Option<String>> {
     if let Some(path) = file {
@@ -155,14 +168,17 @@ pub fn peer(cfg: &Config, from: &str, op: &str, id: &str, text: &str) -> Result<
                 "provide a message up to 8 KiB"
             );
             let time = SystemTime::now().duration_since(UNIX_EPOCH)?.as_micros() as u64;
-            let path = workspace_dir(cfg)
-                .join("mail")
-                .join(id)
-                .join(format!("{time}-{}.json", journal::id()?));
+            let mail = workspace_dir(cfg).join("mail").join(id);
             store::publish(
-                &path,
+                &mail.join(format!("{time}-{}.json", journal::id()?)),
                 serde_json::to_vec(&json!({"from":from,"to":id,"time":time,"text":text}))?,
             )?;
+            // A removal hides the session before it deletes the mail. If it is
+            // still listed, that deletion covers this message.
+            if !sessions(cfg)?.iter().any(|s| s.id == id) {
+                remove_mail(&mail)?;
+                bail!("this peer was just removed, so the message was not delivered");
+            }
             Ok("sent".into())
         }
         "recall" => journal::transcript(&cfg.root, id),
