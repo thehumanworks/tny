@@ -242,6 +242,8 @@ def setup(host, **more):
 
 
 def toml(value):
+    if isinstance(value, dict):
+        return f"{{{', '.join(f'{toml(k)} = {toml(v)}' for k, v in value.items())}}}"
     return json.dumps(value, ensure_ascii=False)
 
 
@@ -344,6 +346,35 @@ def test_claude_old_settings():
     print("ok  MCP registration in Claude Code's older settings file")
 
 
+def test_user_settings():
+    """What users may do to the settings themselves."""
+    for host in HOSTS:
+        with setup(host) as s:
+            # Their own variables for the server.
+            s.write(settings(host, {"tiny": {**ours(host), "env": {"A": "b"}}}))
+            before = s.files()
+            assert "already configured" in s.install().stdout
+            assert s.files() == before
+            # A link to a file that they keep elsewhere.
+            s.write(settings(host, OTHER))
+            s.settings.rename(s.root / "kept")
+            s.settings.symlink_to(s.root / "kept")
+            assert s.install(dry=True).stdout.startswith("Would register")
+            s.install()
+            assert s.config()[1] == ours(host) and s.settings.is_symlink()
+            assert "already configured" in s.install().stdout
+    # Claude Code keeps the servers of a project in the same file.
+    for entry in (ours("claude"), {"command": "x"}):
+        with setup("claude") as s:
+            project = {str(s.root): {"mcpServers": {"tiny": entry}}}
+            s.write(settings("claude", OTHER, {"projects": project}))
+            assert s.install(dry=True).stdout.startswith("Would register")
+            s.install()
+            others, added = s.config()
+            assert added == ours("claude") and others["projects"] == project
+    print("ok  MCP registration beside what users put in the settings")
+
+
 def test_host_talks():
     """A host, or what starts it, may ask something. Only Codex speaks up at the end."""
     for host in HOSTS:
@@ -428,6 +459,12 @@ def test_program_path():
             for name in (str(s.bin / "other"), "other", "missing/tny", ""):
                 s.install(program=name, executable=real)
                 assert s.config()[1] == ours(host, real)
+
+            # A folder that is a link itself, such as ~/.nix-profile/bin.
+            s.shell(REMOVE[host])
+            (s.root / "linked").symlink_to("profile")
+            s.install(program=s.root / "linked/tny")
+            assert s.config()[1] == ours(host, s.root / "linked/tny")
     print("ok  MCP registration holds the path that the user ran")
 
 
@@ -509,6 +546,7 @@ def conflicts(host, program=BIN, options=()):
     entry = ours(host, program, options)
     yield {**entry, "command": "tny"}
     yield {**entry, "command": "/somewhere/else/tny"}
+    yield {**entry, "command": "tny", "env": {"TOKEN": "sk-secret"}}
     yield {**entry, "args": ["mcp", *options, "--effort", "high"]}
     yield {**entry, "args": [*options, "mcp", "mcp"]}
     yield {**entry, "args": entry["args"][:-1]}
@@ -531,9 +569,10 @@ def conflicts(host, program=BIN, options=()):
 
 def broken(host):
     if host == "codex":
-        return ["not toml", "[mcp_servers", "a = 1\na = 2\n"]
+        return ["not toml", "[mcp_servers", "a = 1\na = 2\n", 'a = "sk-secret\n']
     wrong = ["[]", "null", '"text"', '{"mcpServers": []}', '{"mcpServers": "x"}']
-    return ["", "{", '{"mcpServers": {}', "// a comment\n{}", *wrong]
+    secret = '{"mcpServers": {"gh": {"env": {"TOKEN": "sk-secret }}}}'
+    return ["", "{", '{"mcpServers": {}', "// a comment\n{}", secret, *wrong]
 
 
 def test_refusals():
@@ -546,6 +585,7 @@ def test_refusals():
                     run = s.install(dry=dry, status=1)
                     for text in expected:
                         assert text in run.stderr, (text, run.stderr)
+                    assert "sk-secret" not in run.stderr, run.stderr
                     assert run.stdout == "", run.stdout
                     assert s.files() == before and s.calls() == []
 
@@ -1041,6 +1081,7 @@ if __name__ == "__main__":
         test_register(awkward)
         test_first_settings()
         test_claude_old_settings()
+        test_user_settings()
         test_host_talks()
         test_program_path()
         test_serves_project()
