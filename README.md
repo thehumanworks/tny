@@ -117,7 +117,19 @@ Use `tny jobs retry ID` after a failed or interrupted attempt. Tiny reuses the s
 
 ### Call Tiny from another agent
 
-Register `tny mcp` as a stdio server in your MCP client. Choose the workspace and provider when starting the server. Clients can run commands with your permissions. For example, in a client that reads `mcpServers`:
+For Claude Code, Codex or Pi, run one command:
+
+```sh
+tny mcp install --agent claude   # or codex, or pi
+```
+
+Then restart that agent. It gets a user-level stdio server named `tiny`, which works in the agent's current project. Clients can run commands with your permissions. Put `tny mcp` options after `--`, such as `-- --permission-mode ask`. Add `--dry-run` before `--` to see the command without running it.
+
+To remove the server, run `claude mcp remove --scope user tiny`, `codex mcp remove tiny` or `pi mcp remove tiny`.
+
+The entry holds the path of the `tny` that you ran, so install Tiny at a stable path first. Codex does not pass `OPENAI_API_KEY` to the server. Sign in to ChatGPT in Tiny with `tny login`, or add `env_vars = ["OPENAI_API_KEY"]` to the `tiny` entry in Codex's `config.toml`.
+
+For other clients, register `tny mcp` as a stdio server yourself. Choose the workspace and provider when starting the server. For example, in a client that reads `mcpServers`:
 
 ```json
 {

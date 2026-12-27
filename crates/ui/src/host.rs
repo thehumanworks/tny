@@ -3,7 +3,30 @@
 //! program, never from agent markup.
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
-use std::{env, fs, io::ErrorKind, path::PathBuf, process::Command};
+use std::{env, fmt, fs, io::ErrorKind, path::PathBuf, process::Command};
+
+/// Failures that a caller can give more advice about.
+#[derive(Debug)]
+pub enum Refusal {
+    /// Another entry has the name.
+    Taken(String),
+    /// The Codex entry of this name is disabled.
+    Disabled(String),
+    /// Codex could not list its servers. Holds what it printed, which can quote its settings.
+    CodexList(String),
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Self::Taken(why) => f.write_str(why),
+            Self::Disabled(name) => write!(f, "Codex MCP server {name} is disabled"),
+            Self::CodexList(_) => f.write_str("could not list Codex MCP servers"),
+        }
+    }
+}
+
+impl std::error::Error for Refusal {}
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Agent {
@@ -76,6 +99,15 @@ impl Agent {
         Ok(())
     }
 
+    /// The host's user-level settings file.
+    pub fn settings(self) -> Result<PathBuf> {
+        Ok(match self {
+            Self::Pi => pi_dir()?.join("mcp.json"),
+            Self::Claude => directory("CLAUDE_CONFIG_DIR", "")?.join(".claude.json"),
+            Self::Codex => directory("CODEX_HOME", ".codex")?.join("config.toml"),
+        })
+    }
+
     fn current(self, name: &str) -> Result<Option<Value>> {
         if self == Self::Codex {
             // Ask Codex to parse its TOML. Never echo other servers' configuration.
@@ -85,20 +117,15 @@ impl Agent {
                     .as_str()
                     .context("unexpected Codex MCP entry")?;
                 if found == name {
-                    ensure!(
-                        server["enabled"] != false,
-                        "Codex MCP server {name} is disabled"
-                    );
+                    if server["enabled"] == false {
+                        return Err(Refusal::Disabled(name.into()).into());
+                    }
                     return Ok(Some(server["transport"].clone()));
                 }
             }
             return Ok(None);
         }
-        let path = match self {
-            Self::Pi => pi_dir()?.join("mcp.json"),
-            Self::Claude => directory("CLAUDE_CONFIG_DIR", "")?.join(".claude.json"),
-            Self::Codex => unreachable!(),
-        };
+        let path = self.settings()?;
         let data = match fs::read(&path) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
@@ -126,16 +153,19 @@ impl Agent {
         let Some(entry) = self.current(name)? else {
             return Ok(false);
         };
-        ensure!(
-            entry["command"] == server.command
-                && entry["args"] == json!(server.args)
-                && entry["enabled"] != false
-                && entry.get("url").is_none()
-                && (self != Self::Pi || entry["exposure"] == "direct"),
+        if entry["command"] == server.command
+            && entry["args"] == json!(server.args)
+            && entry["enabled"] != false
+            && entry.get("url").is_none()
+            && (self != Self::Pi || entry["exposure"] == "direct")
+        {
+            return Ok(true);
+        }
+        Err(Refusal::Taken(format!(
             "MCP server {name} already has different settings. Inspect it with {} mcp list before changing it.",
             self.name()
-        );
-        Ok(true)
+        ))
+        .into())
     }
 }
 
@@ -160,6 +190,9 @@ fn codex_servers() -> Result<Vec<Value>> {
         .args(["mcp", "list", "--json"])
         .output()
         .context("could not run codex mcp list --json")?;
-    ensure!(result.status.success(), "could not list Codex MCP servers");
+    if !result.status.success() {
+        let said = String::from_utf8_lossy(&result.stderr).into_owned();
+        return Err(Refusal::CodexList(said).into());
+    }
     Ok(serde_json::from_slice(&result.stdout)?)
 }

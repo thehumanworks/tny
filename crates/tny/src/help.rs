@@ -57,7 +57,8 @@ fn root() -> ClapCommand {
                 .arg(arg!([PROMPT] ... "Prompt text, read from stdin when omitted"))
                 .after_help("For native UI events, use tny ask --ui [--resume ID] < PROMPT_FILE"),
             page("mcp", "Serve Tiny to MCP clients over stdio or HTTP", &[PROVIDER, WORKSPACE, TURN, &["http", "host", "port", "agent", "ephemeral"]])
-                .after_help("tny mcp --http listens at http://127.0.0.1:8080/mcp by default. Set TNY_MCP_TOKEN to require bearer authentication."),
+                .after_help("tny mcp --http listens at http://127.0.0.1:8080/mcp by default. Set TNY_MCP_TOKEN to require bearer authentication.")
+                .subcommand(mcp_install()),
             page("voice", "Start a voice conversation", &[PROVIDER, WORKSPACE, TURN, SESSION, &["pcm", "voice_model"]]),
             page("login", "Sign in to ChatGPT or reconnect an account", &[PROVIDER, &["new", "device", "no_browser"]])
                 .arg(arg!([NAME] "Account name")),
@@ -86,6 +87,22 @@ fn root() -> ClapCommand {
                 .arg(arg!(<ID> "Job ID"))
                 .arg(arg!(<ATTEMPT> "Attempt number")),
         ])
+}
+
+fn mcp_install() -> ClapCommand {
+    page(
+        "install",
+        "Register Tiny as an MCP server in another agent",
+        &[&["agent", "dry_run"]],
+    )
+    // Here --cwd is an option for the server.
+    .mut_arg("cwd", |arg| arg.hide(true))
+    .mut_arg("agent", |arg| {
+        arg.value_name("pi|claude|codex")
+            .help("Agent to register with")
+    })
+    .arg(arg!([SERVER_OPTIONS] ... "Options for the server's tny mcp command").last(true))
+    .after_help("For example, tny mcp install --agent claude -- --permission-mode ask")
 }
 
 fn agents(name: &'static str) -> ClapCommand {

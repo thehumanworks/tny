@@ -1,4 +1,6 @@
 //! Inbound MCP calls use the workspace and credentials selected by the server.
+pub mod install;
+
 use crate::{
     Args, Config,
     agent::{self, Notice, Notify, Prompt},
@@ -228,12 +230,18 @@ impl Server {
     }
 }
 
-pub async fn serve(cfg: Config, args: &Args) -> Result<()> {
+/// Whether `tny mcp` can serve with these options.
+fn check(args: &Args) -> Result<()> {
     ensure!(args.words == ["mcp"], "use tny mcp [--http]");
     ensure!(
         args.resume.is_none() && args.harness.is_none() && args.attach.is_empty(),
         "use tny mcp --help for supported options"
     );
+    Ok(())
+}
+
+pub async fn serve(cfg: Config, args: &Args) -> Result<()> {
+    check(args)?;
     let server = Server {
         cfg: Arc::new(cfg),
         http: args.http,

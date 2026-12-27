@@ -46,6 +46,12 @@ fn main() -> std::process::ExitCode {
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn start(mut args: Args) -> Result<u8> {
+    // Before Config: installing neither needs nor creates ~/.tny.
+    if args.words.starts_with(&["mcp".into(), "install".into()]) {
+        mcp::install::run(&args)?;
+        return Ok(0);
+    }
+    ensure!(!args.dry_run, "--dry-run works only with tny mcp install");
     ensure!(!args.http || args.words == ["mcp"], "use tny mcp --http");
     if args.continue_session {
         args.resume = Some("last".into());

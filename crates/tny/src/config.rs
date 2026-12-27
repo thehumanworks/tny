@@ -40,6 +40,9 @@ pub struct Args {
     /// HTTP bind port (default 8080, 0 selects an available port)
     #[arg(long, requires = "http")]
     pub port: Option<u16>,
+    /// Show what mcp install would run, without changing anything
+    #[arg(long)]
+    pub dry_run: bool,
     /// Save an agent in this project
     #[arg(long, conflicts_with = "global")]
     pub project: bool,
