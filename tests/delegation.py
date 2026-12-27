@@ -307,7 +307,7 @@ end""")
             message = refused.stderr.decode()
             assert f"job {first} stopped partway in {project.resolve()}" in message
             assert f"conflicting changes in {target.resolve()}" in message
-            assert f"tny jobs revert {first}" in message
+            assert "Then run this command again" in message
         # Restoring the file is the other way out.
         target.write_text("original\n")
         refused = cli(project, env, "jobs", "remove", separate, status=1)
@@ -402,7 +402,7 @@ def test_partway_conflict():
                 problem, _, advice = text.partition(". ")
                 assert f"job {job} stopped partway" in problem
                 assert str(path) in problem or path == nested and str(folder) in problem
-                assert advice.endswith(f"Then run tny jobs revert {job}.\n"), text
+                assert advice.endswith("Then run this command again.\n"), text
                 away = re.search(r"Move (\S+) away\.", advice)
                 assert (away and away[1]) == (blocker and str(blocker)), text
                 if away:
@@ -425,6 +425,17 @@ def test_partway_conflict():
                         shutil.rmtree(left)
                     else:
                         left.unlink(missing_ok=True)
+
+        # Running it again names the next file, until none is in the way.
+        reset()
+        for path in [edited, nested]:
+            path.write_text("mine\n")
+        for path in [edited, nested]:
+            text = refusal()
+            assert f"conflicting changes in {path}" in text, text
+            assert text.endswith("Then run this command again.\n"), text
+            path.write_text("original\n")
+        assert f"Run tny jobs apply {job} or" in refusal()
         cli(project, env, "jobs", "revert", job)
         assert all(path.read_text() == "original\n" for path in paths)
         assert not added.exists()
@@ -465,7 +476,8 @@ def test_advice_elsewhere():
         advice("queued", f"tny jobs show {job}")
         advice("applying", f"tny jobs apply {job}")
         (project / "added").write_text("mine\n")
-        advice("applying", f"tny jobs revert {job}")
+        refused = cli(root, env, *options, "jobs", "remove", job, status=1)
+        assert b"Then run this command again" in refused.stderr
         (project / "added").unlink()
         commands.append(advice("applying", f"tny jobs revert {job}"))
         (reply,) = ask(root, env, *options, "revert it")["tool_calls"]

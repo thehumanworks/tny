@@ -308,7 +308,7 @@ fn settle(cfg: &Config, dir: &Path, id: &str) -> String {
             let fix = patch::restore(cfg, dir).ok().flatten();
             let fix = fix.unwrap_or("Fix that.".into());
             let fix = fix.trim_start();
-            format!("{stopped}: {e:#}. {fix} Then run tny jobs revert {id}{at}.")
+            format!("{stopped}: {e:#}. {fix} Then run this command again.")
         }
     }
 }
