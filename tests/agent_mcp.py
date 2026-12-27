@@ -4,6 +4,7 @@ import json
 import select
 import subprocess
 import threading
+import time
 from contextlib import contextmanager
 from http.client import HTTPConnection
 from urllib.parse import urlsplit
@@ -169,14 +170,21 @@ def test_stdio():
 
 
 def test_progress():
-    long = "true " + "é" * 300
-    commands = [
-        "echo one",
-        "printf '\x1b\t\r'\necho two\u2028three",
-        long,
-    ]
-    cut = "echo " + "x" * 194 + "é" * 9
-    commands.append(cut)
+    commands = {
+        "echo one": "$ echo one",
+        "printf '\x1b\t\r'\necho two\u2028three": "$ printf '? ?' echo two three",
+        # Byte 200 falls inside a character, which is left out whole.
+        "true " + "é" * 300: "$ true " + "é" * 97 + "…",
+    }
+    # A controller can start its largest batch all at once.
+    batch = """
+return function(e)
+  if #e.commands > 0 then return {run=e.commands} end
+  if e.kind == "results" then return {answer="batch done"} end
+  local commands = {}
+  for i = 1, 32 do commands[i] = "echo " .. i end
+  return {run=commands, parallel=true}
+end"""
 
     def fixture(h):
         request = h.body()
@@ -184,7 +192,7 @@ def test_progress():
         if "sleep" in str(request["input"]):
             call(h, "sleep 30", "slow")
         elif done < len(commands):
-            call(h, commands[done], f"terminal_{done}")
+            call(h, list(commands)[done], f"terminal_{done}")
         else:
             answer(h, "model text stays private")
 
@@ -193,19 +201,11 @@ def test_progress():
         for token in ("tok", 7):
             messages, result = watch(client, token, prompt="run")
             assert result["structuredContent"]["output"] == "model text stays private"
-            assert len(messages) == len(commands), messages
-            assert messages[0] == "$ echo one"
-            assert messages[1].startswith("$ printf ") and "two" in messages[1]
-            assert messages[2].startswith("$ true é") and messages[2].endswith("é…")
-            # Byte 200 falls inside a character, which is left out whole.
-            assert messages[3] == "$ echo " + "x" * 194 + "…"
-            for message in messages:
-                assert len(message.encode()) <= 205, message
-                assert message.isprintable(), repr(message)
+            assert messages == list(commands.values()), messages
         session = result["structuredContent"]["session_id"]
         # Without a token the response is the only traffic.
-        ident = client.send("tools/call", name="tny_ask", arguments={"prompt": "run"})
-        assert client.reply(ident)["structuredContent"]["session_id"] != session
+        again = ask(client, prompt="run")["structuredContent"]
+        assert again["session_id"] != session
         assert client.reply(client.send("ping")) == {}
 
         ident = client.send(
@@ -216,6 +216,84 @@ def test_progress():
         )
         assert client.receive()["params"]["message"] == "$ sleep 30"
         client.write(method="notifications/cancelled", params={"requestId": ident})
+        assert client.reply(client.send("ping")) == {}
+
+        (root / "batch.lua").write_text(batch)
+        with server(root, env, "--agent", "./batch.lua") as process:
+            messages, result = watch(connect(process), "tok", prompt="run")
+        assert result["structuredContent"]["output"] == "batch done"
+        assert messages == [f"$ echo {i}" for i in range(1, 33)], messages
+
+
+def test_stuck_client():
+    """A client that stops reading must not hold up a turn or its cancellation."""
+    steps = 40
+    reached = threading.Event()
+
+    def fixture(h):
+        request = h.body()
+        done = sum(i.get("type") == "function_call_output" for i in request["input"])
+        if "resume" in str(request["input"]):
+            answer(h, "resumed")
+        elif "sleep" in str(request["input"]) and done:
+            reached.set()
+            call(h, "sleep 30", "slow")
+        elif done < steps:
+            call(h, f"echo {done}", f"terminal_{done}")
+        else:
+            reached.set()
+            answer(h, "finished")
+
+    with service(fixture) as (root, env), server(root, env) as process:
+        client = connect(process)
+
+        def start(prompt):
+            reached.clear()
+            ident = client.send(
+                "tools/call",
+                name="tny_ask",
+                arguments={"prompt": prompt},
+                _meta={"progressToken": prompt},
+            )
+            assert reached.wait(10)
+            return ident
+
+        def released():
+            """Wait until another process can take the latest session."""
+            deadline = time.monotonic() + 10
+            while subprocess.run(
+                [BIN, "ask", "--continue", "resume"],
+                cwd=root,
+                env=env,
+                capture_output=True,
+                check=False,
+            ).returncode:
+                assert time.monotonic() < deadline, "the turn still holds its session"
+                time.sleep(0.05)
+
+        # Unread listings fill the pipe ahead of everything below.
+        listings = {client.send("tools/list") for _ in range(100)}
+        finished = start("run")
+        released()
+        cancelled = start("sleep")
+        client.write(method="notifications/cancelled", params={"requestId": cancelled})
+        released()
+
+        # Reading again finds the oldest updates, then the response, and nothing
+        # for the cancelled call.
+        last = client.send("ping")
+        updates, answered = [], set()
+        while not {finished, last} <= answered:
+            message = client.receive()
+            if message.get("method") == "notifications/progress":
+                assert finished not in answered, message
+                assert message["params"]["progressToken"] == "run", message
+                updates.append(message["params"]["message"])
+            else:
+                answered.add(message["id"])
+        assert answered == {*listings, finished, last}, answered
+        assert updates == [f"$ echo {i}" for i in range(len(updates))], updates
+        assert 0 < len(updates) < steps, updates
         assert client.reply(client.send("ping")) == {}
 
 
@@ -452,9 +530,10 @@ def test_background_and_http():
 if __name__ == "__main__":
     test_stdio()
     test_progress()
+    test_stuck_client()
     test_permissions()
     test_job_actions()
     test_background_and_http()
     print(
-        "ok  MCP stdio, session resume, progress, permissions, job review and apply, detached job recovery and HTTP"
+        "ok  MCP stdio, session resume, progress, stuck clients, permissions, job review and apply, detached job recovery and HTTP"
     )

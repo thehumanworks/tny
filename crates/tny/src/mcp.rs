@@ -172,47 +172,42 @@ impl Server {
         let mut session = control::open(&cfg, ask.session_id.as_deref())?;
         // Over HTTP a notification would turn the JSON response into an event stream.
         let token = context.meta.get_progress_token().filter(|_| !self.http);
-        let wanted = token.is_some();
-        // A client that reads slowly misses updates instead of holding up the turn.
-        let (updates, mut queued) = mpsc::channel::<String>(32);
+        // One batch holds at most 32 commands. A client that reads slowly misses
+        // updates instead of holding up the turn.
+        let (updates, mut queued) = mpsc::channel(32);
         // MCP owns stdin and stdout. A caller cannot approve its own commands.
         let notify: Notify = Arc::new(move |notice| match notice {
             Notice::Confirm(_, response) => {
                 let _ = response.send(false);
             }
-            Notice::Running(command) if wanted => {
+            Notice::Running(command) => {
                 let _ = updates.try_send(running(&command));
             }
             _ => {}
         });
-        let prompt = Prompt::new(&cfg, ask.prompt, vec![]);
+        // The turn owns the session and the sender. Its end releases the session and
+        // closes the queue, even if the client has stopped reading.
         let turn = async move {
-            let inputs = agent::Inputs::default();
-            let stop = context.ct.cancelled();
-            let report = Box::pin(agent::turn(
+            Box::pin(agent::turn(
                 &cfg,
                 &mut session,
-                prompt,
-                &inputs,
+                Prompt::new(&cfg, ask.prompt, vec![]),
+                &agent::Inputs::default(),
                 &notify,
-                stop,
+                context.ct.cancelled(),
             ))
-            .await;
-            drop(notify); // Closes the channel, which ends forwarding.
-            report
+            .await
         };
         // Each send is awaited here, so no progress can follow the response.
-        let forward = async {
+        let forward = async move {
             let Some(token) = token else { return };
             let mut progress = 0.0;
             while let Some(message) = queued.recv().await {
                 progress += 1.0;
-                let update = ProgressNotificationParam::new(token.clone(), progress);
+                let update =
+                    ProgressNotificationParam::new(token.clone(), progress).with_message(message);
                 // Progress is advisory: a cancelled request or a closed client is fine.
-                let _ = context
-                    .peer
-                    .notify_progress(update.with_message(message))
-                    .await;
+                let _ = context.peer.notify_progress(update).await;
             }
         };
         let (report, ()) = tokio::join!(turn, forward);
