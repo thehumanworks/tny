@@ -93,7 +93,15 @@ impl Agent {
     fn settings(self) -> Result<PathBuf> {
         Ok(match self {
             Self::Pi => pi_dir()?.join("mcp.json"),
-            Self::Claude => directory("CLAUDE_CONFIG_DIR", "")?.join(".claude.json"),
+            Self::Claude => {
+                // Claude Code prefers its older file wherever that still exists.
+                let old = directory("CLAUDE_CONFIG_DIR", ".claude")?.join(".config.json");
+                if old.exists() {
+                    old
+                } else {
+                    directory("CLAUDE_CONFIG_DIR", "")?.join(".claude.json")
+                }
+            }
             Self::Codex => directory("CODEX_HOME", ".codex")?.join("config.toml"),
         })
     }

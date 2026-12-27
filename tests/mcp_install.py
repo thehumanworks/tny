@@ -56,6 +56,10 @@ key, usual, file = {
     "pi": ("PI_CODING_AGENT_DIR", ".pi/agent", "mcp.json"),
 }[name]
 path = Path(os.environ.get(key) or Path(os.environ["HOME"]) / usual) / file
+if name == "claude":
+    folder = Path(os.environ.get(key) or Path(os.environ["HOME"]) / ".claude")
+    if (folder / ".config.json").exists():
+        path = folder / ".config.json"
 if (here / "broken").exists():
     sys.exit("the host has a problem")
 try:
@@ -277,6 +281,30 @@ def test_first_settings():
             assert s.config()[1]["args"] == ["mcp"]
             assert not (s.home / ".tny").exists()
     print("ok  MCP registration in a new home")
+
+
+def test_claude_old_settings():
+    """Claude Code reads and writes .config.json instead, wherever that exists."""
+    for custom in (False, True):
+        with setup("claude", custom=custom) as s:
+            unused = s.settings
+            folder = unused.parent if custom else s.home / ".claude"
+            s.settings = folder / ".config.json"
+            for servers in ({}, {"tiny": {"command": "x"}}, {"tiny": ours("claude")}):
+                s.settings = unused
+                s.write(settings("claude", servers))
+                original = unused.read_bytes()
+                s.settings = folder / ".config.json"
+                s.write(settings("claude", OTHER))
+                assert s.install(dry=True).stdout.startswith("Would register")
+                s.install()
+                assert s.config()[1] == ours("claude")
+                assert "already configured" in s.install().stdout
+                assert unused.read_bytes() == original
+            s.write("{")
+            for dry in (True, False):
+                assert str(s.settings) in s.install(dry=dry, status=1).stderr
+    print("ok  MCP registration in Claude Code's older settings file")
 
 
 def test_program_path():
@@ -707,6 +735,7 @@ if __name__ == "__main__":
         shutil.copy2(BIN, awkward)
         test_register(awkward)
         test_first_settings()
+        test_claude_old_settings()
         test_program_path()
         test_serves_project()
         test_refusals()
