@@ -742,6 +742,16 @@ def test_settings_folder():
                 ),
                 ({"HOME": str(s.root / latin)}, "expected a UTF-8 settings folder"),
                 ({"HOME": ""}, "HOME is empty"),
+                # Codex resolves its folder itself. The others drop "link/.." from the text.
+                *[
+                    (change, "expected an absolute settings folder")
+                    for change in (
+                        {FOLDER[host]: "~/settings"},
+                        {FOLDER[host]: f"{s.root}/link/../settings"},
+                        {"HOME": f"{s.root}/link/../home"},
+                    )
+                    if host != "codex"
+                ],
             ):
                 usual = dict(s.env)
                 s.env.update(change)
@@ -750,6 +760,16 @@ def test_settings_folder():
                     assert expected in run.stderr and run.stdout == "", run
                 assert s.calls() == [], change
                 s.env = usual
+            # Dots within a name and a link are fine.
+            (s.root / "real").mkdir()
+            (s.root / "a..b").symlink_to("real")
+            usual = s.env, s.settings
+            s.env = s.env | {FOLDER[host]: f"{s.root}/a..b"}
+            s.settings = s.root / "real" / Path(FILE[host]).name
+            s.install()
+            assert s.config()[1] == ours(host)
+            assert "already configured" in s.install().stdout
+            s.env, s.settings = usual
             # An empty variable counts as none.
             s.env[FOLDER[host]] = ""
             s.install()

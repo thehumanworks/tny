@@ -8,7 +8,7 @@ use std::{
     collections::BTreeMap,
     env, fs,
     io::{ErrorKind, Read},
-    path::{Path, PathBuf, absolute},
+    path::{Component, Path, PathBuf, absolute},
     process::Command,
 };
 
@@ -252,7 +252,11 @@ fn folder(key: &str, default: &str) -> Result<PathBuf> {
 
 fn directory(key: &str, default: &str) -> Result<PathBuf> {
     let dir = folder(key, default)?;
-    ensure!(dir.is_absolute(), "{key} must be an absolute directory");
+    // Pi and Claude Code drop LINK/.. from the text, the system follows the link.
+    ensure!(
+        dir.is_absolute() && !dir.components().any(|part| part == Component::ParentDir),
+        "expected an absolute settings folder without \"..\" instead of {dir:?}. Check {key} and HOME"
+    );
     Ok(dir)
 }
 
