@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     env, fs,
-    io::ErrorKind,
+    io::{ErrorKind, Read},
     path::{Path, PathBuf, absolute},
     process::Command,
 };
@@ -46,9 +46,7 @@ impl Agent {
 
     /// The host's program, as a shell would find it.
     pub fn program(self) -> Result<PathBuf> {
-        let mut paths = on_path(self.name()).into_iter();
-        paths
-            .find(|path| path.is_file() && executable(path))
+        find(self.name())
             .with_context(|| format!("could not run {}: no such program on PATH", self.name()))
     }
 
@@ -201,22 +199,29 @@ impl Agent {
 /// This program's file itself, if that path leads elsewhere.
 pub fn this_program() -> Result<String> {
     let real = env::current_exe()?.canonicalize()?;
-    let real = real.to_str().context("expected a UTF-8 executable path")?;
-    let typed = PathBuf::from(env::args_os().next().unwrap_or_default());
-    let paths = if typed.components().count() > 1 {
-        vec![absolute(typed)?]
+    let typed = env::args_os().next().unwrap_or_default();
+    let path = find(typed).filter(|path| {
+        let mut start = [0; 2];
+        let read = fs::File::open(path).and_then(|mut file| file.read_exact(&mut start));
+        // A wrapper script passes its own name on only on purpose.
+        path.canonicalize().is_ok_and(|p| p == real) || read.is_ok() && start == *b"#!"
+    });
+    let path = path.unwrap_or(real).into_os_string().into_string();
+    path.ok().context("expected a UTF-8 executable path")
+}
+
+/// The file that a shell would run for this name, absolute but with links kept.
+fn find(name: impl AsRef<Path>) -> Option<PathBuf> {
+    let name = name.as_ref();
+    let path = if name.components().count() > 1 {
+        "".into()
     } else {
-        on_path(typed)
+        // Without PATH, search where execvp does.
+        env::var_os("PATH").unwrap_or_else(|| "/bin:/usr/bin".into())
     };
-    for path in paths {
-        let linked = path.canonicalize().is_ok_and(|p| p == Path::new(real));
-        // A wrapper script, such as that of the Nix package, names the program it runs.
-        if linked || fs::read_to_string(&path).is_ok_and(|script| script.contains(real)) {
-            let path = path.into_os_string().into_string();
-            return path.ok().context("expected a UTF-8 executable path");
-        }
-    }
-    Ok(real.into())
+    env::split_paths(&path)
+        .filter_map(|dir| absolute(dir.join(name)).ok())
+        .find(|path| path.is_file() && executable(path))
 }
 
 #[cfg(unix)]
@@ -230,14 +235,6 @@ fn executable(path: &Path) -> bool {
 #[cfg(not(unix))]
 fn executable(_: &Path) -> bool {
     true
-}
-
-fn on_path(name: impl AsRef<Path>) -> Vec<PathBuf> {
-    // Without PATH, search where execvp does.
-    let path = env::var_os("PATH").unwrap_or_else(|| "/bin:/usr/bin".into());
-    env::split_paths(&path)
-        .filter_map(|dir| absolute(dir.join(&name)).ok())
-        .collect()
 }
 
 fn directory(key: &str, default: &str) -> Result<PathBuf> {

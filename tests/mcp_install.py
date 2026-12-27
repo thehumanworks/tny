@@ -354,16 +354,26 @@ def test_program_path():
             # A wrapper like that of the Nix package, which passes its own name on.
             tiny.unlink()
             real = s.root / "2/tny"
+            folder = str(real.parent)
             tiny.write_text(
-                f"#!{sys.executable}\nimport os, sys\nos.execv({str(real)!r}, sys.argv)\n"
+                f"#!{sys.executable}\nimport os, sys\n"
+                f"os.execv({folder!r} + '/tny', sys.argv)\n"
             )
             tiny.chmod(0o755)
             again(tiny)
             again("tny")
+            # A shell skips a wrapper that is switched off.
+            off = s.root / "off"
+            off.mkdir()
+            shutil.copy(tiny, off)
+            (off / "tny").chmod(0o644)
+            s.env["PATH"] = f"{off}:{s.env['PATH']}"
+            again("tny", executable=tiny)
 
             # A name that leads to another program, or nowhere.
             s.shell(REMOVE[host])
-            for name in (str(s.bin / "claude"), "claude", "missing/tny", ""):
+            (s.bin / "other").symlink_to(sys.executable)
+            for name in (str(s.bin / "other"), "other", "missing/tny", ""):
                 s.install(program=name, executable=real)
                 assert s.config()[1] == ours(host, real)
     print("ok  MCP registration holds the path that the user ran")
