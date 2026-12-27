@@ -2,7 +2,7 @@
 use crate::config::Args;
 use anyhow::{Context, Result, anyhow, ensure};
 use clap::Parser;
-use std::{env, ffi::OsStr};
+use std::{env, ffi::OsStr, os::unix::fs::MetadataExt, path::PathBuf};
 use tny_ui::host::{Agent, Server};
 
 pub fn run(args: &Args) -> Result<()> {
@@ -41,9 +41,13 @@ pub fn run(args: &Args) -> Result<()> {
         println!("MCP server tiny is already configured for {host}");
     } else if args.dry_run {
         // The real command needs the host, so its preview does too.
+        let runs = |file: PathBuf| {
+            file.metadata()
+                .is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0)
+        };
         let found = env::var_os("PATH")
-            .is_some_and(|path| env::split_paths(&path).any(|dir| dir.join(host).is_file()));
-        ensure!(found, "could not run {host}: it is not on PATH");
+            .is_some_and(|path| env::split_paths(&path).any(|dir| runs(dir.join(host))));
+        ensure!(found, "could not run {host}: no such program on PATH");
         let command = agent.registration_command(&server);
         let words = [command.get_program()]
             .into_iter()

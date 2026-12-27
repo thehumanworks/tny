@@ -409,10 +409,14 @@ def test_host_errors():
             assert "configured" not in run.stdout and s.files() == before
             (s.bin / "broken").unlink()
 
-            (s.bin / host).unlink()
-            run = s.install(status=1)
-            assert f"could not run {host}" in run.stderr, run.stderr
-            assert "configured" not in run.stdout and s.files() == before
+            (s.bin / host).chmod(0o644)
+            for missing in (False, True):
+                if missing:
+                    (s.bin / host).unlink()
+                for dry in (True, False):
+                    run = s.install(dry=dry, status=1)
+                    assert f"could not run {host}" in run.stderr, run.stderr
+                    assert run.stdout == "" and s.files() == before
 
     # A list in another shape tells nothing about the entries.
     with setup("codex") as s:
