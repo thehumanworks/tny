@@ -209,8 +209,17 @@ def test_remove_session():
         cli(root, env, "session", first, status=1)
         cli(root, env, "ask", "--resume", first, "again", status=1)
         assert not (runs / first).exists()
-        # A deletion that stopped after the metadata does not break listing.
-        (runs / second / "session.json").unlink()
+        # A deletion that stopped partway does not break listing or resuming,
+        # and running it again finishes it.
+        (runs / second / "events.jsonl").unlink()
+        assert listed() == []
+        cli(root, env, "ask", "--resume", second, "again", status=1)
+        third = ask(root, env, "third")["session_id"]
+        assert ask(root, env, "--continue", "more")["session_id"] == third
+        cli(root, env, "sessions", "remove", second)
+        assert not (runs / second).exists()
+        # Nor does a session without its metadata.
+        (runs / third / "session.json").unlink()
         assert listed() == []
     print("ok  remove one saved session of this workspace, never one in use")
 

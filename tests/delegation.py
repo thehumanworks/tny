@@ -344,11 +344,16 @@ end""")
         for command in ["remove", "show", "revert"]:
             cli(project, env, "jobs", command, job, status=1)
 
-        # A deletion that stopped after the record leaves nothing to list. A
-        # failed job and one whose worker died are both removable.
+        # A deletion that stopped after the record leaves nothing to list, and
+        # running it again finishes it. A failed job and one whose worker died
+        # are both removable.
         directory.mkdir()
         (directory / "lock").touch()
+        (directory.parent / ".DS_Store").touch()
         assert json.loads(cli(project, env, "jobs", "list").stdout) == []
+        cli(project, env, "jobs", "show", job, status=1)
+        cli(project, env, "jobs", "remove", job)
+        assert not directory.exists()
         for state in ["failed", "running", "done"]:
             directory.mkdir(exist_ok=True)
             record.write_text(json.dumps({**data, "state": state}))

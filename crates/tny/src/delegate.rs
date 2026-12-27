@@ -268,17 +268,23 @@ fn unfinished(cfg: &Config, root: &Path, id: &str) -> Result<Option<String>> {
 // Every command reads job.json after taking the job's lock, so one that opened
 // the lock file before it was unlinked finds no job.
 fn remove(root: &Path, dir: &Path) -> Result<()> {
-    // A live worker holds the lock, so name the state before asking for it.
-    Job::inspect(dir)?.removable()?;
+    // Listing skips a job without its record, so that goes first. What is left
+    // of an interrupted deletion has none and can go.
+    let record = dir.join("job.json");
+    if record.try_exists()? {
+        // A live worker holds the lock, so name the state before asking for it.
+        Job::inspect(dir)?.removable()?;
+    }
     let _lock = lock(dir)?;
     let _writer =
         lock(root).context("an apply or snapshot is in progress, run the command again")?;
-    Job::read(dir)?.removable()?;
-    // Listing skips a job without its record, so that goes first.
-    fs::remove_file(dir.join("job.json"))?;
-    fs::File::open(dir)?.sync_all()?;
-    fs::remove_dir_all(dir)?;
-    Ok(())
+    if record.try_exists()? {
+        Job::read(dir)?.removable()?;
+        fs::remove_file(record)?;
+        fs::File::open(dir)?.sync_all()?;
+    }
+    fs::remove_dir_all(dir)
+        .with_context(|| format!("delete {}, then run the command again", dir.display()))
 }
 
 pub fn jobs(cfg: &Config, args: &[&str]) -> Result<Output> {
@@ -289,8 +295,10 @@ pub fn jobs(cfg: &Config, args: &[&str]) -> Result<Output> {
         if root.try_exists()? {
             for entry in fs::read_dir(root)? {
                 let dir = entry?.path();
-                if dir.join("job.json").is_file() {
-                    list.push(Job::inspect(&dir)?.status());
+                match Job::inspect(&dir) {
+                    // Not a job, or removed by another process just now.
+                    Err(_) if !dir.join("job.json").is_file() => {}
+                    job => list.push(job?.status()),
                 }
             }
         }

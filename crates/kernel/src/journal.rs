@@ -193,20 +193,30 @@ impl State {
     }
 }
 
+fn saved(dir: &Path, workspace: &str) -> Result<Option<Info>> {
+    // Finder and other tools can leave plain files such as .DS_Store here.
+    if dir.is_dir()
+        && let Some(s) = store::read(&dir.join("session.json"))?
+        && let Ok(info) = serde_json::from_str::<Info>(&s)
+        && info.updated > 0
+        && info.workspace == workspace
+        && dir.ends_with(&info.id)
+        && store::name(&info.id).is_ok()
+    {
+        return Ok(Some(info));
+    }
+    Ok(None)
+}
+
 pub fn list(root: &Path, workspace: &str) -> Result<Vec<Info>> {
     let mut items = Vec::new();
     let path = root.join("runs");
     if path.exists() {
         for entry in fs::read_dir(path)? {
             let path = entry?.path();
-            // Finder and other tools can leave plain files such as .DS_Store here.
-            if path.is_dir()
-                && let Some(s) = store::read(&path.join("session.json"))?
-                && let Ok(info) = serde_json::from_str::<Info>(&s)
-                && info.updated > 0
-                && info.workspace == workspace
-                && path.ends_with(&info.id)
-                && store::name(&info.id).is_ok()
+            // `remove` deletes the journal first.
+            if let Some(info) = saved(&path, workspace)?
+                && path.join("events.jsonl").is_file()
             {
                 items.push(info);
             }
@@ -274,15 +284,24 @@ fn claim(file: &File) -> Result<()> {
     Ok(())
 }
 
-/// Delete a saved session of this workspace, named by its whole id.
+/// Delete a saved session of this workspace, named by its whole id. Running it
+/// again finishes a deletion that was interrupted.
 pub fn remove(root: &Path, workspace: &str, id: &str) -> Result<()> {
-    ensure!(list(root, workspace)?.iter().any(|s| s.id == id), UNKNOWN);
-    let dir = root.join("runs").join(store::name(id)?);
-    let file = open_journal(&dir.join("events.jsonl"), false)?;
-    claim(&file)?;
-    // Listing and resume skip a session without metadata, so it goes first.
-    fs::remove_file(dir.join("session.json"))?;
-    File::open(&dir)?.sync_all()?;
+    let dir = root.join("runs").join(store::name(id).context(UNKNOWN)?);
+    ensure!(saved(&dir, workspace)?.is_some(), UNKNOWN);
+    let path = dir.join("events.jsonl");
+    // Listing and resume need the journal, so it goes first. The metadata names
+    // the workspace, so it goes last.
+    if path.try_exists()? {
+        let file = open_journal(&path, false)?;
+        claim(&file)?;
+        fs::remove_file(path)?;
+        File::open(&dir)?.sync_all()?;
+    }
+    let blobs = dir.join("blobs");
+    if blobs.try_exists()? {
+        fs::remove_dir_all(blobs)?;
+    }
     fs::remove_dir_all(dir)?;
     Ok(())
 }
@@ -640,6 +659,28 @@ mod tests {
         assert!(Session::resume(&root, "here", "s1").is_err());
         assert!(!root.join("runs/s1").exists());
         assert!(remove(&root, "here", "s1").is_err());
+        Ok(fs::remove_dir_all(root)?)
+    }
+
+    #[test]
+    fn interrupted_removal_hides_the_session_until_finished() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("tny-test-{}", id()?));
+        let mut s = Session::open(&root, "here", "s1", false)?;
+        s.message(Message::User {
+            text: "hello".into(),
+            media: vec![],
+        })?;
+        s.preview("x".repeat(9000))?;
+        drop(s);
+        let dir = root.join("runs/s1");
+        fs::remove_file(dir.join("events.jsonl"))?;
+        assert!(list(&root, "here")?.is_empty());
+        assert!(Session::resume(&root, "here", "s1").is_err());
+        assert!(!dir.join("events.jsonl").exists());
+        assert!(remove(&root, "elsewhere", "s1").is_err());
+        assert!(dir.join("blobs").exists());
+        remove(&root, "here", "s1")?;
+        assert!(!dir.exists());
         fs::remove_dir_all(root)?;
         Ok(())
     }
