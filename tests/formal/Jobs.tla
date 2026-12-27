@@ -9,8 +9,8 @@
 \*
 \* Job 1 changes file 1 and adds file 2. Job 2 changes file 1. A file holds 0
 \* for its original version, the number of the job that wrote it or 3 and then 4
-\* for edits by the user, who changes one file up to two times. Job 2 started from the original files ("Same") or from
-\* job 1's result ("Chain").
+\* for edits by the user, who changes one file up to two times. Job 2 started
+\* from the original files ("Same") or from job 1's result ("Chain").
 EXTENDS Naturals, RustJobs
 CONSTANTS Design, Base, Upgrade, Edits
 VARIABLES file, state, holder, todo, old,
