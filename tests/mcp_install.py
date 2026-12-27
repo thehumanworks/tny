@@ -165,7 +165,7 @@ class Setup:
         log.unlink(missing_ok=True)
         return [c for c in calls if c != ["codex", "mcp", "list", "--json"]]
 
-    def tiny(self, *args, status=0, program=BIN, cwd=None):
+    def tiny(self, *args, status=0, program=BIN, cwd=None, **more):
         run = subprocess.run(
             [program, *args],
             check=False,
@@ -175,6 +175,7 @@ class Setup:
             capture_output=True,
             text=True,
             timeout=20,
+            **more,
         )
         assert run.returncode == status, (args, run.returncode, run.stdout, run.stderr)
         return run
@@ -274,6 +275,51 @@ def test_first_settings():
             assert s.config()[1]["args"] == ["mcp"]
             assert not (s.home / ".tny").exists()
     print("ok  MCP registration in a new home")
+
+
+def test_program_path():
+    """The entry holds what the user ran, which stays when an upgrade moves the program."""
+    for host in HOSTS:
+        with setup(host) as s:
+            profile, tiny = s.root / "profile", s.root / "profile/tny"
+            profile.mkdir()
+            for version in ("1", "2"):
+                store = s.root / version
+                store.mkdir()
+                shutil.copy2(BIN, store / "tny")
+            entry = ours(host, tiny)
+
+            def again(program, s=s, profile=profile, **more):
+                run = s.install(program=program, cwd=profile, **more)
+                assert "already configured" in run.stdout, run.stdout
+
+            tiny.symlink_to("../1/tny")
+            s.install(program=tiny)
+            assert s.config()[1] == entry
+            tiny.unlink()
+            shutil.rmtree(s.root / "1")
+            tiny.symlink_to("../2/tny")
+            again(tiny)
+            again("./tny")
+            s.env["PATH"] = f"{profile}:{s.bin}"
+            again("tny")
+
+            # A wrapper like that of the Nix package, which passes its own name on.
+            tiny.unlink()
+            real = s.root / "2/tny"
+            tiny.write_text(
+                f"#!{sys.executable}\nimport os, sys\nos.execv({str(real)!r}, sys.argv)\n"
+            )
+            tiny.chmod(0o755)
+            again(tiny)
+            again("tny")
+
+            # A name that leads to another program, or nowhere.
+            s.shell(REMOVE[host])
+            for name in (str(s.bin / "claude"), "claude", "missing/tny", ""):
+                s.install(program=name, executable=real)
+                assert s.config()[1] == ours(host, real)
+    print("ok  MCP registration holds the path that the user ran")
 
 
 def test_serves_project():
@@ -635,6 +681,7 @@ if __name__ == "__main__":
         shutil.copy2(BIN, awkward)
         test_register(awkward)
         test_first_settings()
+        test_program_path()
         test_serves_project()
         test_refusals()
         test_host_errors()

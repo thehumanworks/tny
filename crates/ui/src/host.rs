@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use std::{
     env, fs,
     io::ErrorKind,
-    path::{Path, PathBuf},
+    path::{Path, PathBuf, absolute},
     process::Command,
 };
 
@@ -147,6 +147,35 @@ impl Agent {
         );
         Ok(true)
     }
+}
+
+/// The path that the user ran, with links kept, so that an entry survives an upgrade.
+/// This program's file itself, if that path leads elsewhere.
+pub fn this_program() -> Result<String> {
+    let real = env::current_exe()?.canonicalize()?;
+    let real = real.to_str().context("expected a UTF-8 executable path")?;
+    let typed = PathBuf::from(env::args_os().next().unwrap_or_default());
+    let paths = if typed.components().count() > 1 {
+        vec![absolute(typed)?]
+    } else {
+        on_path(typed)
+    };
+    for path in paths {
+        let linked = path.canonicalize().is_ok_and(|p| p == Path::new(real));
+        // A wrapper script, such as that of the Nix package, names the program it runs.
+        if linked || fs::read_to_string(&path).is_ok_and(|script| script.contains(real)) {
+            let path = path.into_os_string().into_string();
+            return path.ok().context("expected a UTF-8 executable path");
+        }
+    }
+    Ok(real.into())
+}
+
+fn on_path(name: impl AsRef<Path>) -> Vec<PathBuf> {
+    let path = env::var_os("PATH").unwrap_or_default();
+    env::split_paths(&path)
+        .filter_map(|dir| absolute(dir.join(&name)).ok())
+        .collect()
 }
 
 fn directory(key: &str, default: &str) -> Result<PathBuf> {

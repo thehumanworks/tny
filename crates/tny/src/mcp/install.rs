@@ -3,7 +3,7 @@ use crate::config::Args;
 use anyhow::{Context, Result, anyhow, ensure};
 use clap::Parser;
 use std::{env, ffi::OsStr, os::unix::fs::MetadataExt, path::PathBuf};
-use tny_ui::host::{Agent, Server};
+use tny_ui::host::{Agent, Server, this_program};
 
 pub fn run(args: &Args) -> Result<()> {
     let agent = args.agent.as_deref().and_then(Agent::parse);
@@ -30,10 +30,10 @@ pub fn run(args: &Args) -> Result<()> {
         served.push(word.to_str().context("expected UTF-8 options")?);
     }
     check(&served).context("tny mcp cannot serve these options (see tny mcp --help)")?;
-    let exe = env::current_exe()?;
+    let exe = this_program()?;
     let server = Server {
         name: "tiny",
-        command: exe.to_str().context("expected a UTF-8 executable path")?,
+        command: &exe,
         args: &served,
     };
     let (host, removal) = (agent.name(), agent.removal(server.name));

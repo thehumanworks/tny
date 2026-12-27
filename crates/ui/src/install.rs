@@ -2,11 +2,11 @@
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::{
-    env, fs,
+    fs,
     io::{ErrorKind, Write},
     path::Path,
 };
-use tny_ui::host::{Agent, Server, pi_dir};
+use tny_ui::host::{Agent, Server, pi_dir, this_program};
 
 const HELP: &str = "Usage: tny-ui install --agent pi|claude|codex [--dry-run]
   pi       Install the inline dashboard extension and register MCP (direct)
@@ -89,11 +89,10 @@ pub fn run(args: &[String]) -> Result<()> {
     } else {
         None
     };
-    let exe = env::current_exe()?;
-    let exe = exe.to_str().context("expected a UTF-8 executable path")?;
+    let exe = this_program()?;
     let server = Server {
         name: "tny",
-        command: exe,
+        command: &exe,
         args: arguments(agent),
     };
     if dry {
