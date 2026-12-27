@@ -11,6 +11,8 @@ cc = "1"
 
 [dependencies]
 anyhow.workspace = true
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+rmcp = { version = "3.10", features = ["transport-io", "transport-streamable-http-server"] }
 serde.workspace = true
 serde_json.workspace = true
 tny-kernel = { path = "../kernel" }

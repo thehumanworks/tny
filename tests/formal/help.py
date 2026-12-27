@@ -5,7 +5,7 @@ import re
 import subprocess
 import sys
 
-COMMANDS = "ask voice login logout status sessions session models delegate __worker"
+COMMANDS = "ask mcp voice login logout status sessions session models delegate __worker"
 AGENTS = "list show save define sync extend"
 GROUPS = {
     "agent": AGENTS,

@@ -31,6 +31,15 @@ pub struct Args {
     /// Run a delegate in a private workspace and return its durable job ID
     #[arg(long)]
     pub background: bool,
+    /// Serve MCP over Streamable HTTP at /mcp instead of stdio
+    #[arg(long)]
+    pub http: bool,
+    /// HTTP bind host (default 127.0.0.1). Non-loopback requires TNY_MCP_TOKEN.
+    #[arg(long, requires = "http")]
+    pub host: Option<String>,
+    /// HTTP bind port (default 8080, 0 selects an available port)
+    #[arg(long, requires = "http")]
+    pub port: Option<u16>,
     /// Save an agent in this project
     #[arg(long, conflicts_with = "global")]
     pub project: bool,
