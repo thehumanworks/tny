@@ -55,6 +55,8 @@ key, usual, file = {
     "codex": ("CODEX_HOME", ".codex", "config.toml"),
     "pi": ("PI_CODING_AGENT_DIR", ".pi/agent", "mcp.json"),
 }[name]
+if name == "codex" and not os.environ.get(key, "").isprintable():
+    del os.environ[key]  # Codex ignores one that is not UTF-8
 path = Path(os.environ.get(key) or Path(os.environ["HOME"]) / usual) / file
 if name == "claude":
     folder = Path(os.environ.get(key) or Path(os.environ["HOME"]) / ".claude")
@@ -549,6 +551,13 @@ def test_host_path():
             assert s.install(dry=True, cwd=s.bin).stdout.startswith("Would register")
             s.install(cwd=s.bin)
             assert s.config()[1] == ours(host)
+            # No PATH can hold the absolute path of this folder.
+            s.shell(REMOVE[host])
+            s.env["PATH"] = "../bin"
+            folder = s.root / "a:b"
+            folder.mkdir()
+            s.install(cwd=folder)
+            assert "already configured" in s.install(cwd=folder).stdout
             # Starting a script fails if its interpreter is gone. The next folder may help.
             s.shell(REMOVE[host])
             old = s.root / "old" / host
@@ -703,6 +712,15 @@ def test_codex_folder():
         s.install()
         assert s.config()[1] == ours("codex")
         assert "already configured" in s.install().stdout
+        if sys.platform == "linux":  # macOS has no such names
+            folder = s.root / os.fsdecode(b"caf\xe9")
+            s.settings = folder / "relative/config.toml"
+            s.write(settings("codex", {"tiny": {"command": "/my/own/server"}}))
+            before = s.settings.read_bytes()
+            for dry in (True, False):
+                run = s.install(dry=dry, cwd=folder, status=1)
+                assert "different settings" in run.stderr, run.stderr
+            assert s.settings.read_bytes() == before
         del s.env["CODEX_HOME"]
         s.env["HOME"] = "home"
         s.settings = s.home / ".codex/config.toml"
