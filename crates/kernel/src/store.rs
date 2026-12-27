@@ -1,3 +1,4 @@
+use crate::journal;
 use anyhow::{Context, Result, ensure};
 use std::{
     ffi::CString,
@@ -8,7 +9,6 @@ use std::{
         fs::{OpenOptionsExt, PermissionsExt},
     },
     path::Path,
-    sync::atomic::{AtomicU64, Ordering},
 };
 
 pub fn name(s: &str) -> Result<&str> {
@@ -61,14 +61,11 @@ pub fn stage(path: &Path, data: impl AsRef<[u8]>, mode: Option<u32>) -> Result<(
 
 /// Replace a file atomically.
 pub fn publish(path: &Path, data: impl AsRef<[u8]>) -> Result<()> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
     let dir = path.parent().context("invalid state path")?;
     fs::create_dir_all(dir)?;
-    let tmp = dir.join(format!(
-        ".stage-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
+    // A random name, because process IDs come back and a killed process can
+    // leave its file.
+    let tmp = dir.join(format!(".stage-{}", journal::id()?));
     stage(&tmp, data, None)?;
     if let Err(error) = fs::rename(&tmp, path) {
         let _ = fs::remove_file(tmp);
@@ -119,4 +116,20 @@ pub fn read(path: &Path) -> Result<Option<String>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
     }
+}
+
+#[test]
+fn leftover_is_harmless() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!("tny-publish-{}", journal::id()?));
+    fs::create_dir_all(&dir)?;
+    // A killed process may have had this one's ID.
+    for n in 0..1000 {
+        fs::write(dir.join(format!(".stage-{}-{n}", std::process::id())), "")?;
+    }
+    let result = publish(&dir.join("file"), "text");
+    let text = read(&dir.join("file"));
+    fs::remove_dir_all(dir)?;
+    result?;
+    assert_eq!(text?.as_deref(), Some("text"));
+    Ok(())
 }
