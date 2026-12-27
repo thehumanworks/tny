@@ -266,3 +266,23 @@ fn undo_goes_on_after_a_failure() {
     assert!(patch::undo(&mut edits, &blobs, Vec::new()).is_err());
     assert_eq!(get(&fixture.cfg.cwd.join(NAMES[0])), 1);
 }
+
+#[test]
+fn a_failed_read_is_not_a_conflict() {
+    let fixture = Fixture::new(false);
+    let start = ([0, 0], ["Applying", "Done"]);
+    fixture.load(start.0, start.1);
+    // Reading a directory fails for every user, unlike a file without
+    // permissions.
+    let blob = fixture.job(1).join("blobs/0");
+    fs::remove_file(&blob).unwrap();
+    fs::create_dir(&blob).unwrap();
+    let Err(error) = jobs(&fixture.cfg, &["apply", "2"]) else {
+        panic!("the first job can no longer be finished");
+    };
+    assert!(
+        format!("{error:#}").contains("cannot check job 1"),
+        "{error:#}"
+    );
+    assert_eq!(fixture.record(), tuple(start.0, start.1));
+}

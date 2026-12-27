@@ -289,8 +289,21 @@ fn partway(root: &Path, id: &str) -> Result<Vec<String>> {
 /// Changing its files now could make both impossible. A job that already
 /// conflicts holds nothing back, so reverting another one can release it.
 fn unfinished(cfg: &Config, root: &Path, id: &str) -> Result<Option<String>> {
-    let mut others = partway(root, id)?.into_iter();
-    Ok(others.find(|other| patch::resolvable(cfg, &root.join(other)).is_ok()))
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    for other in partway(root, id)? {
+        let Err(error) = patch::resolvable(cfg, &root.join(&other)) else {
+            return Ok(Some(other));
+        };
+        // A file that cannot be read may still be fine. One that is gone is not.
+        let unknown = error
+            .root_cause()
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|e| !matches!(e.kind(), NotFound | NotADirectory));
+        if unknown {
+            return Err(error.context(format!("cannot check job {other}, which stopped partway")));
+        }
+    }
+    Ok(None)
 }
 
 /// Say that a job stopped partway and how to get it out of that state. This
