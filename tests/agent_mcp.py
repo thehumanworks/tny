@@ -51,9 +51,27 @@ def connect(process):
     assert hello["serverInfo"]["name"] == "tny"
     assert hello["protocolVersion"] == HELLO["protocolVersion"]
     client.write(method="notifications/initialized")
-    tools = client.reply(client.send("tools/list"))["tools"]
-    assert {tool["name"] for tool in tools} == {"tny_ask", "tny_job"}
     return client
+
+
+def ask_schema(listing):
+    tools = {tool["name"]: tool for tool in listing["tools"]}
+    assert set(tools) == {"tny_ask", "tny_job"}
+    schema = tools["tny_ask"]["inputSchema"]
+    assert schema["required"] == ["prompt"]
+    props = schema["properties"]
+    assert set(props) == {"prompt", "background", "agent", "session_id"}
+    assert props["background"]["default"] is False
+    prompt = props["prompt"]["description"]
+    assert "nonblank" in prompt and "at most 4 MiB in UTF-8 bytes" in prompt
+    agent = props["agent"]["description"]
+    assert "Saved agent name" in agent and "not a file path" in agent
+    assert "job ID for tny_job" in props["background"]["description"]
+    resume = props["session_id"]["description"]
+    assert "foreground" in resume and "explicit saved session ID" in resume
+    assert 'not "last" or a job ID' in resume
+    assert "Omit agent" in resume and "background unset or false" in resume
+    return schema
 
 
 def ask(client, **arguments):
@@ -61,7 +79,11 @@ def ask(client, **arguments):
 
 
 def test_stdio():
+    turns = 0
+
     def fixture(h):
+        nonlocal turns
+        turns += 1
         request = h.body()
         assert "Review carefully" in request["instructions"]
         if "follow up" in str(request["input"]):
@@ -78,16 +100,25 @@ def test_stdio():
             assert first["output"] == "first answer"
             session = first["session_id"]
             assert session
-            result = ask(client, prompt="follow up", session_id=session)
+            result = ask(
+                client, prompt="follow up", session_id=session, background=False
+            )
             assert result["structuredContent"] == {
                 "session_id": session,
                 "output": "second answer",
             }
             assert ask(client, prompt=" ")["isError"]
+            oversized = "x" * ((4 << 20) - 1) + "é"
+            assert ask(client, prompt=oversized)["isError"]
             assert ask(client, prompt="read", agent="./file.lua")["isError"]
-            assert ask(client, prompt="go", background=True, session_id=session)[
-                "isError"
-            ]
+            for args in (
+                {"session_id": "last"},
+                {"session_id": session, "agent": "reviewer"},
+                {"session_id": session, "background": True},
+            ):
+                assert ask(client, prompt="go", **args)["isError"]
+            assert turns == 2
+            assert json.loads(cli(root, env, "jobs", "list").stdout) == []
             assert client.reply(client.send("ping")) == {}
 
 
@@ -126,6 +157,7 @@ def test_background_and_http():
         try:
             with server(root, env) as process:
                 client = connect(process)
+                stdio_schema = ask_schema(client.reply(client.send("tools/list")))
                 queued = ask(client, prompt="slow task", background=True)[
                     "structuredContent"
                 ]
@@ -180,6 +212,7 @@ def test_background_and_http():
                 post("initialize", HELLO, 403, Host="untrusted.example")
                 assert post("initialize", HELLO)["serverInfo"]["name"] == "tny"
                 post("notifications/initialized", {}, 202)
+                assert ask_schema(post("tools/list", {})) == stdio_schema
                 status = post(
                     "tools/call", {"name": "tny_job", "arguments": {"id": job["id"]}}
                 )
