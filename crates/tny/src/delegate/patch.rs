@@ -1,7 +1,7 @@
 // Each attempt has its own Git database and index. Never touch the caller's
 // index or run a reset in their checkout, including on failure or retry.
 use crate::{config::Config, host::Host};
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -287,7 +287,7 @@ pub struct Edit {
     from: Option<Version>,
     to: Option<Version>,
     pending: bool,
-    // The path holds the new version.
+    // The new version was put in place, and the stage has what came out.
     done: bool,
 }
 
@@ -325,38 +325,69 @@ impl Edit {
         matches_file(&self.path, blobs, self.from.as_ref())
     }
 
-    /// Whether the file that was swapped out is the old version.
-    fn intact(&self, blobs: &Path) -> Result<bool> {
-        Ok(stat(&self.stage)?.is_none() || matches_file(&self.stage, blobs, self.from.as_ref())?)
-    }
-
-    /// Put the new version in place, or change nothing and return false if the
-    /// file no longer holds the old one. The file may have changed since it was
-    /// checked.
+    /// Put the new version in place. Returns false if the file did not hold the
+    /// old one, which can have changed since it was checked. If that shows only
+    /// in what came out, `done` is set and `put_back` has to follow.
     pub fn swap(&mut self, blobs: &Path) -> Result<bool> {
         use std::io::ErrorKind::{AlreadyExists, NotFound};
-        let swap = self.from.is_some() && self.to.is_some();
         let (a, b) = if self.to.is_some() {
             (&self.stage, &self.path)
         } else {
             (&self.path, &self.stage)
         };
-        match store::rename_keeping(a, b, swap) {
-            Ok(true) => {}
+        let both = self.from.is_some() && self.to.is_some();
+        let kept = match store::rename_keeping(a, b, both) {
             // Some filesystems cannot swap. An edit saved since the check is
             // lost there.
-            Ok(false) if self.to.is_some() => fs::rename(a, b)?,
-            Ok(false) => fs::remove_file(a)?,
+            Ok(false) if self.to.is_some() => fs::rename(a, b).map(|()| false),
+            Ok(false) => fs::remove_file(a).map(|()| false),
+            kept => kept,
+        };
+        let kept = match kept {
             Err(e) if matches!(e.kind(), AlreadyExists | NotFound) => return Ok(false),
-            Err(e) => return Err(e.into()),
-        }
+            kept => kept.with_context(|| self.path.display().to_string())?,
+        };
         self.done = true;
-        if self.intact(blobs)? {
-            return Ok(true);
+        Ok(!kept || matches_file(&self.stage, blobs, self.from.as_ref())?)
+    }
+
+    /// Restore the old version if the new one is still in place, and delete the
+    /// copies. The user's latest save stays in place, and any other text of the
+    /// user gets a name of its own. `notes` says so.
+    pub fn put_back(
+        &mut self,
+        blobs: &Path,
+        made: &mut Vec<PathBuf>,
+        notes: &mut Vec<String>,
+    ) -> Result<()> {
+        let path = self.path.display().to_string();
+        if std::mem::take(&mut self.done) {
+            std::mem::swap(&mut self.from, &mut self.to);
+            if stat(&self.stage)?.is_none() {
+                self.stage(blobs, made)?;
+            }
+            if !(self.check(blobs)? && self.swap(blobs)?) {
+                if self.done {
+                    // A save landed after the check. It goes in place again.
+                    std::mem::swap(&mut self.from, &mut self.to);
+                    self.swap(blobs)?;
+                }
+                notes.push(format!(
+                    "You changed {path} after it was replaced, so it stays as you \
+                     left it and may include the job's changes"
+                ));
+            }
         }
-        store::rename_keeping(b, a, swap)?;
-        self.done = false;
-        Ok(false)
+        while let Some(copy) = self.clear(blobs)? {
+            let id = tny_kernel::journal::id()?;
+            let saved = self.path.with_added_extension(format!("saved-{id}"));
+            fs::rename(&copy, &saved).with_context(|| copy.display().to_string())?;
+            notes.push(format!(
+                "Another edit of {path} is now in {}",
+                saved.display()
+            ));
+        }
+        self.sync()
     }
 
     // A directory that is gone or cannot be read cannot be synced.
@@ -371,9 +402,9 @@ impl Edit {
         }
     }
 
-    /// Delete this job's copies. Anything else under their names belongs to
-    /// the user. It can be an edit that was swapped out just before a crash.
-    pub fn clear(&self, blobs: &Path) -> Result<()> {
+    /// Delete this job's copies. Anything else under their names belongs to the
+    /// user, like an edit that was swapped out. Stops there and returns it.
+    pub fn clear(&self, blobs: &Path) -> Result<Option<PathBuf>> {
         for copy in [self.stage.clone(), self.part()] {
             let Some(meta) = stat(&copy)? else {
                 continue;
@@ -387,16 +418,12 @@ impl Edit {
                         && fs::read(blobs.join(&version.blob))?.starts_with(&fs::read(&copy)?)
                 };
             }
-            ensure!(
-                ours,
-                "{} is not Tiny's copy and may be your edit of {}. \
-                 Move it, then run the command again",
-                copy.display(),
-                self.path.display()
-            );
-            fs::remove_file(copy)?;
+            if !ours {
+                return Ok(Some(copy));
+            }
+            fs::remove_file(&copy).with_context(|| copy.display().to_string())?;
         }
-        Ok(())
+        Ok(None)
     }
 }
 
@@ -458,7 +485,14 @@ pub fn apply(
     let mut edits = plan(cfg, dir, reverse, interrupted)?;
     let blobs = dir.join("blobs");
     for edit in &edits {
-        edit.clear(&blobs)?;
+        if let Some(copy) = edit.clear(&blobs)? {
+            bail!(
+                "{} is not Tiny's copy and may be your edit of {}. \
+                 Move it, then run the command again",
+                copy.display(),
+                edit.path.display()
+            );
+        }
     }
     edits.retain(|edit| edit.pending);
     let mut made = Vec::new();
@@ -479,40 +513,33 @@ pub fn apply(
         }
         for edit in &edits {
             // A program that had the old file open may have written to it.
-            ensure!(edit.intact(&blobs)?, edit.conflict());
-            edit.clear(&blobs)?;
+            ensure!(edit.clear(&blobs)?.is_none(), edit.conflict());
         }
         edits.iter().try_for_each(Edit::sync)
     })();
     let Err(error) = result else {
         return Ok(());
     };
-    undo(&mut edits, &blobs, made)
-        .and_then(|()| partway(false))
-        .map_err(|undo| {
-            anyhow!(
-                "{error:#}. Undoing that failed too, so the job may have stopped partway: {undo:#}"
-            )
-        })?;
-    Err(error)
+    let mut message = vec![format!("{error:#}")];
+    let undone = undo(&mut edits, &blobs, made, &mut message);
+    if let Err(error) = undone.and_then(|()| partway(false)) {
+        message.push(format!(
+            "Undoing that failed too, so the job may have stopped partway: {error:#}"
+        ));
+    }
+    bail!(message.join(". "))
 }
 
-/// Restore every file that was replaced and delete the staged copies. Goes on
-/// after a failure and returns the first one.
-pub fn undo(edits: &mut [Edit], blobs: &Path, mut made: Vec<PathBuf>) -> Result<()> {
+/// Put every file back. Goes on after a failure and returns the first one.
+pub fn undo(
+    edits: &mut [Edit],
+    blobs: &Path,
+    mut made: Vec<PathBuf>,
+    notes: &mut Vec<String>,
+) -> Result<()> {
     let mut result = Ok(());
-    for edit in edits.iter_mut().rev().filter(|edit| edit.done) {
-        std::mem::swap(&mut edit.from, &mut edit.to);
-        let staged = stat(&edit.stage).and_then(|found| match found {
-            Some(_) => Ok(()),
-            None => edit.stage(blobs, &mut made),
-        });
-        // A file that changed again after it was replaced stays as it is.
-        let restored = staged.and_then(|()| Ok(edit.check(blobs)? && edit.swap(blobs)?));
-        result = result.and(restored.map(drop));
-    }
-    for edit in &*edits {
-        result = result.and(edit.clear(blobs)).and(edit.sync());
+    for edit in edits.iter_mut().rev() {
+        result = result.and(edit.put_back(blobs, &mut made, notes));
     }
     for dir in made.iter().rev() {
         let _ = fs::remove_dir(dir);

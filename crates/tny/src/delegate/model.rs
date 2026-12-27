@@ -106,6 +106,22 @@ impl Fixture {
         }
     }
 
+    /// The files with an edit that was saved under a name of its own.
+    fn take_saved(&self) -> Vec<usize> {
+        let mut found = Vec::new();
+        for entry in fs::read_dir(&self.cfg.cwd).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_str().unwrap();
+            if let Some((name, _)) = name.split_once(".saved-") {
+                assert_eq!(get(&path), 4);
+                found.push(NAMES.iter().position(|n| *n == name).unwrap());
+                fs::remove_file(&path).unwrap();
+            }
+        }
+        found.sort_unstable();
+        found
+    }
+
     /// The edits of one job, whose files are ready to be replaced.
     fn plan(&self, id: usize, reverse: bool, chained: bool) -> Vec<patch::Edit> {
         let first = match (id, reverse) {
@@ -123,8 +139,13 @@ impl Fixture {
         edit.stage(blobs, &mut Vec::new()).unwrap();
         put(&path, value, i == 0);
         let swapped = edit.swap(blobs).unwrap();
-        // The copy is the job's again, or this fails.
-        edit.clear(blobs).unwrap();
+        if !swapped {
+            let mut notes = Vec::new();
+            edit.put_back(blobs, &mut Vec::new(), &mut notes).unwrap();
+            assert!(notes.is_empty(), "{notes:?}");
+        }
+        // Only a copy of the job is left.
+        assert!(edit.clear(blobs).unwrap().is_none());
         let swapped = swapped.to_string().to_uppercase();
         format!("<<{},{swapped}>>", get(&path))
     }
@@ -202,37 +223,65 @@ fn job_transitions() {
                     edit.stage(&blobs, &mut Vec::new()).unwrap();
                     fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
                     assert!(!edit.swap(&blobs).unwrap());
+                    edit.put_back(&blobs, &mut Vec::new(), &mut Vec::new())
+                        .unwrap();
                     let mode = fs::metadata(&path).unwrap().permissions().mode();
                     assert_eq!(mode & 0o777, 0o755);
-                    edit.clear(&blobs).unwrap();
+                    assert!(edit.clear(&blobs).unwrap().is_none());
                 }
             }
-            for code in 0..(1 << count) * 4 * 3 {
-                let done = (0..count)
-                    .filter(|i| code >> i & 1 == 1)
-                    .collect::<Vec<_>>();
-                let rest = code >> count;
+            // An old file that was swapped out can get a late write, here 4.
+            for code in 0..(1 << count) * (1 << count) * 4 * 3 {
+                let set = |bits: usize| (0..count).filter(move |i| bits >> i & 1 == 1);
+                let done = set(code).collect::<Vec<_>>();
+                let late = set(code >> count).collect::<Vec<_>>();
+                let rest = code >> (2 * count);
                 let files = [rest % 4, [0, 1, 3][rest / 4]];
+                let copy = |i| fixture.cfg.cwd.join(format!(".stage-{id}-{i}"));
+                // There is no old file to write to if the job made this one.
+                plan();
+                let had = |i: &usize| fixture.cfg.cwd.join(NAMES[*i]).exists();
+                if !late.iter().all(|i| done.contains(i) && had(i)) {
+                    continue;
+                }
                 // The old file may still be in its copy or already deleted.
                 let results = [false, true].map(|cleared| {
                     let mut edits = plan();
+                    let mut changed = Vec::new();
                     for &i in &done {
                         edits[i].stage(&blobs, &mut Vec::new()).unwrap();
                         assert!(edits[i].swap(&blobs).unwrap());
-                        if cleared {
-                            edits[i].clear(&blobs).unwrap();
+                        if files[i] != get(&fixture.cfg.cwd.join(NAMES[i])) {
+                            changed.push(i);
+                        }
+                        if late.contains(&i) {
+                            fs::write(copy(i), "4").unwrap();
+                        } else if cleared {
+                            assert!(edits[i].clear(&blobs).unwrap().is_none());
                         }
                     }
                     fixture.put_all(files);
-                    patch::undo(&mut edits, &blobs, Vec::new()).unwrap();
-                    NAMES.map(|name| get(&fixture.cfg.cwd.join(name)))
+                    let mut notes = Vec::new();
+                    patch::undo(&mut edits, &blobs, Vec::new(), &mut notes).unwrap();
+                    assert!((0..count).all(|i| !copy(i).exists()));
+                    // The message names every file that did not come back.
+                    for (i, name) in NAMES.iter().enumerate().take(count) {
+                        let path = fixture.cfg.cwd.join(name).display().to_string();
+                        let named = notes.iter().any(|note| note.contains(&path));
+                        assert_eq!(named, changed.contains(&i), "{notes:?}");
+                    }
+                    let saved = fixture.take_saved();
+                    (NAMES.map(|name| get(&fixture.cfg.cwd.join(name))), saved)
                 });
                 assert_eq!(results[0], results[1]);
-                let ([a, b], [x, y]) = (files, results[0]);
-                let done = done.iter().map(|i| (i + 1).to_string()).collect::<Vec<_>>();
+                let ([a, b], ([x, y], saved)) = (files, &results[0]);
+                let [done, late, saved] = [&done, &late, saved].map(|set| {
+                    let set = set.iter().map(|i| (i + 1).to_string());
+                    set.collect::<Vec<_>>().join(",")
+                });
                 undos.push(format!(
-                    "{when} /\\ d = {{{}}} /\\ s = <<{a},{b}>> -> <<{x},{y}>>",
-                    done.join(",")
+                    "{when} /\\ d = {{{done}}} /\\ l = {{{late}}} /\\ s = <<{a},{b}>> \
+                     -> <<<<{x},{y}>>,{{{saved}}}>>"
                 ));
             }
         }
@@ -242,7 +291,7 @@ fn job_transitions() {
         for (name, cases) in [
             ("Step(b, s, j, r)", steps),
             ("Swapped(b, j, r, f, v)", swaps),
-            ("Restored(b, j, r, d, s)", undos),
+            ("Restored(b, j, r, d, l, s)", undos),
         ] {
             let cases = cases.join("\n[] ");
             text += &format!("{name} == CASE\n   {cases}\n[] OTHER -> <<>>\n");
@@ -261,9 +310,9 @@ fn undo_goes_on_after_a_failure() {
         assert!(edit.swap(&blobs).unwrap());
     }
     // The second file can only come back from its blob, and it goes first.
-    edits[1].clear(&blobs).unwrap();
+    assert!(edits[1].clear(&blobs).unwrap().is_none());
     fs::remove_file(blobs.join("1")).unwrap();
-    assert!(patch::undo(&mut edits, &blobs, Vec::new()).is_err());
+    assert!(patch::undo(&mut edits, &blobs, Vec::new(), &mut Vec::new()).is_err());
     assert_eq!(get(&fixture.cfg.cwd.join(NAMES[0])), 1);
 }
 

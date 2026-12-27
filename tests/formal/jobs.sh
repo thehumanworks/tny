@@ -24,11 +24,11 @@ check() {
         return
     }
     test -z "${7-}"
-    grep -E 'No error has been found|distinct states found' log
+    grep -E 'No error has been found|^[0-9]+ states generated' log
 }
 for base in Same Chain; do
     check Guard "$base" FALSE FALSE INVARIANT "Conforms Replaces Restores Resolvable Whole Unchanged Settles Tidy"
-    check Guard "$base" FALSE TRUE INVARIANT "Conforms Replaces Restores Kept Unchanged Settles Tidy"
+    check Guard "$base" FALSE TRUE INVARIANT "Conforms Replaces Restores Kept Stays Unchanged Settles Tidy"
     check Guard "$base" TRUE FALSE INVARIANT "Conforms Whole Tidy"
     check Guard "$base" TRUE FALSE PROPERTY Untangles
     # Without a look at what was swapped out, a command deletes a late edit.
@@ -37,6 +37,8 @@ for base in Same Chain; do
     check Careless "$base" FALSE TRUE INVARIANT Kept Kept
     # Stopping at a conflict without undoing leaves a job that cannot go on.
     check Stop "$base" FALSE TRUE INVARIANT Settles Settles
+    # So does one that leaves an edit it cannot put back in the copy.
+    check Leave "$base" FALSE TRUE INVARIANT Settles Settles
     # Without a guard, another job can overwrite a file that recovery needs.
     check None "$base" FALSE FALSE INVARIANT Resolvable Resolvable
 done

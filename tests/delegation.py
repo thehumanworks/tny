@@ -624,6 +624,8 @@ def test_edits_while_applying():
                 same(files(), {**old, **dict.fromkeys(victims, b"mine\n")})
                 assert state() == saved
                 assert b"conflicting changes in" in error, error
+                stays = f"You changed {project / 'a'} after it was replaced".encode()
+                assert (stays in error) == ("a" in victims), error
                 if action == "apply":
                     assert not (project / "new").exists()
                 for name in victims:
@@ -639,6 +641,19 @@ def test_edits_while_applying():
             same(files(), {**old, "a": old["a"] + b"mine\n"})
             assert process.returncode == 1 and state() == saved, error
             assert b"conflicting changes in" in error, error
+            # The same again, but the file is also saved by its name.
+            (project / "a").write_bytes(old["a"])
+            process = pause(project, env, job, action, replaced, early)
+            with (project / f".stage-{job}-0").open("ab") as late:
+                late.write(b"mine\n")
+            (project / "a").write_bytes(b"newest\n")
+            process.send_signal(signal.SIGCONT)
+            _, error = process.communicate(timeout=30)
+            (other,) = project.glob("a.saved-*")
+            assert str(other).encode() in error, error
+            same(files(), {**old, "a": b"newest\n", other.name: old["a"] + b"mine\n"})
+            assert process.returncode == 1 and state() == saved, error
+            other.unlink()
             (project / "a").write_bytes(old["a"])
             # The refusals above leave nothing to repair.
             cli(project, env, "jobs", action, job)
