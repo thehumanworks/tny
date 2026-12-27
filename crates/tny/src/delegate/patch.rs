@@ -225,20 +225,6 @@ fn matches_file(path: &Path, blobs: &Path, version: Option<&Version>) -> Result<
         && fs::symlink_metadata(path).is_ok_and(|now| stamp(&now) == stamp(&meta)))
 }
 
-fn changes(dir: &Path) -> Result<Vec<Change>> {
-    Ok(serde_json::from_slice(&fs::read(dir.join("files.json"))?)?)
-}
-
-/// Whether two jobs change the same file, or one a file where the other has a
-/// directory.
-pub fn overlap(one: &Path, two: &Path) -> Result<bool> {
-    let two = changes(two)?;
-    Ok(changes(one)?.iter().any(|a| {
-        two.iter()
-            .any(|b| a.path.starts_with(&b.path) || b.path.starts_with(&a.path))
-    }))
-}
-
 struct Edit {
     path: PathBuf,
     // The new version waits here, beside the file it replaces. The name holds
@@ -337,7 +323,7 @@ impl Edit {
 
 // Preflight the whole set. An interrupted job may hold either version of each file.
 fn plan(cfg: &Config, dir: &Path, reverse: bool, interrupted: bool) -> Result<Vec<Edit>> {
-    let changes = changes(dir)?;
+    let changes: Vec<Change> = serde_json::from_slice(&fs::read(dir.join("files.json"))?)?;
     let id = dir.file_name().unwrap().display();
     let blobs = dir.join("blobs");
     let mut edits = Vec::new();
@@ -376,10 +362,10 @@ fn plan(cfg: &Config, dir: &Path, reverse: bool, interrupted: bool) -> Result<Ve
     Ok(edits)
 }
 
-/// Whether an interrupted job can still be finished or undone. Both directions
-/// accept the same files.
-pub fn resolvable(cfg: &Config, dir: &Path) -> bool {
-    plan(cfg, dir, false, true).is_ok()
+/// Whether an interrupted job can still be finished or undone, or what stops
+/// it. Both directions accept the same files.
+pub fn resolvable(cfg: &Config, dir: &Path) -> Result<()> {
+    plan(cfg, dir, false, true).map(drop)
 }
 
 /// Replace every file or none. `partway(true)` must save that the job is

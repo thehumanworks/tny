@@ -290,15 +290,24 @@ end""")
         stop_partway()
         for command in ["apply", "revert"]:
             cli(project, env, "jobs", command, first, status=1)
-        # Only the second job's originals can release the first.
-        refused = cli(project, env, "jobs", "remove", second, status=1)
-        assert f"job {first} stopped partway".encode() in refused.stderr
-        assert f"tny jobs revert {second}, then".encode() in refused.stderr
-        cli(project, env, "jobs", "remove", separate)
+        # Only the originals of the second job can release the first, and a job
+        # applied on top of that one can hold it back. So keep them all.
+        for applied in [second, separate, first]:
+            refused = cli(project, env, "jobs", "remove", applied, status=1)
+            message = refused.stderr.decode()
+            assert f"job {first} stopped partway in {project.resolve()}" in message
+            assert f"conflicting changes in {target.resolve()}" in message
+            assert f"tny jobs revert {first}" in message
+        # Restoring the file is the other way out.
+        target.write_text("original\n")
+        refused = cli(project, env, "jobs", "remove", separate, status=1)
+        assert f"Run tny jobs apply {first} or".encode() in refused.stderr
+        target.write_text("2\n")
         cli(project, env, "jobs", "revert", second)
         cli(project, env, "jobs", "apply", first)
         assert target.read_text() == new.read_text() == "1\n"
         cli(project, env, "jobs", "remove", second)
+        cli(project, env, "jobs", "remove", separate)
 
         # A job that can still be finished or undone comes first.
         third, record = edit("third", "echo 3 > file")

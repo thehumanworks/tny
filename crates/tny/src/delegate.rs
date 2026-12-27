@@ -202,7 +202,7 @@ impl Job {
                "changes":self.changes,"result":self.result})
     }
 
-    fn removable(&self) -> Result<()> {
+    fn removable(&self, cfg: &Config, dir: &Path) -> Result<()> {
         let id = &self.id;
         match self.state {
             State::Queued => bail!(
@@ -212,9 +212,7 @@ impl Job {
             State::Running => bail!(
                 "job {id} is running. Wait until tny jobs show {id} reports that it finished."
             ),
-            State::Applying | State::Reverting => bail!(
-                "job {id} has changes partway. Run tny jobs apply {id} or tny jobs revert {id} first."
-            ),
+            State::Applying | State::Reverting => bail!(settle(cfg, dir, id)),
             State::Failed | State::Done | State::Applied => Ok(()),
         }
     }
@@ -253,43 +251,40 @@ impl Job {
     }
 }
 
-/// Another job whose edit stopped partway and that `holds` accepts.
-fn partial(root: &Path, id: &str, holds: impl Fn(&Path) -> Result<bool>) -> Result<Option<String>> {
+/// The other jobs whose edits stopped partway.
+fn partway(root: &Path, id: &str) -> Result<Vec<String>> {
+    let mut found = Vec::new();
     for entry in fs::read_dir(root)? {
         let dir = entry?.path();
         if dir.ends_with(id) || !dir.join("job.json").is_file() {
             continue;
         }
         let job = Job::read(&dir)?;
-        if job.state.partial() && holds(&dir)? {
-            return Ok(Some(job.id));
+        if job.state.partial() {
+            found.push(job.id);
         }
     }
-    Ok(None)
+    Ok(found)
 }
 
 /// Another job's edit that stopped partway and can still be finished or undone.
 /// Changing its files now could make both impossible. A job that already
 /// conflicts holds nothing back, so reverting another one can release it.
 fn unfinished(cfg: &Config, root: &Path, id: &str) -> Result<Option<String>> {
-    partial(root, id, |dir| Ok(patch::resolvable(cfg, dir)))
+    let mut others = partway(root, id)?.into_iter();
+    Ok(others.find(|other| patch::resolvable(cfg, &root.join(other)).is_ok()))
 }
 
-/// Reverting an applied job can be the only way to release one that stopped
-/// partway in the same files, so its originals must stay until then.
-fn releasable(cfg: &Config, root: &Path, dir: &Path, id: &str) -> Result<()> {
-    if let Some(other) = partial(root, id, |other| patch::overlap(dir, other))? {
-        let first = if patch::resolvable(cfg, &root.join(&other)) {
-            String::new()
-        } else {
-            format!("tny jobs revert {id}, then ")
-        };
-        bail!(
-            "job {other} stopped partway in the same files. \
-             Run {first}tny jobs apply {other} or tny jobs revert {other} before removing job {id}."
-        );
+/// Say that a job stopped partway and how to get it out of that state.
+fn settle(cfg: &Config, dir: &Path, id: &str) -> String {
+    let stopped = format!("job {id} stopped partway in {}", cfg.cwd.display());
+    match patch::resolvable(cfg, dir) {
+        Ok(()) => format!("{stopped}. Run tny jobs apply {id} or tny jobs revert {id} first."),
+        Err(e) => format!(
+            "{stopped}: {e:#}. Restore that file to either version in tny jobs diff {id}, \
+             or revert the jobs applied since, latest first. Then run tny jobs revert {id}."
+        ),
     }
-    Ok(())
 }
 
 // A worker can leave directories that their owner may not list or change.
@@ -312,16 +307,20 @@ fn remove(cfg: &Config, root: &Path, dir: &Path) -> Result<()> {
     let record = dir.join("job.json");
     if record.try_exists()? {
         // A live worker holds the lock, so name the state before asking for it.
-        Job::inspect(dir)?.removable()?;
+        Job::inspect(dir)?.removable(cfg, dir)?;
     }
     let _lock = lock(dir)?;
     let _writer =
         lock(root).context("an apply or snapshot is in progress, run the command again")?;
     if record.try_exists()? {
         let job = Job::read(dir)?;
-        job.removable()?;
-        if job.state == State::Applied {
-            releasable(cfg, root, dir, &job.id)?;
+        job.removable(cfg, dir)?;
+        // Reverting this job, or one applied on top of it, can be the only way
+        // to release one that stopped partway. Its originals stay until then.
+        if job.state == State::Applied
+            && let Some(other) = partway(root, &job.id)?.first()
+        {
+            bail!(settle(cfg, &root.join(other), other));
         }
         fs::remove_file(record)?;
         fs::File::open(dir)?.sync_all()?;
