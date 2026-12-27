@@ -26,7 +26,7 @@ use rmcp::{
         },
     },
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de::IntoDeserializer};
 use serde_json::json;
 use std::sync::Arc;
 use tny_kernel::{controller, store};
@@ -60,8 +60,13 @@ struct Job {
     id: String,
     /// show returns status. diff returns the patch. apply writes it to the workspace and revert
     /// undoes that. retry reruns a failed job. Review the diff before you apply.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "action")]
     action: Action,
+}
+
+/// The derived form alone also accepts {"apply":null}.
+fn action<'de, D: Deserializer<'de>>(word: D) -> Result<Action, D::Error> {
+    Action::deserialize(String::deserialize(word)?.into_deserializer())
 }
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize, schemars::JsonSchema)]

@@ -480,6 +480,8 @@ def test_job_actions():
                 result = job(client, plain["id"], action=action)
                 refused(result, "job has no published changes")
             refused(job(client, name, action="retry"), "job already succeeded")
+            refused(job(client, name, action={"apply": None}), "expected a string")
+            assert target.read_text() == "original\n"
 
             target.write_text("mine\n")
             refused(job(client, name, action="apply"), "conflicting changes in")
