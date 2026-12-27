@@ -169,7 +169,7 @@ def test_job_actions():
         request = h.body()
         done = any(i.get("type") == "function_call_output" for i in request["input"])
         if "edit task" in str(request["input"]) and not done:
-            call(h, "echo changed > file")
+            call(h, r"echo changed > file && printf 'caf\351\n' > latin1")
         else:
             answer(h, "job result")
 
@@ -178,6 +178,7 @@ def test_job_actions():
         project.mkdir()
         target = project / "file"
         target.write_text("original\n")
+        latin1 = project / "latin1"
 
         def start(client, prompt):
             queued = ask(client, prompt=prompt, background=True)["structuredContent"]
@@ -195,7 +196,11 @@ def test_job_actions():
             diff = job(client, name, action="diff")["structuredContent"]
             assert set(diff) == {"id", "patch"} and diff["id"] == name
             assert "-original\n+changed\n" in diff["patch"]
-            assert target.read_text() == "original\n"
+            # Text that is not UTF-8 must stay reviewable, and apply must keep its bytes.
+            assert "+caf\ufffd\n" in diff["patch"]
+            shown = cli(project, env, "jobs", "diff", name).stdout.decode()
+            assert "+caf\ufffd\n" in shown
+            assert target.read_text() == "original\n" and not latin1.exists()
 
             refused(job(client, "missing", action="apply"), "unknown job")
             for action in ("diff", "apply", "revert"):
@@ -211,11 +216,12 @@ def test_job_actions():
             applied = job(client, name, action="apply")["structuredContent"]
             assert applied["id"] == name and applied["state"] == "applied"
             assert target.read_text() == "changed\n"
+            assert latin1.read_bytes() == b"caf\xe9\n"
             result = job(client, name, action="apply")
             refused(result, "job already in requested state")
             reverted = job(client, name, action="revert")["structuredContent"]
             assert reverted["id"] == name and reverted["state"] == "done"
-            assert target.read_text() == "original\n"
+            assert target.read_text() == "original\n" and not latin1.exists()
 
             # Another job that stopped partway must be finished or undone first.
             record = next(root.glob(f".tny/**/jobs/{plain['id']}/job.json"))

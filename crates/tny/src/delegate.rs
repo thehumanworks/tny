@@ -300,7 +300,11 @@ pub fn jobs(cfg: &Config, args: &[&str]) -> Result<Output> {
             let _ = fs::remove_dir_all(dir.join(format!("work-{}", job.attempt)));
             return job.launch(cfg, &dir);
         }
-        "diff" if job.changes => return Ok(Output::success(fs::read_to_string(patch)?)),
+        // The patch is for review. Apply uses the exact bytes in blobs.
+        "diff" if job.changes => {
+            let text = String::from_utf8_lossy(&fs::read(patch)?).into_owned();
+            return Ok(Output::success(text));
+        }
         "apply" | "revert" if job.changes => {
             let _writer = lock(&root)?;
             let reverse = *action == "revert";
