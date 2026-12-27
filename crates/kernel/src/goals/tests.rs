@@ -248,6 +248,31 @@ fn open_and_interrupted_goals_hold_their_sessions() {
 }
 
 #[test]
+fn a_waiting_goal_holds_every_session_since_its_last_pass() {
+    fixture(|ledger| {
+        ledger.request(add("a")).unwrap();
+        let mut owner = ledger.supervise().unwrap();
+        finish(&mut owner, PLAN);
+        let goal = finish(&mut owner, r#"{"status":"blocked","question":"Which?"}"#);
+        assert_eq!((goal.phase, goal.runs.len()), (Phase::Blocked, 2));
+        let holders = || {
+            let held = |r: &Run| ledger.holder(&r.session).unwrap().map(|(_, phase)| phase);
+            goal.runs.iter().map(held).collect::<Vec<_>>()
+        };
+        assert_eq!(holders(), [Some(Phase::Blocked); 2]);
+        ledger
+            .request(Command::Resume {
+                id: "a".into(),
+                guidance: "The last one.".into(),
+            })
+            .unwrap();
+        assert_eq!(holders(), [Some(Phase::Queued); 2]);
+        ledger.request(Command::Cancel { id: "a".into() }).unwrap();
+        assert_eq!(holders(), [None; 2]);
+    });
+}
+
+#[test]
 fn single_drain_excludes_later_goals_and_new_cycles() {
     fixture(|ledger| {
         let mut owner = ledger.supervise().unwrap();

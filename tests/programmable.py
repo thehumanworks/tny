@@ -302,6 +302,12 @@ def test_interrupted_session_removal():
         (letter,) = (root / ".tny").glob(f"workspaces/*/mail/{victim}/*.json")
         mail, text = letter.parent, letter.read_text()
 
+        # Unread mail does not turn a path into the name of a stopped removal.
+        jobs = mail.parent.parent / "jobs"
+        jobs.mkdir()
+        run = cli(root, env, "sessions", "remove", "../jobs", status=1)
+        assert b"unknown session" in run.stderr and jobs.exists()
+
         # Deleting a link would leave the data that it leads to.
         for path in [directory, mail]:
             path.rename(root / "moved")
