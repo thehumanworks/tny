@@ -516,8 +516,8 @@ def drop_override():
         assert ctypes.CDLL(None).prctl(PR_CAPBSET_DROP, CAP_DAC_OVERRIDE, 0, 0, 0) == 0
 
 
-def test_relative_path():
-    """PATH can hold a relative folder, such as node_modules/.bin."""
+def test_host_path():
+    """PATH can hold a relative folder, such as node_modules/.bin, and a stale host."""
     for host in HOSTS:
         with setup(host) as s:
             s.env["PATH"] = "missing:bin"
@@ -525,7 +525,19 @@ def test_relative_path():
             s.install()
             assert s.config()[1] == ours(host)
             assert "already configured" in s.install().stdout
-    print("ok  MCP registration finds the host in a relative folder")
+            # Starting a script fails if its interpreter is gone. The next folder may help.
+            s.shell(REMOVE[host])
+            old = s.root / "old" / host
+            old.parent.mkdir()
+            old.write_text("#!/missing/node\n")
+            old.chmod(0o755)
+            s.env["PATH"] = "old:bin"
+            assert s.install(dry=True).stdout.startswith("Would register")
+            s.install()
+            assert s.config()[1] == ours(host)
+    print(
+        "ok  MCP registration finds the host past a stale one and in a relative folder"
+    )
 
 
 def test_host_errors():
@@ -836,7 +848,7 @@ if __name__ == "__main__":
         test_serves_project()
         test_refusals()
         test_host_errors()
-        test_relative_path()
+        test_host_path()
         test_expansion()
         test_codex_project()
         test_codex_folder()

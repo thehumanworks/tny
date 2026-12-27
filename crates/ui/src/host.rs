@@ -77,8 +77,8 @@ impl Agent {
     }
 
     pub fn register(self, server: &Server) -> Result<()> {
-        let status = Command::new(self.program()?)
-            .args(self.registration_command(server).get_args())
+        let status = self
+            .registration_command(server)
             .status()
             .with_context(|| format!("could not run {} mcp add", self.name()))?;
         ensure!(
@@ -213,15 +213,21 @@ pub fn this_program() -> Result<String> {
 /// The file that a shell would run for this name, absolute but with links kept.
 fn find(name: impl AsRef<Path>) -> Option<PathBuf> {
     let name = name.as_ref();
-    let path = if name.components().count() > 1 {
-        "".into()
+    let paths = if name.components().count() > 1 {
+        vec![absolute(name).ok()?]
     } else {
-        // Without PATH, search where execvp does.
-        env::var_os("PATH").unwrap_or_else(|| "/bin:/usr/bin".into())
+        folders().iter().map(|dir| dir.join(name)).collect()
     };
+    let mut paths = paths.into_iter();
+    paths.find(|path| path.is_file() && executable(path))
+}
+
+/// The folders of PATH, or those that execvp searches without it, as absolute paths.
+fn folders() -> Vec<PathBuf> {
+    let path = env::var_os("PATH").unwrap_or_else(|| "/bin:/usr/bin".into());
     env::split_paths(&path)
-        .filter_map(|dir| absolute(dir.join(name)).ok())
-        .find(|path| path.is_file() && executable(path))
+        .filter_map(|dir| absolute(dir.join(".")).ok())
+        .collect()
 }
 
 #[cfg(unix)]
@@ -256,8 +262,9 @@ pub fn pi_dir() -> Result<PathBuf> {
 fn codex_servers(home: &Path) -> Result<Vec<Value>> {
     let folder = env::var_os("CODEX_HOME").filter(|s| !s.is_empty());
     // Codex runs in another folder, where a relative PATH or CODEX_HOME would lead elsewhere.
-    let result = Command::new(Agent::Codex.program()?)
+    let result = Command::new("codex")
         .args(["mcp", "list", "--json"])
+        .env("PATH", env::join_paths(folders())?)
         .envs(folder.map(|_| ("CODEX_HOME", home)))
         // In a trusted project the list would include servers of the project.
         .current_dir("/")
