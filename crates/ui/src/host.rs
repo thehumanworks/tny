@@ -1,32 +1,14 @@
 //! User-level MCP registration through each host's own command.
 //! Fixed programs, independent of Tiny workspaces. The server comes from the calling
 //! program, never from agent markup.
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
-use std::{env, fmt, fs, io::ErrorKind, path::PathBuf, process::Command};
-
-/// Failures that a caller can give more advice about.
-#[derive(Debug)]
-pub enum Refusal {
-    /// Another entry has the name.
-    Taken(String),
-    /// The Codex entry of this name is disabled.
-    Disabled(String),
-    /// Codex could not list its servers. Holds what it printed, which can quote its settings.
-    CodexList(String),
-}
-
-impl fmt::Display for Refusal {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        match self {
-            Self::Taken(why) => f.write_str(why),
-            Self::Disabled(name) => write!(f, "Codex MCP server {name} is disabled"),
-            Self::CodexList(_) => f.write_str("could not list Codex MCP servers"),
-        }
-    }
-}
-
-impl std::error::Error for Refusal {}
+use std::{
+    env, fs,
+    io::ErrorKind,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Agent {
@@ -100,7 +82,7 @@ impl Agent {
     }
 
     /// The host's user-level settings file.
-    pub fn settings(self) -> Result<PathBuf> {
+    fn settings(self) -> Result<PathBuf> {
         Ok(match self {
             Self::Pi => pi_dir()?.join("mcp.json"),
             Self::Claude => directory("CLAUDE_CONFIG_DIR", "")?.join(".claude.json"),
@@ -108,36 +90,32 @@ impl Agent {
         })
     }
 
-    fn current(self, name: &str) -> Result<Option<Value>> {
-        let path = self.settings()?;
+    fn current(self, name: &str, path: &Path) -> Result<Option<Value>> {
         if self == Self::Codex {
             // Ask Codex to parse its TOML. Never echo other servers' configuration.
-            let servers = codex_servers()?;
-            for server in servers {
+            for mut server in codex_servers()? {
                 let found = server["name"]
                     .as_str()
                     .context("unexpected Codex MCP entry")?;
                 if found == name {
-                    if server["enabled"] == false {
-                        return Err(Refusal::Disabled(name.into()).into());
-                    }
-                    return Ok(Some(server["transport"].clone()));
+                    // A disabled entry matches no server.
+                    let disabled = server["enabled"] == false;
+                    return Ok(Some(if disabled {
+                        Value::Null
+                    } else {
+                        server["transport"].take()
+                    }));
                 }
             }
             return Ok(None);
         }
-        let data = match fs::read(&path) {
+        let data = match fs::read(path) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.into()),
         };
-        let config: Value = serde_json::from_slice(&data)
-            .with_context(|| format!("cannot inspect {}", path.display()))?;
-        ensure!(
-            config.is_object(),
-            "invalid configuration at {}",
-            path.display()
-        );
+        let config: Value = serde_json::from_slice(&data)?;
+        ensure!(config.is_object(), "expected an object");
         let Some(servers) = config.get("mcpServers") else {
             return Ok(None);
         };
@@ -150,22 +128,24 @@ impl Agent {
     /// Whether the settings already hold this server. Another entry under its name is an error.
     pub fn installed(self, server: &Server) -> Result<bool> {
         let name = server.name;
-        let Some(entry) = self.current(name)? else {
+        let path = self.settings()?;
+        let entry = self
+            .current(name, &path)
+            .with_context(|| format!("could not read the MCP servers in {}", path.display()))?;
+        let Some(entry) = entry else {
             return Ok(false);
         };
-        if entry["command"] == server.command
-            && entry["args"] == json!(server.args)
-            && entry["enabled"] != false
-            && entry.get("url").is_none()
-            && (self != Self::Pi || entry["exposure"] == "direct")
-        {
-            return Ok(true);
-        }
-        Err(Refusal::Taken(format!(
-            "MCP server {name} already has different settings. Inspect it with {} mcp list before changing it.",
-            self.name()
-        ))
-        .into())
+        ensure!(
+            entry["command"] == server.command
+                && entry["args"] == json!(server.args)
+                && entry["enabled"] != false
+                && entry.get("url").is_none()
+                && (self != Self::Pi || entry["exposure"] == "direct"),
+            "MCP server {name} already has different settings. Inspect it with {} mcp list before changing it.\nTo remove it, run: {}",
+            self.name(),
+            self.removal(name)
+        );
+        Ok(true)
     }
 }
 
@@ -193,8 +173,10 @@ fn codex_servers() -> Result<Vec<Value>> {
         .output()
         .context("could not run codex mcp list --json")?;
     if !result.status.success() {
-        let said = String::from_utf8_lossy(&result.stderr).into_owned();
-        return Err(Refusal::CodexList(said).into());
+        // The causes can quote settings, secrets included.
+        let said = String::from_utf8_lossy(&result.stderr);
+        let said = said.split("Caused by:").next().unwrap_or_default().trim();
+        bail!("codex mcp list failed. Run it to see the cause.\n{said}");
     }
     Ok(serde_json::from_slice(&result.stdout)?)
 }

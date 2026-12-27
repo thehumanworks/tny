@@ -1,9 +1,9 @@
 //! `tny mcp install` registers this program as the MCP server "tiny" of another agent.
 use crate::config::Args;
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use clap::Parser;
 use std::{env, ffi::OsStr};
-use tny_ui::host::{Agent, Refusal, Server};
+use tny_ui::host::{Agent, Server};
 
 pub fn run(args: &Args) -> Result<()> {
     let agent = args.agent.as_deref().and_then(Agent::parse);
@@ -42,20 +42,7 @@ pub fn run(args: &Args) -> Result<()> {
         args: &served,
     };
     let (host, removal) = (agent.name(), agent.removal(server.name));
-    let installed = agent.installed(&server).map_err(|error| {
-        let file = agent.settings().unwrap_or_default();
-        let file = file.display();
-        let advice = match error.downcast_ref() {
-            Some(Refusal::Taken(_)) => format!("To remove it, run: {removal}"),
-            Some(Refusal::Disabled(_)) => {
-                format!("See {host} mcp list. To remove it, run: {removal}")
-            }
-            Some(Refusal::CodexList(said)) => format!("Settings: {file}\n{}", said.trim()),
-            None => format!("Settings: {file}"),
-        };
-        anyhow!("{error:#}\n{advice}")
-    })?;
-    if installed {
+    if agent.installed(&server)? {
         println!("MCP server tiny is already configured for {host}");
     } else if args.dry_run {
         // The real command needs the host, so its preview does too.

@@ -423,6 +423,20 @@ def test_host_errors():
             log = s.bin / "codex.log"
             assert log.read_text() == "mcp list --json\n", log.read_text()
             log.unlink()
+
+        # What Codex says about bad settings can quote them, secrets included.
+        said = (
+            "Error: failed to load configuration\n\nCaused by:\n    0: line 1\n    1: "
+        )
+        (s.bin / "codex").write_text(
+            f"#!/bin/sh\nprintf '{said}key = \"sk-secret\n' >&2\nexit 1\n"
+        )
+        for dry in (True, False):
+            run = s.install(dry=dry, status=1)
+            assert "failed to load configuration" in run.stderr, run.stderr
+            assert str(s.settings) in run.stderr, run.stderr
+            assert "codex mcp list" in run.stderr, run.stderr
+            assert "sk-secret" not in run.stderr, run.stderr
     print("ok  MCP registration reports a missing or failing host")
 
 
