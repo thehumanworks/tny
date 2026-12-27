@@ -248,26 +248,48 @@ impl Job {
     }
 }
 
-/// Another job's edit that stopped partway and can still be finished or undone.
-/// Changing its files now could make both impossible. A job that already
-/// conflicts holds nothing back, so reverting another one can release it.
-fn unfinished(cfg: &Config, root: &Path, id: &str) -> Result<Option<String>> {
+/// Another job whose edit stopped partway and that `holds` accepts.
+fn partial(root: &Path, id: &str, holds: impl Fn(&Path) -> Result<bool>) -> Result<Option<String>> {
     for entry in fs::read_dir(root)? {
         let dir = entry?.path();
         if dir.ends_with(id) || !dir.join("job.json").is_file() {
             continue;
         }
         let job = Job::read(&dir)?;
-        if job.state.partial() && patch::resolvable(cfg, &dir) {
+        if job.state.partial() && holds(&dir)? {
             return Ok(Some(job.id));
         }
     }
     Ok(None)
 }
 
+/// Another job's edit that stopped partway and can still be finished or undone.
+/// Changing its files now could make both impossible. A job that already
+/// conflicts holds nothing back, so reverting another one can release it.
+fn unfinished(cfg: &Config, root: &Path, id: &str) -> Result<Option<String>> {
+    partial(root, id, |dir| Ok(patch::resolvable(cfg, dir)))
+}
+
+/// Reverting an applied job can be the only way to release one that stopped
+/// partway in the same files, so its originals must stay until then.
+fn releasable(cfg: &Config, root: &Path, dir: &Path, id: &str) -> Result<()> {
+    if let Some(other) = partial(root, id, |other| patch::overlap(dir, other))? {
+        let first = if patch::resolvable(cfg, &root.join(&other)) {
+            String::new()
+        } else {
+            format!("tny jobs revert {id}, then ")
+        };
+        bail!(
+            "job {other} stopped partway in the same files. \
+             Run {first}tny jobs apply {other} or tny jobs revert {other} before removing job {id}."
+        );
+    }
+    Ok(())
+}
+
 // Every command reads job.json after taking the job's lock, so one that opened
 // the lock file before it was unlinked finds no job.
-fn remove(root: &Path, dir: &Path) -> Result<()> {
+fn remove(cfg: &Config, root: &Path, dir: &Path) -> Result<()> {
     // Listing skips a job without its record, so that goes first. What is left
     // of an interrupted deletion has none and can go.
     let record = dir.join("job.json");
@@ -279,7 +301,11 @@ fn remove(root: &Path, dir: &Path) -> Result<()> {
     let _writer =
         lock(root).context("an apply or snapshot is in progress, run the command again")?;
     if record.try_exists()? {
-        Job::read(dir)?.removable()?;
+        let job = Job::read(dir)?;
+        job.removable()?;
+        if job.state == State::Applied {
+            releasable(cfg, root, dir, &job.id)?;
+        }
         fs::remove_file(record)?;
         fs::File::open(dir)?.sync_all()?;
     }
@@ -316,7 +342,7 @@ pub fn jobs(cfg: &Config, args: &[&str]) -> Result<Output> {
         return Ok(Output::success(status.to_string()));
     }
     if *action == "remove" {
-        remove(&root, &dir)?;
+        remove(cfg, &root, &dir)?;
         return Ok(Output::success(format!("removed job {id}")));
     }
     let _lock = lock(&dir)?;

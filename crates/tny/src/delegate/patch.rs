@@ -212,11 +212,25 @@ fn matches_file(path: &Path, blobs: &Path, version: Option<&Version>) -> Result<
         && fs::read(path)? == fs::read(blobs.join(&version.blob))?)
 }
 
+fn changes(dir: &Path) -> Result<Vec<Change>> {
+    Ok(serde_json::from_slice(&fs::read(dir.join("files.json"))?)?)
+}
+
+/// Whether two jobs change the same file, or one a file where the other has a
+/// directory.
+pub fn overlap(one: &Path, two: &Path) -> Result<bool> {
+    let two = changes(two)?;
+    Ok(changes(one)?.iter().any(|a| {
+        two.iter()
+            .any(|b| a.path.starts_with(&b.path) || b.path.starts_with(&a.path))
+    }))
+}
+
 type Edit = (PathBuf, Option<Version>, Option<Version>);
 
 // Preflight the whole set. An interrupted job may hold either version of each file.
 fn plan(cfg: &Config, dir: &Path, reverse: bool, interrupted: bool) -> Result<Vec<Edit>> {
-    let changes: Vec<Change> = serde_json::from_slice(&fs::read(dir.join("files.json"))?)?;
+    let changes = changes(dir)?;
     let blobs = dir.join("blobs");
     let mut pending = Vec::new();
     for change in changes {

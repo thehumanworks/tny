@@ -282,11 +282,28 @@ end""")
 
         # Earlier versions could apply the second job at that point. Neither
         # command works on the first until the second is reverted.
+        separate, _ = edit("separate", "echo 3 > separate")
+        cli(project, env, "jobs", "apply", separate)
         stop_partway()
         for command in ["apply", "revert"]:
             cli(project, env, "jobs", command, first, status=1)
+        # Only the second job's originals can release the first.
+        refused = cli(project, env, "jobs", "remove", second, status=1)
+        assert f"job {first} stopped partway".encode() in refused.stderr
+        assert f"tny jobs revert {second}, then".encode() in refused.stderr
+        cli(project, env, "jobs", "remove", separate)
         cli(project, env, "jobs", "revert", second)
         cli(project, env, "jobs", "apply", first)
+        assert target.read_text() == new.read_text() == "1\n"
+        cli(project, env, "jobs", "remove", second)
+
+        # A job that can still be finished or undone comes first.
+        third, record = edit("third", "echo 3 > file")
+        interrupt(record)
+        refused = cli(project, env, "jobs", "remove", first, status=1)
+        assert f"Run tny jobs apply {third} or".encode() in refused.stderr
+        cli(project, env, "jobs", "revert", third)
+        cli(project, env, "jobs", "remove", first)
         assert target.read_text() == new.read_text() == "1\n"
     print("ok  a job stopped partway stays recoverable when another edits its files")
 
