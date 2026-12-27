@@ -351,6 +351,34 @@ end""")
     return job
 
 
+def test_two_partway_jobs():
+    with service(None) as (root, env):
+        project = root / "project"
+        project.mkdir()
+        paths = [project / "one", project / "two"]
+        for path in paths:
+            path.write_text("original\n")
+        jobs = [edit(project, env, f"echo job > {path.name}") for path in paths]
+        third = edit(project, env, "echo job > third")
+        for job in jobs:
+            record = next((root / ".tny").glob(f"workspaces/*/jobs/{job}/job.json"))
+            data = json.loads(record.read_text())
+            record.write_text(json.dumps({**data, "state": "applying"}))
+        # Either job can come first in their folder, so each conflicts once. The
+        # other one can still be finished and must hold the third back.
+        for path, other in zip(paths, reversed(jobs), strict=True):
+            path.write_text("mine\n")
+            refused = cli(project, env, "jobs", "apply", third, status=1).stderr
+            assert f"job {other} stopped partway".encode() in refused, refused
+            assert not (project / "third").exists()
+            path.write_text("original\n")
+        # If both conflict, neither holds anything back.
+        for path in paths:
+            path.write_text("mine\n")
+        cli(project, env, "jobs", "apply", third)
+    print("ok  every job that stopped partway is checked, not only the first")
+
+
 def test_partway_conflict():
     with service(None) as (root, env):
         project = root.resolve() / "project"
@@ -1110,6 +1138,7 @@ if __name__ == "__main__":
     test_launch_failure()
     test_recovery()
     test_overlapping_jobs()
+    test_two_partway_jobs()
     test_partway_conflict()
     test_agent_removal()
     test_busy()
