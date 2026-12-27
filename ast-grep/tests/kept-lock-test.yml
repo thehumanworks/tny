@@ -1,0 +1,11 @@
+id: kept-lock
+valid:
+  - 'fn f() { let _lock = lock(dir)?; }'
+  - 'fn f() { let _lock = if edits { wait_lock(dir, check)? } else { lock(dir)? }; }'
+  - 'fn f() { if let Ok(_lock) = lock(dir) { save(); } }'
+  - 'fn f() { return store::private(path); }'
+invalid:
+  - 'fn f() { let _ = lock(root).context("busy")?; }'
+  - 'fn f() { let _ = wait_lock(dir, check)?; }'
+  - 'fn f() { claim(&open_journal(&path, false)?)?; }'
+  - 'fn f() { let g = || { super::lock(root)?; delete() }; }'
