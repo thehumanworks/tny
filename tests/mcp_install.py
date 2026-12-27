@@ -510,10 +510,18 @@ def test_refusals():
 
 
 def drop_override():
-    """Make file modes count for root too, as they do for anyone else."""
-    if os.geteuid() == 0:
+    """Make file modes count for root too, as they do for anyone else, if Linux allows it."""
+    if sys.platform == "linux":
         PR_CAPBSET_DROP, CAP_DAC_OVERRIDE = 24, 1
-        assert ctypes.CDLL(None).prctl(PR_CAPBSET_DROP, CAP_DAC_OVERRIDE, 0, 0, 0) == 0
+        ctypes.CDLL(None).prctl(PR_CAPBSET_DROP, CAP_DAC_OVERRIDE, 0, 0, 0)
+
+
+def can_run(program):
+    """Whether the system lets us run it without that privilege."""
+    code = "import os, sys; sys.exit(not os.access(sys.argv[1], os.X_OK))"
+    command = [sys.executable, "-c", code, program]
+    run = subprocess.run(command, check=False, preexec_fn=drop_override)
+    return run.returncode == 0
 
 
 def test_host_path():
@@ -561,6 +569,8 @@ def test_host_errors():
                 lambda program=program: program.rmdir(),
             ):
                 change()
+                if program.is_file() and can_run(program):
+                    continue  # Only root that keeps its privilege may run it for others.
                 for dry in (True, False):
                     run = s.install(dry=dry, status=1, preexec_fn=drop_override)
                     assert f"could not run {host}" in run.stderr, run.stderr
@@ -832,6 +842,9 @@ def test_rules(program, first, seeds):
 
 
 if __name__ == "__main__":
+    if not sys.flags.utf8_mode:
+        # In another locale Python would encode paths, arguments and output differently.
+        os.execv(sys.executable, [sys.executable, "-Xutf8", *sys.orig_argv[1:]])
     parser = argparse.ArgumentParser()
     parser.add_argument("binary")
     parser.add_argument("--first", type=int, default=0)
