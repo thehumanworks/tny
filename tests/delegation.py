@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -424,6 +425,49 @@ def test_partway_conflict():
         assert all(path.read_text() == "original\n" for path in paths)
         assert not added.exists()
     print("ok  a file that blocks a partway job can be replaced as the message says")
+
+
+def test_advice_elsewhere():
+    """Advice from another folder names the workspace, for users and agents."""
+    commands = []
+
+    def fixture(h):
+        h.body()
+        if commands:
+            call(h, commands.pop())
+        else:
+            answer(h, "ok")
+
+    with service(fixture) as (root, env):
+        project = root / "project"
+        project.mkdir()
+        job = edit(project, env, "echo job > added")
+        record = next((root / ".tny").glob(f"workspaces/*/jobs/{job}/job.json"))
+        data = json.loads(record.read_text())
+        options = ["--cwd", project]
+        at = f" --cwd '{project.resolve()}'"
+
+        def advice(state, command):
+            record.write_text(json.dumps({**data, "state": state}))
+            run = cli(root, env, *options, "jobs", "remove", job, status=1)
+            assert (command + at).encode() in run.stderr, run.stderr
+            return command + at
+
+        with (record.parent / "lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            show = advice("running", f"tny jobs show {job}")
+            assert b"running" in cli(root, env, *shlex.split(show)[1:]).stdout
+        advice("queued", f"tny jobs retry {job}")
+        advice("queued", f"tny jobs show {job}")
+        advice("applying", f"tny jobs apply {job}")
+        (project / "added").write_text("mine\n")
+        advice("applying", f"tny jobs revert {job}")
+        (project / "added").unlink()
+        commands.append(advice("applying", f"tny jobs revert {job}"))
+        (reply,) = ask(root, env, *options, "revert it")["tool_calls"]
+        assert '"state":"done"' in reply["output"], reply
+        assert json.loads(record.read_text())["state"] == "done"
+    print("ok  job advice works from another folder and inside an agent")
 
 
 def pause(project, env, job, action, ready, early):
@@ -966,6 +1010,7 @@ if __name__ == "__main__":
     test_recovery()
     test_overlapping_jobs()
     test_partway_conflict()
+    test_advice_elsewhere()
     test_busy()
     test_edits_while_applying()
     test_changes_around_apply()
