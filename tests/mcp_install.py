@@ -478,6 +478,7 @@ def conflicts(host, program=BIN, options=()):
     yield {**entry, "command": "/somewhere/else/tny"}
     yield {**entry, "args": ["mcp", *options, "--effort", "high"]}
     yield {**entry, "args": [*options, "mcp", "mcp"]}
+    yield {**entry, "args": entry["args"][:-1]}
     yield {**entry, "enabled": False}
     yield {"url": "https://example.com/mcp"}
     # The same command, but elsewhere, or in a form that the host rejects.
@@ -525,20 +526,35 @@ def test_refusals():
             s.settings.unlink()
             s.settings.mkdir()
             refused(str(s.settings))
+            s.settings.rmdir()
+            # As after "sudo claude": the file is there, but another user's.
+            s.write(settings(host, {**OTHER, "tiny": ours(host, "/my/own/server")}))
+            before = s.files()
+            s.settings.chmod(0)
+            if allowed(s.settings, os.R_OK):
+                print("SKIPPED  settings that may not be read: root reads all here")
+                continue
+            for dry in (True, False):
+                run = s.install(dry=dry, status=1, preexec_fn=drop_override)
+                assert str(s.settings) in run.stderr and run.stdout == "", run
+                assert s.calls() == []
+            s.settings.chmod(0o600)
+            assert s.files() == before
     print("ok  MCP registration refuses other entries and settings it cannot read")
 
 
 def drop_override():
     """Make file modes count for root too, as they do for anyone else, if Linux allows it."""
     if sys.platform == "linux":
-        PR_CAPBSET_DROP, CAP_DAC_OVERRIDE = 24, 1
-        ctypes.CDLL(None).prctl(PR_CAPBSET_DROP, CAP_DAC_OVERRIDE, 0, 0, 0)
+        PR_CAPBSET_DROP, CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH = 24, 1, 2
+        for privilege in (CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH):
+            ctypes.CDLL(None).prctl(PR_CAPBSET_DROP, privilege, 0, 0, 0)
 
 
-def can_run(program):
-    """Whether the system lets us run it without that privilege."""
-    code = "import os, sys; sys.exit(not os.access(sys.argv[1], os.X_OK))"
-    command = [sys.executable, "-c", code, program]
+def allowed(path, mode):
+    """Whether the system lets us run or read it without that privilege."""
+    code = "import os, sys; sys.exit(not os.access(sys.argv[1], int(sys.argv[2])))"
+    command = [sys.executable, "-c", code, path, str(mode)]
     run = subprocess.run(command, check=False, preexec_fn=drop_override)
     return run.returncode == 0
 
@@ -601,7 +617,7 @@ def test_host_errors():
                 lambda program=program: program.rmdir(),
             ):
                 change()
-                if program.is_file() and can_run(program):
+                if program.is_file() and allowed(program, os.X_OK):
                     continue  # Only root that keeps its privilege may run it for others.
                 for dry in (True, False):
                     run = s.install(dry=dry, status=1, preexec_fn=drop_override)
@@ -644,6 +660,7 @@ def test_expansion():
     }
     cases = [options for some in expanded.values() for options in some]
     cases += [["--model", "$HOME ${ $(id)"], ["--model=~/x"], ["--model", "a~/x"]]
+    cases += [["--model", "~anthropic/claude"]]
     for host in HOSTS:
         with setup(host) as s:
             folder = s.root / "a${HOME}b"
