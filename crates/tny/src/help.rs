@@ -102,7 +102,10 @@ fn mcp_install() -> ClapCommand {
             .help("Agent to register with")
     })
     .arg(arg!([SERVER_OPTIONS] ... "Options for the server's tny mcp command").last(true))
-    .after_help("For example, tny mcp install --agent claude -- --permission-mode ask")
+    .after_help(
+        "For example, tny mcp install --agent claude -- --permission-mode ask\n\n\
+        With codex, even --dry-run asks Codex for its server list. Codex may then update its own working files and contact its servers.",
+    )
 }
 
 fn agents(name: &'static str) -> ClapCommand {

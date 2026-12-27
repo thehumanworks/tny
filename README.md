@@ -123,7 +123,7 @@ For Claude Code, Codex or Pi, run one command:
 tny mcp install --agent claude   # or codex, or pi
 ```
 
-Then restart that agent. It gets a user-level stdio server named `tiny`, which works in the agent's current project. Clients can run commands with your permissions. Put `tny mcp` options after `--`, such as `-- --permission-mode ask`. Add `--dry-run` before `--` to see the command without running it.
+Then restart that agent. It gets a user-level stdio server named `tiny`, which works in the agent's current project. Clients can run commands with your permissions. Put `tny mcp` options after `--`, such as `-- --permission-mode ask`. Add `--dry-run` before `--` to see the command without changing any settings. For Codex, this still asks Codex for its server list, and Codex may then update its own working files and contact its servers.
 
 To remove the server, run `claude mcp remove --scope user tiny`, `codex mcp remove tiny` or `pi mcp remove tiny`.
 
