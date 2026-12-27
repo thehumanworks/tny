@@ -392,8 +392,18 @@ def test_busy():
                 assert process.poll() is None and target.read_text() == "original\n"
                 fcntl.flock(lock, fcntl.LOCK_UN)
                 assert process.wait(10) == 0
-        assert target.read_text() == "changed\n"
-    print("ok  diff needs no lock and apply waits for a worker that is finishing")
+            assert target.read_text() == "changed\n"
+            # A suspended process can hold the lock for ever.
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            for action in ["apply", "revert", "remove"]:
+                start = time.monotonic()
+                busy = cli(project, env, "jobs", action, job, status=1)
+                assert 1 < time.monotonic() - start < 10
+                assert b"job busy" in busy.stderr and b"try again" in busy.stderr
+            assert target.read_text() == "changed\n"
+    print(
+        "ok  diff needs no lock and other actions wait briefly for a worker to finish"
+    )
 
 
 def test_edits_while_applying():

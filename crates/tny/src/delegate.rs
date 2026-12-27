@@ -188,6 +188,25 @@ fn lock(dir: &Path) -> Result<fs::File> {
     Ok(file)
 }
 
+/// Take a job's lock from a worker that is letting go of it, which it does just
+/// after it reports its result. Anything longer is refused, and so is a job
+/// that no longer passes `check`.
+fn wait_lock(dir: &Path, check: impl Fn() -> Result<()>) -> Result<fs::File> {
+    let file = store::private(&dir.join("lock"))?;
+    for _ in 0..40 {
+        if file.try_lock().is_ok() {
+            return Ok(file);
+        }
+        check()?;
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    file.try_lock().context(
+        "job busy, another Tiny process is using it. \
+         Let that finish, or resume or end it if it is suspended, then try again",
+    )?;
+    Ok(file)
+}
+
 impl Job {
     fn read(dir: &Path) -> Result<Self> {
         let bytes = store::read(&dir.join("job.json"))?.context("unknown job")?;
@@ -288,26 +307,6 @@ fn settle(cfg: &Config, dir: &Path, id: &str) -> String {
     }
 }
 
-/// Take the lock of a job that can be removed. A worker reports its result just
-/// before it lets go of the lock, so wait for that, but never for a new run.
-fn claim(cfg: &Config, dir: &Path) -> Result<fs::File> {
-    let check = || match dir.join("job.json").try_exists()? {
-        true => Job::inspect(dir)?.removable(cfg, dir),
-        false => Ok(()),
-    };
-    // A live worker holds the lock, so name the state before asking for it.
-    check()?;
-    let file = store::private(&dir.join("lock"))?;
-    for _ in 0..100 {
-        if file.try_lock().is_ok() {
-            return Ok(file);
-        }
-        check()?;
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    lock(dir)
-}
-
 // A worker can leave directories that their owner may not list or change.
 // Links are skipped, so nothing outside the job changes.
 fn open_dirs(path: &Path) -> std::io::Result<()> {
@@ -326,7 +325,13 @@ fn remove(cfg: &Config, root: &Path, dir: &Path) -> Result<()> {
     // Listing skips a job without its record, so that goes first. What is left
     // of an interrupted deletion has none and can go.
     let record = dir.join("job.json");
-    let _lock = claim(cfg, dir)?;
+    let check = || match record.try_exists()? {
+        true => Job::inspect(dir)?.removable(cfg, dir),
+        false => Ok(()),
+    };
+    // A live worker holds the lock, so name the state before asking for it.
+    check()?;
+    let _lock = wait_lock(dir, check)?;
     let _writer =
         lock(root).context("an apply or snapshot is in progress, run the command again")?;
     if record.try_exists()? {
@@ -400,10 +405,7 @@ pub fn jobs(cfg: &Config, args: &[&str]) -> Result<Output> {
         return Ok(Output::success(String::from_utf8_lossy(&text).into_owned()));
     }
     let _lock = if edits {
-        // A worker reports its result just before it lets go of the lock.
-        let file = store::private(&dir.join("lock"))?;
-        file.lock()?;
-        file
+        wait_lock(&dir, || Ok(()))?
     } else {
         lock(&dir)?
     };
