@@ -334,6 +334,50 @@ fn a_copy_that_cannot_be_seen_is_not_gone() {
 }
 
 #[test]
+fn an_edit_during_the_last_look_is_kept() {
+    use std::{io::Write, os::unix::fs::OpenOptionsExt, sync::atomic};
+    let mut edited = 0;
+    // The saved version is a pipe, so reading it waits until the edit is made.
+    for blob in ["0", "1"] {
+        let fixture = Fixture::new(false);
+        let blobs = fixture.job(1).join("blobs");
+        let mut edit = fixture.plan(1, false, false).remove(0);
+        edit.stage(&blobs, &mut Vec::new()).unwrap();
+        assert!(edit.swap(&blobs).unwrap());
+        let (copy, pipe) = (&fixture.copies(1)[0], &blobs.join(blob));
+        let mut late = fs::OpenOptions::new().append(true).open(copy).unwrap();
+        fs::remove_file(pipe).unwrap();
+        let name = std::ffi::CString::new(pipe.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: the path is a valid C string for the length of the call.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let ended = atomic::AtomicBool::new(false);
+        let kept = std::thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                let mut pipe = fs::OpenOptions::new().write(true).open(pipe).unwrap();
+                if ended.load(atomic::Ordering::SeqCst) {
+                    return false;
+                }
+                late.write_all(b"mine").unwrap();
+                pipe.write_all(blob.as_bytes()).unwrap();
+                true
+            });
+            let kept = edit.clear(&blobs).unwrap().is_some();
+            ended.store(true, atomic::Ordering::SeqCst);
+            // Release the writer if nothing had to read this version.
+            let _reader = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(pipe);
+            let written = writer.join().unwrap();
+            edited += usize::from(written);
+            kept || !written
+        });
+        assert!(kept, "deleted an edit made while version {blob} was read");
+    }
+    assert!(edited > 0);
+}
+
+#[test]
 fn a_failed_read_is_not_a_conflict() {
     let fixture = Fixture::new(false);
     let start = ([0, 0], ["Applying", "Done"]);

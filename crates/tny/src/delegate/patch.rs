@@ -108,6 +108,13 @@ struct Version {
     mode: u32,
 }
 
+impl Version {
+    fn read(&self, blobs: &Path) -> Result<Vec<u8>> {
+        let blob = blobs.join(&self.blob);
+        fs::read(&blob).with_context(|| format!("read {}", blob.display()))
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct Change {
     path: PathBuf,
@@ -236,17 +243,12 @@ pub fn restore(cfg: &Config, dir: &Path) -> Result<Option<String>> {
     {
         let path = cfg.cwd.join(path);
         let below = || path.ancestors().take_while(|p| *p != cfg.cwd);
-        let mut fits = false;
         if !below().any(Path::is_symlink) {
-            for version in [&before, &after] {
-                fits |= match matches_file(&path, &blobs, version.as_ref()) {
-                    Err(e) if unreadable(&e) => return Err(e),
-                    found => found.unwrap_or(false),
-                };
+            match matches_file(&path, &blobs, &[before.as_ref(), after.as_ref()]) {
+                Ok(true) => continue,
+                Err(e) if unreadable(&e) => return Err(e),
+                _ => {}
             }
-        }
-        if fits {
-            continue;
         }
         // The file itself, or a file or link where its folder was.
         let blocker = below()
@@ -280,22 +282,35 @@ fn stat(path: &Path) -> Result<Option<fs::Metadata>> {
     }
 }
 
-fn matches_file(path: &Path, blobs: &Path, version: Option<&Version>) -> Result<bool> {
-    let meta = stat(path)?;
-    let (Some(meta), Some(version)) = (&meta, version) else {
-        return Ok(meta.is_none() && version.is_none());
+/// Whether `accept` takes what a file holds. It gets a single read, and the last
+/// look comes after it, because an edit can land while a large file is read or
+/// compared.
+fn judge(path: &Path, accept: impl FnOnce(u32, &[u8]) -> Result<bool>) -> Result<bool> {
+    let Some(meta) = stat(path)?.filter(fs::Metadata::is_file) else {
+        return Ok(false);
     };
-    if !meta.is_file() || meta.permissions().mode() & 0o777 != version.mode {
+    let accepted = fs::read(path)
+        .with_context(|| format!("read {}", path.display()))
+        .and_then(|found| accept(meta.permissions().mode() & 0o777, &found));
+    if stat(path)?.is_none_or(|now| stamp(&now) != stamp(&meta)) {
         return Ok(false);
     }
-    let blob = blobs.join(&version.blob);
-    let expected = fs::read(&blob).with_context(|| format!("read {}", blob.display()))?;
-    let found = fs::read(path);
-    // Reading a large file takes long enough for an edit to land.
-    if stat(path)?.is_none_or(|now| stamp(&now) != stamp(meta)) {
-        return Ok(false);
+    accepted
+}
+
+/// Whether a file holds one of these versions. None is no file.
+fn matches_file(path: &Path, blobs: &Path, versions: &[Option<&Version>]) -> Result<bool> {
+    if stat(path)?.is_none() {
+        return Ok(versions.iter().any(Option::is_none));
     }
-    Ok(found.with_context(|| format!("read {}", path.display()))? == expected)
+    judge(path, |mode, found| {
+        for version in versions.iter().flatten() {
+            if version.mode == mode && version.read(blobs)? == found {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    })
 }
 
 pub struct Edit {
@@ -337,12 +352,12 @@ impl Edit {
         }
         made.extend(missing.into_iter().rev());
         fs::create_dir_all(dir).with_context(|| dir.display().to_string())?;
-        let bytes = fs::read(blobs.join(&version.blob))?;
+        let bytes = version.read(blobs)?;
         store::publish_via(&self.part(), &self.stage, bytes, Some(version.mode))
     }
 
     fn check(&self, blobs: &Path) -> Result<bool> {
-        matches_file(&self.path, blobs, self.from.as_ref())
+        matches_file(&self.path, blobs, &[self.from.as_ref()])
     }
 
     /// Put the new version in place. Returns false if the file did not hold the
@@ -368,12 +383,13 @@ impl Edit {
             kept => kept.with_context(|| self.path.display().to_string())?,
         };
         self.done = true;
-        Ok(!kept || matches_file(&self.stage, blobs, self.from.as_ref())?)
+        Ok(!kept || matches_file(&self.stage, blobs, &[self.from.as_ref()])?)
     }
 
     /// Restore the old version if the new one is still in place, and delete the
-    /// copies. The user's latest save stays in place, and any other text of the
-    /// user gets a name of its own. `notes` says so.
+    /// copies. A save by the user stays in place, and any other text of the user
+    /// gets a name of its own, as `notes` says. If two saves land around the swap
+    /// here, the earlier one stays in place.
     pub fn put_back(
         &mut self,
         blobs: &Path,
@@ -393,8 +409,8 @@ impl Edit {
                     self.swap(blobs)?;
                 }
                 notes.push(format!(
-                    "You changed {path} after it was replaced, so it stays as you \
-                     left it and may include the job's changes"
+                    "You changed {path} after it was replaced, so it keeps your \
+                     change and may include the job's changes"
                 ));
             }
         }
@@ -425,19 +441,23 @@ impl Edit {
     /// Delete this job's copies. Anything else under their names belongs to the
     /// user, like an edit that was swapped out. Stops there and returns it.
     pub fn clear(&self, blobs: &Path) -> Result<Option<PathBuf>> {
+        let versions = [self.from.as_ref(), self.to.as_ref()];
         for copy in [self.stage.clone(), self.part()] {
-            let Some(meta) = stat(&copy)? else {
+            if stat(&copy)?.is_none() {
                 continue;
-            };
-            let mut ours = false;
-            for version in [&self.from, &self.to].into_iter().flatten() {
-                ours |= if copy == self.stage {
-                    matches_file(&copy, blobs, Some(version))?
-                } else {
-                    meta.is_file()
-                        && fs::read(blobs.join(&version.blob))?.starts_with(&fs::read(&copy)?)
-                };
             }
+            let ours = if copy == self.stage {
+                matches_file(&copy, blobs, &versions)?
+            } else {
+                judge(&copy, |_, found| {
+                    for version in versions.into_iter().flatten() {
+                        if version.read(blobs)?.starts_with(found) {
+                            return Ok(true);
+                        }
+                    }
+                    Ok(false)
+                })?
+            };
             if !ours {
                 return Ok(Some(copy));
             }
@@ -474,7 +494,7 @@ pub fn plan(cfg: &Config, dir: &Path, reverse: bool, interrupted: bool) -> Resul
             (change.before, change.after)
         };
         let edit = Edit {
-            pending: !(interrupted && matches_file(&path, &blobs, to.as_ref())?),
+            pending: !(interrupted && matches_file(&path, &blobs, &[to.as_ref()])?),
             stage: path.with_file_name(format!(".stage-{id}-{index}")),
             path,
             from,
