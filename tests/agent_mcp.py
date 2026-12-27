@@ -225,6 +225,52 @@ end"""
         assert messages == [f"$ echo {i}" for i in range(1, 33)], messages
 
 
+def test_quick_commands():
+    """A client that keeps up hears of every command, however quickly they start."""
+    asks, batches = 6, 4
+    # Built-in commands finish without ever letting other work run in between.
+    controller = f"""
+return function(e)
+  if #e.commands > 0 then return {{run=e.commands}} end
+  if e.step >= {batches} then return {{answer="done"}} end
+  local commands = {{}}
+  for i = 1, 32 do commands[i] = "tny context list " .. e.step * 32 + i end
+  return {{run=commands}}
+end"""
+    expected = [f"$ tny context list {i}" for i in range(1, batches * 32 + 1)]
+
+    with service(lambda h: None) as (root, env):
+        (root / "quick.lua").write_text(controller)
+        with server(root, env, "--agent", "./quick.lua") as process:
+            client = connect(process)
+            messages, result = watch(client, "alone", prompt="run")
+            assert result["structuredContent"]["output"] == "done", result
+            assert messages == expected, len(messages)
+
+            started = {}
+            for token in range(asks):
+                ident = client.send(
+                    "tools/call",
+                    name="tny_ask",
+                    arguments={"prompt": "run"},
+                    _meta={"progressToken": token},
+                )
+                started[ident] = token
+            updates = {token: [] for token in range(asks)}
+            while started:
+                message = client.receive()
+                if message.get("method") == "notifications/progress":
+                    params = message["params"]
+                    assert params["progressToken"] in started.values(), message
+                    updates[params["progressToken"]].append(params["message"])
+                else:
+                    result = message["result"]["structuredContent"]
+                    assert result["output"] == "done", message
+                    token = started.pop(message["id"])
+                    assert updates[token] == expected, (token, len(updates[token]))
+            assert client.reply(client.send("ping")) == {}
+
+
 def test_stuck_client():
     """A client that stops reading must not hold up a turn or its cancellation."""
     steps = 40
@@ -530,6 +576,7 @@ def test_background_and_http():
 if __name__ == "__main__":
     test_stdio()
     test_progress()
+    test_quick_commands()
     test_stuck_client()
     test_permissions()
     test_job_actions()

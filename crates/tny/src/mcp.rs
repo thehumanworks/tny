@@ -28,9 +28,23 @@ use rmcp::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::sync::Arc;
+use std::{
+    sync::{Arc, Mutex},
+    thread,
+    time::Duration,
+};
 use tny_kernel::{controller, store};
-use tokio::{net::TcpListener, sync::mpsc};
+use tokio::{
+    net::TcpListener,
+    sync::mpsc::{self, error::TrySendError},
+    task::block_in_place,
+};
+
+/// How many milliseconds a turn waits in total for a client that has stopped reading its
+/// progress updates. Each queued update earns some back, so a client that keeps up does
+/// not run out in a long turn, and a slow one costs at most that much per command.
+const PATIENCE: u32 = 500;
+const EARNED: u32 = 10;
 
 #[derive(Clone)]
 struct Server {
@@ -172,22 +186,42 @@ impl Server {
         let mut session = control::open(&cfg, ask.session_id.as_deref())?;
         // Over HTTP a notification would turn the JSON response into an event stream.
         let token = context.meta.get_progress_token().filter(|_| !self.http);
-        // One batch holds at most 32 commands. A client that reads slowly misses
-        // updates instead of holding up the turn.
         let (updates, mut queued) = mpsc::channel(32);
+        if token.is_none() {
+            queued.close();
+        }
+        let patience = Mutex::new(PATIENCE);
         // MCP owns stdin and stdout. A caller cannot approve its own commands.
         let notify: Notify = Arc::new(move |notice| match notice {
             Notice::Confirm(_, response) => {
                 let _ = response.send(false);
             }
             Notice::Running(command) => {
-                let _ = updates.try_send(running(&command));
+                let mut patience = patience.lock().unwrap();
+                let mut update = running(&command);
+                // Quick commands can outrun a client that keeps up, so wait for room.
+                // Once patience runs out, updates are dropped.
+                loop {
+                    match updates.try_send(update) {
+                        Err(TrySendError::Full(back)) if *patience > 0 => {
+                            update = back;
+                            *patience -= 1;
+                            block_in_place(|| thread::sleep(Duration::from_millis(1)));
+                        }
+                        Ok(()) => {
+                            *patience = PATIENCE.min(*patience + EARNED);
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
             }
             _ => {}
         });
         // The turn owns the session and the sender. Its end releases the session and
-        // closes the queue, even if the client has stopped reading.
-        let turn = async move {
+        // closes the queue, even if the client has stopped reading. It runs as its own
+        // task because built-in commands never yield to a forwarder sharing theirs.
+        let turn = tokio::spawn(async move {
             Box::pin(agent::turn(
                 &cfg,
                 &mut session,
@@ -197,7 +231,7 @@ impl Server {
                 context.ct.cancelled(),
             ))
             .await
-        };
+        });
         // Each send is awaited here, so no progress can follow the response.
         let forward = async move {
             let Some(token) = token else { return };
@@ -211,6 +245,7 @@ impl Server {
             }
         };
         let (report, ()) = tokio::join!(turn, forward);
+        let report = report?;
         let mut result = json!({"session_id":report.session_id, "output":report.output});
         if let Some(error) = report.error {
             result["error"] = json!(error);
