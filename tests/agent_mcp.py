@@ -273,7 +273,19 @@ end"""
 
 def test_stuck_client():
     """A client that stops reading must not hold up a turn or its cancellation."""
-    steps = 40
+    # More commands than the server queues for a client, in full batches.
+    steps = 132 * 32
+    controller = f"""
+return function(e)
+  if #e.commands > 0 then return {{run=e.commands}} end
+  if e.text == "run" and e.step * 32 < {steps} then
+    local commands = {{}}
+    for i = 0, 31 do commands[i + 1] = "tny context list " .. e.step * 32 + i end
+    return {{run=commands}}
+  end
+  if e.kind == "reply" then return {{answer=e.text}} end
+  return {{infer=true}}
+end"""
     reached = threading.Event()
 
     def fixture(h):
@@ -281,16 +293,20 @@ def test_stuck_client():
         done = sum(i.get("type") == "function_call_output" for i in request["input"])
         if "resume" in str(request["input"]):
             answer(h, "resumed")
-        elif "sleep" in str(request["input"]) and done:
-            reached.set()
-            call(h, "sleep 30", "slow")
-        elif done < steps:
-            call(h, f"echo {done}", f"terminal_{done}")
+        elif "sleep" in str(request["input"]):
+            if done:
+                reached.set()
+            call(h, "sleep 30" if done else "echo 0", f"terminal_{done}")
         else:
+            assert done == steps, done
             reached.set()
             answer(h, "finished")
 
-    with service(fixture) as (root, env), server(root, env) as process:
+    with (
+        service(fixture) as (root, env),
+        server(root, env, "--agent", "./burst.lua") as process,
+    ):
+        (root / "burst.lua").write_text(controller)
         client = connect(process)
 
         def start(prompt):
@@ -301,7 +317,7 @@ def test_stuck_client():
                 arguments={"prompt": prompt},
                 _meta={"progressToken": prompt},
             )
-            assert reached.wait(10)
+            assert reached.wait(60)
             return ident
 
         def released():
@@ -338,8 +354,10 @@ def test_stuck_client():
             else:
                 answered.add(message["id"])
         assert answered == {*listings, finished, last}, answered
-        assert updates == [f"$ echo {i}" for i in range(len(updates))], updates
-        assert 0 < len(updates) < steps, updates
+        assert updates == [f"$ tny context list {i}" for i in range(len(updates))], (
+            updates
+        )
+        assert 0 < len(updates) < steps, len(updates)
         assert client.reply(client.send("ping")) == {}
 
 
