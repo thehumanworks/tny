@@ -325,9 +325,16 @@ fn remove(cfg: &Config, root: &Path, dir: &Path) -> Result<()> {
     // Listing skips a job without its record, so that goes first. What is left
     // of an interrupted deletion has none and can go.
     let record = dir.join("job.json");
-    let check = || match record.try_exists()? {
-        true => Job::inspect(dir)?.removable(cfg, dir),
-        false => Ok(()),
+    let check = || {
+        if record.try_exists()? {
+            let job = Job::inspect(dir)?;
+            // Another process may be in the middle of this edit. Only the lock
+            // tells that it stopped.
+            if !job.state.partial() {
+                job.removable(cfg, dir)?;
+            }
+        }
+        Ok(())
     };
     // A live worker holds the lock, so name the state before asking for it.
     check()?;

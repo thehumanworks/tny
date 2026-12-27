@@ -742,6 +742,8 @@ def test_remove_waits():
         for change, held, expected in [
             ("running", True, "is running"),
             ("applying", False, "stopped partway"),
+            # Another process can be in the middle of applying it.
+            ("applying", True, "job busy"),
             (None, False, ""),
         ]:
             save(data)
