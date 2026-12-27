@@ -100,6 +100,13 @@ def test_stdio():
             assert first["output"] == "first answer"
             session = first["session_id"]
             assert session
+            # Finder can leave this file beside the saved sessions.
+            (root / ".tny/runs/.DS_Store").touch()
+            assert session.encode() in cli(root, env, "sessions").stdout
+            assert b"first answer" in cli(root, env, "session", session).stdout
+            unknown = ask(client, prompt="go", session_id="missing")
+            assert unknown["isError"]
+            assert "unknown session for this workspace" in str(unknown["content"])
             result = ask(
                 client, prompt="follow up", session_id=session, background=False
             )

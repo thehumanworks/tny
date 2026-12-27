@@ -198,7 +198,9 @@ pub fn list(root: &Path, workspace: &str) -> Result<Vec<Info>> {
     if path.exists() {
         for entry in fs::read_dir(path)? {
             let path = entry?.path();
-            if let Some(s) = store::read(&path.join("session.json"))?
+            // Finder and other tools can leave plain files such as .DS_Store here.
+            if path.is_dir()
+                && let Some(s) = store::read(&path.join("session.json"))?
                 && let Ok(info) = serde_json::from_str::<Info>(&s)
                 && info.updated > 0
                 && info.workspace == workspace
@@ -547,6 +549,23 @@ mod tests {
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].id, child);
         assert_eq!(sessions[0].goal.as_deref(), Some("release"));
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn list_skips_stray_files() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("tny-test-{}", id()?));
+        let mut s = Session::open(&root, "here", "s", false)?;
+        s.message(Message::User {
+            text: "hello".into(),
+            media: vec![],
+        })?;
+        // Finder leaves this file behind when someone opens the folder.
+        fs::write(root.join("runs/.DS_Store"), "")?;
+        let sessions = list(&root, "here")?;
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].id, "s");
         fs::remove_dir_all(root)?;
         Ok(())
     }
