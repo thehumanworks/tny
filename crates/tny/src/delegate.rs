@@ -346,7 +346,7 @@ fn remove(cfg: &Config, root: &Path, dir: &Path) -> Result<()> {
     check()?;
     let _lock = wait_lock(dir, check)?;
     let _writer =
-        lock(root).context("an apply or snapshot is in progress, run the command again")?;
+        lock(root).context("another job here is starting, changing or being removed, try again")?;
     if record.try_exists()? {
         let job = Job::read(dir)?;
         job.removable(cfg, dir)?;
@@ -370,7 +370,12 @@ fn remove(cfg: &Config, root: &Path, dir: &Path) -> Result<()> {
             }
             _ => Err(e),
         })
-        .with_context(|| format!("delete {}, then run the command again", dir.display()))
+        .with_context(|| {
+            format!(
+                "could not delete all of {}. Delete the rest yourself",
+                dir.display()
+            )
+        })
 }
 
 pub fn jobs(cfg: &Config, args: &[&str]) -> Result<Output> {

@@ -784,13 +784,13 @@ end""")
             fcntl.flock(lock, fcntl.LOCK_EX)
             refused("is running")
         record.write_text(json.dumps(data))
-        for path, mode in [
-            (directory / "lock", fcntl.LOCK_EX),
-            (directory.parent / "lock", fcntl.LOCK_SH),
+        for path, mode, expected in [
+            (directory / "lock", fcntl.LOCK_EX, "job busy"),
+            (directory.parent / "lock", fcntl.LOCK_SH, "starting, changing or being"),
         ]:
             with path.open("a") as lock:
                 fcntl.flock(lock, mode)
-                refused("busy")
+                refused(expected)
 
         cli(project, env, "jobs", "apply", job)
         run = cli(project, env, "jobs", "remove", job)
@@ -860,6 +860,7 @@ def test_remove_waits():
         directory.symlink_to(root / "moved")
         refused = cli(project, env, "jobs", "remove", job, status=1)
         assert b"is a link" in refused.stderr and record.read_text() == data
+        assert b"with its folder, then" in refused.stderr
         directory.unlink()
         (root / "moved").rename(directory)
 
@@ -894,10 +895,12 @@ def test_remove_waits():
                 assert record.exists() == bool(change)
         assert not directory.exists()
 
-        # A deletion that fails is reported, and running it again finishes it.
+        # A deletion that fails is reported. The user or another run finishes it.
         directory.mkdir()
         save(data)
-        fail_deletion(project, env, directory / "work-1", "jobs", "remove", job)
+        stuck = directory / "work-1"
+        error = fail_deletion(project, env, stuck, "jobs", "remove", job)
+        assert f"{directory}. Delete the rest yourself" in error, error
         assert json.loads(cli(project, env, "jobs", "list").stdout) == []
         cli(project, env, "jobs", "remove", job)
         assert not directory.exists()

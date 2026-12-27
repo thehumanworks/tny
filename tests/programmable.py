@@ -147,6 +147,7 @@ def fail_deletion(root, env, directory, *args):
     )
     assert run.returncode == 1 and b"Too many open files" in run.stderr, run.stderr
     assert directory.exists()
+    return run.stderr.decode()
 
 
 def ask(root, env, *args):
@@ -287,7 +288,8 @@ def test_interrupted_session_removal():
         for path in [directory, mail]:
             path.rename(root / "moved")
             path.symlink_to(root / "moved")
-            assert b"is a link" in remove(status=1).stderr
+            refused = remove(status=1).stderr
+            assert b"is a link" in refused and b"with its folder, then" in refused
             assert (directory / "events.jsonl").exists() and letter.exists()
             path.unlink()
             (root / "moved").rename(path)

@@ -69,7 +69,7 @@ pub fn remove(cfg: &Config, id: &str) -> Result<()> {
 pub fn not_link(path: &Path) -> Result<()> {
     ensure!(
         !path.is_symlink(),
-        "{} is a link, so nothing was deleted. Replace it with its folder or delete the link, \
+        "{} is a link, so nothing was deleted. Replace it with its folder, \
          then run the command again",
         path.display()
     );
