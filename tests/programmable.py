@@ -7,6 +7,7 @@ import json
 import os
 import pathlib
 import shlex
+import shutil
 import struct
 import subprocess
 import sys
@@ -121,6 +122,18 @@ def cli(root, env, *args, data=b"", status=0):
     return r
 
 
+def plain_user():
+    """The command that runs Tiny under normal permission checks, if any."""
+    if os.geteuid() != 0:
+        return [BIN]
+    # Root passes every permission check unless it gives that up.
+    if sys.platform == "linux" and shutil.which("setpriv"):
+        drop = "-dac_override,-dac_read_search"
+        return ["setpriv", "--bounding-set", drop, BIN]
+    print("skip  permission checks, run as a regular user or add setpriv")
+    return None
+
+
 def ask(root, env, *args):
     return json.loads(cli(root, env, "ask", "--json", *args).stdout)
 
@@ -204,6 +217,7 @@ def test_remove_session():
         refused("use tny sessions remove ID", first, second)
         with terminal(BIN, root, env, "--resume", first):
             refused("session busy", first)
+            refused("close it first", first)
         run = cli(root, env, "sessions", "remove", first)
         assert run.stdout == f"removed session {first}\n".encode()
         assert not (runs / first).exists()
@@ -267,6 +281,19 @@ def test_interrupted_session_removal():
         for name in ["events.jsonl", "session.json"]:
             (directory / name).unlink()
         assert not list(directory.iterdir())
+        if command := plain_user():
+            directory.parent.chmod(0o555)
+            run = subprocess.run(
+                [*command, "sessions", "remove", victim],
+                env=env,
+                cwd=root,
+                capture_output=True,
+                timeout=15,
+                check=False,
+            )
+            directory.parent.chmod(0o700)
+            assert run.returncode == 1 and b"Permission denied" in run.stderr
+            assert b"unknown session" not in run.stderr
         remove()
         assert not directory.exists() and not mail.exists()
         for left in [[], [letter]]:

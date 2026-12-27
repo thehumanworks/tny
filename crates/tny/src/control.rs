@@ -35,15 +35,22 @@ pub fn sessions(cfg: &Config) -> Result<Vec<journal::Info>> {
 }
 pub fn remove(cfg: &Config, id: &str) -> Result<()> {
     let dir = workspace_dir(cfg);
-    if let Some((goal, phase)) = Ledger::new(dir.clone()).holder(id)? {
-        if phase == Phase::Cancelled {
+    let ledger = Ledger::new(dir.clone());
+    if let Some((goal, phase)) = ledger.holder(id)? {
+        let at = goals::location(cfg);
+        if phase != Phase::Cancelled {
             bail!(
-                "goal {goal} was cancelled during this session and still needs it. \
-                 Run tny goals run to record that, then tny goals cancel {goal} to release it."
+                "goal {goal} still depends on this session. Let it finish or run tny goals cancel {goal}{at}."
+            );
+        }
+        if ledger.interrupted_goal(&goal)?.is_some() {
+            bail!(
+                "goal {goal} was cancelled during this session. Run tny goals cancel {goal}{at} to release it."
             );
         }
         bail!(
-            "goal {goal} still depends on this session. Let it finish or run tny goals cancel {goal}."
+            "goal {goal} was cancelled, but its turn has not been recorded as over. Wait for the goal \
+             supervisor, or run tny goals run{at} if none is running. Then run this command again."
         );
     }
     // Mail goes last. Mail without a session is left from a deletion that

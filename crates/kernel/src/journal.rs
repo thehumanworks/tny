@@ -3,7 +3,7 @@ use crate::{
     effect::{Action, Phase},
     store,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -279,7 +279,8 @@ fn open_journal(path: &Path, create: bool) -> Result<File> {
 // The journal is also the writer lock. A descriptor opened just before `remove`
 // unlinked it can still be locked afterwards, so the file must still have a name.
 fn claim(file: &File) -> Result<()> {
-    file.try_lock().context("session busy in another agent")?;
+    file.try_lock()
+        .context("session busy in another agent, close it first")?;
     ensure!(file.metadata()?.nlink() > 0, UNKNOWN);
     Ok(())
 }
@@ -291,7 +292,11 @@ pub fn remove(root: &Path, workspace: &str, id: &str) -> Result<()> {
     if saved(&dir, workspace)?.is_none() {
         // All that can be left after the metadata is the empty directory, and
         // this deletes nothing else.
-        return fs::remove_dir(dir).ok().context(UNKNOWN);
+        use std::io::ErrorKind::{DirectoryNotEmpty, NotADirectory, NotFound};
+        return fs::remove_dir(&dir).map_err(|e| match e.kind() {
+            NotFound | NotADirectory | DirectoryNotEmpty => anyhow!(UNKNOWN),
+            _ => anyhow!(e).context(format!("could not delete {}", dir.display())),
+        });
     }
     let path = dir.join("events.jsonl");
     // Listing and resume need the journal, so it goes first. The metadata names

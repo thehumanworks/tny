@@ -7,11 +7,18 @@ import os
 import shutil
 import signal
 import subprocess
-import sys
 import threading
 import time
 
-from programmable import BIN, answer, ask, call, cli, service
+from programmable import (
+    BIN,
+    answer,
+    ask,
+    call,
+    cli,
+    plain_user,
+    service,
+)
 
 
 def wait(project, env, job_id):
@@ -628,14 +635,9 @@ def test_remove_waits():
 
 
 def test_remove_read_only():
-    command = [BIN]
-    if os.geteuid() == 0:
-        # Root passes every permission check unless it gives that up.
-        if not (sys.platform == "linux" and shutil.which("setpriv")):
-            print("skip  read-only job files, run as a regular user or add setpriv")
-            return
-        drop = "-dac_override,-dac_read_search"
-        command = ["setpriv", "--bounding-set", drop, BIN]
+    command = plain_user()
+    if not command:
+        return
 
     def fixture(h):
         h.body()
