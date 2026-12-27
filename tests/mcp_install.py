@@ -434,7 +434,15 @@ def conflicts(host, program=BIN, options=()):
     yield {**entry, "args": [*options, "mcp", "mcp"]}
     yield {**entry, "enabled": False}
     yield {"url": "https://example.com/mcp"}
+    # The same command, but elsewhere, or in a form that the host rejects.
+    yield {**entry, "cwd": "/usr"}
+    if host == "pi":
+        yield {k: v for k, v in entry.items() if k != "exposure"}
+        yield {**entry, "exposure": "codemode"}
     if host != "codex":
+        yield {**entry, "type": "http"}
+        yield {**entry, "enabled": "no"}
+        yield {**entry, "env": {"A": 5}}
         yield None
         yield "tny mcp"
         yield {**entry, "args": "mcp"}

@@ -2,8 +2,10 @@
 //! Fixed programs, independent of Tiny workspaces. The server comes from the calling
 //! program, never from agent markup.
 use anyhow::{Context, Result, bail, ensure};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     env, fs,
     io::ErrorKind,
     path::{Path, PathBuf, absolute},
@@ -154,8 +156,11 @@ impl Agent {
         ensure!(
             entry["command"] == server.command
                 && entry["args"] == json!(server.args)
-                && entry["enabled"] != false
+                && entry.get("enabled").is_none_or(|on| *on == true)
+                && entry.get("type").is_none_or(|kind| kind == "stdio")
                 && entry.get("url").is_none()
+                && entry["cwd"].is_null()
+                && Option::<BTreeMap<String, String>>::deserialize(&entry["env"]).is_ok()
                 && (self != Self::Pi || entry["exposure"] == "direct"),
             "MCP server {name} already has different settings. Inspect it with {} mcp list before changing it.\nTo remove it, run: {}",
             self.name(),
