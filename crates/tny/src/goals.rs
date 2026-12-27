@@ -79,7 +79,14 @@ pub fn command(cfg: &Config, words: &[&str]) -> Result<Command> {
     Ok(match words {
         [] | ["list"] => List,
         ["add", rest @ ..] => return add(rest, None),
-        ["every", seconds, rest @ ..] => return add(rest, Some(seconds.parse()?)),
+        ["every", seconds, rest @ ..] => {
+            let interval = seconds.parse().map_err(|_| {
+                anyhow::anyhow!(
+                    "interval must be whole seconds from 60 to 31536000 inclusive (e.g. 3600)"
+                )
+            })?;
+            return add(rest, Some(interval));
+        }
         ["show", id] => Show { id: id.to_string() },
         ["cancel", id] => Cancel { id: id.to_string() },
         ["resume", id, rest @ ..] => {

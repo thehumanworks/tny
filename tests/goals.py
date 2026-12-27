@@ -64,6 +64,11 @@ def test_foreground_goals():
         detail = json.loads(report["tool_calls"][0]["output"].split("\n", 1)[1])
         assert detail == goals(root, env, "show", once["id"])
         assert detail["pins"]["model"] == "fast"
+        commands.append("tny goals every 1h 'Private task text'")
+        failed = ask(root, env, "Schedule a routine")["tool_calls"][0]
+        assert failed["status"] == "error"
+        assert "whole seconds" in failed["output"] and "e.g. 3600" in failed["output"]
+        assert "Private task text" not in failed["output"]
         for flags in (["--ephemeral"], ["--permission-mode", "ask"]):
             commands.append("tny goals add forbidden")
             report = ask(root, env, *flags, "continue after I leave")
@@ -479,9 +484,30 @@ def test_cancel_warning():
     print("ok  cancellation warnings identify only the interrupted run")
 
 
+def test_invalid_intervals():
+    text = "Report failed imports"
+    syntax = "whole seconds from 60 to 31536000 inclusive (e.g. 3600)"
+    bounds = "interval must be 60–31536000 seconds"
+    with service(None) as (root, env):
+        for seconds, expected in [
+            ("1h", syntax),
+            ("18446744073709551616", syntax),
+            ("59", bounds),
+            ("31536001", bounds),
+        ]:
+            args = ("every", seconds, text)
+            error = cli(root, env, "goals", *args, status=1).stderr.decode()
+            assert expected in error, error
+            with terminal(BIN, root, env) as t:
+                t.send("/goals " + " ".join(args) + "\r")
+                t.expect(expected)
+        assert goals(root, env, "list")["goals"] == []
+    print("ok  CLI and TUI explain invalid intervals without queuing goals")
+
+
 def test_queued_intervals():
     text = "Report failed imports"
-    for seconds in (None, 3600, 61):
+    for seconds in (None, 3600, 61, 60, 31536000):
         add = ("every", str(seconds), text) if seconds else ("add", text)
         with service(None) as (root, env):
             queued = cli(root, env, "goals", *add)
@@ -501,6 +527,8 @@ def test_queued_intervals():
             with terminal(BIN, root, env) as t:
                 t.send("/goals " + " ".join(add) + "\r")
                 outputs.append(t.expect_all("queued", text, "/goals start"))
+            saved = goals(root, env, "list")["goals"]
+            assert [goal["every"] for goal in saved] == [seconds, seconds]
             for output in outputs:
                 assert "queued" in output and "  due  " not in output
                 if seconds:
@@ -612,6 +640,7 @@ if __name__ == "__main__":
     if "--ssh" in sys.argv:
         test_unknown_remote()
         sys.exit(0)
+    test_invalid_intervals()
     test_queued_intervals()
     test_foreground_goals()
     test_goal_steps()
