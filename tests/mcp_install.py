@@ -543,6 +543,12 @@ def test_host_path():
             s.install()
             assert s.config()[1] == ours(host)
             assert "already configured" in s.install().stdout
+            # An empty entry of PATH is the current folder.
+            s.shell(REMOVE[host])
+            s.env["PATH"] = "missing:"
+            assert s.install(dry=True, cwd=s.bin).stdout.startswith("Would register")
+            s.install(cwd=s.bin)
+            assert s.config()[1] == ours(host)
             # Starting a script fails if its interpreter is gone. The next folder may help.
             s.shell(REMOVE[host])
             old = s.root / "old" / host
@@ -704,6 +710,41 @@ def test_codex_folder():
         assert s.config()[1] == ours("codex")
         assert "already configured" in s.install().stdout
     print("ok  MCP registration in a relative Codex folder")
+
+
+def test_settings_folder():
+    """Tiny has to look where the host will write, or refuse."""
+    latin = os.fsdecode(b"caf\xe9")  # not UTF-8
+    for host in HOSTS:
+        with setup(host) as s:
+            for change, expected in (
+                (
+                    {FOLDER[host]: str(s.root / latin)},
+                    "expected a UTF-8 settings folder",
+                ),
+                ({"HOME": str(s.root / latin)}, "expected a UTF-8 settings folder"),
+                ({"HOME": ""}, "HOME is empty"),
+            ):
+                usual = dict(s.env)
+                s.env.update(change)
+                for dry in (True, False):
+                    run = s.install(dry=dry, status=1)
+                    assert expected in run.stderr and run.stdout == "", run
+                assert s.calls() == [], change
+                s.env = usual
+            # An empty variable counts as none.
+            s.env[FOLDER[host]] = ""
+            s.install()
+            assert s.config()[1] == ours(host)
+            assert "already configured" in s.install().stdout
+        with setup(host, custom=True) as s:
+            s.env["HOME"] = ""
+            s.install()
+            assert s.config()[1] == ours(host)
+            assert "already configured" in s.install().stdout
+    print(
+        "ok  MCP registration refuses a settings folder that hosts may read otherwise"
+    )
 
 
 def test_codex_preview():
@@ -904,6 +945,7 @@ if __name__ == "__main__":
         test_codex_project()
         test_version_manager()
         test_codex_folder()
+        test_settings_folder()
         test_codex_preview()
         test_arguments()
         test_rules(awkward, chosen.first, chosen.seeds)

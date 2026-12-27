@@ -231,12 +231,23 @@ fn executable(_: &Path) -> bool {
 }
 
 fn folder(key: &str, default: &str) -> Result<PathBuf> {
-    Ok(match env::var_os(key).filter(|s| !s.is_empty()) {
+    let dir = match env::var_os(key).filter(|s| !s.is_empty()) {
         Some(value) => PathBuf::from(value),
-        None => env::home_dir()
-            .context("cannot locate home directory")?
-            .join(default),
-    })
+        None => {
+            // Pi would use the current folder, others the home folder of the account.
+            let empty = env::var_os("HOME").is_some_and(|home| home.is_empty());
+            ensure!(!empty, "HOME is empty. Set it to your home folder");
+            env::home_dir()
+                .context("cannot locate home directory")?
+                .join(default)
+        }
+    };
+    // A host may read other bytes as another folder.
+    ensure!(
+        dir.to_str().is_some(),
+        "expected a UTF-8 settings folder instead of {dir:?}"
+    );
+    Ok(dir)
 }
 
 fn directory(key: &str, default: &str) -> Result<PathBuf> {
