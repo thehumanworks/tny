@@ -3,8 +3,10 @@
 import fcntl
 import hashlib
 import json
+import os
 import shutil
 import subprocess
+import sys
 import threading
 import time
 
@@ -379,6 +381,52 @@ end""")
     print("ok  job removal refuses live and partial work and keeps applied changes")
 
 
+def test_remove_read_only():
+    command = [BIN]
+    if os.geteuid() == 0:
+        # Root passes every permission check unless it gives that up.
+        if not (sys.platform == "linux" and shutil.which("setpriv")):
+            print("skip  read-only job files, run as a regular user or add setpriv")
+            return
+        drop = "-dac_override,-dac_read_search"
+        command = ["setpriv", "--bounding-set", drop, BIN]
+
+    def fixture(h):
+        h.body()
+        answer(h, "ok")
+
+    with service(fixture) as (root, env):
+        cli(root, env, "agent", "define", "worker", "Review")
+        result = cli(root, env, "delegate", "worker", "--background", "review")
+        job = json.loads(result.stdout)["id"]
+        wait(root, env, job)
+        directory = next((root / ".tny").glob(f"workspaces/*/jobs/{job}"))
+        outside = root / "outside"
+        cache = directory / "work-1/cache"
+        sealed = cache / "sealed"
+        for path in [outside, sealed]:
+            path.mkdir(parents=True)
+            (path / "file").write_text("kept")
+        for path in [directory / "work-1/link", cache / "link"]:
+            path.symlink_to(outside)
+        sealed.chmod(0)
+        for path in [cache, outside]:
+            path.chmod(0o555)
+        run = subprocess.run(
+            [*command, "jobs", "remove", job],
+            cwd=root,
+            env=env,
+            capture_output=True,
+            timeout=15,
+            check=False,
+        )
+        assert run.returncode == 0, run.stderr
+        assert not directory.exists()
+        assert outside.stat().st_mode & 0o777 == 0o555
+        assert (outside / "file").read_text() == "kept"
+    print("ok  job removal opens read-only directories and leaves linked ones alone")
+
+
 def test_interrupted_worker():
     started = threading.Event()
     release = threading.Event()
@@ -441,4 +489,5 @@ if __name__ == "__main__":
     test_recovery()
     test_overlapping_jobs()
     test_remove()
+    test_remove_read_only()
     test_interrupted_worker()

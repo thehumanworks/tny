@@ -6,7 +6,12 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{fs, os::unix::fs::DirBuilderExt, path::Path, sync::Arc};
+use std::{
+    fs,
+    os::unix::fs::{DirBuilderExt, PermissionsExt},
+    path::Path,
+    sync::Arc,
+};
 use tny_kernel::{
     controller,
     journal::{self, Session},
@@ -287,6 +292,18 @@ fn releasable(cfg: &Config, root: &Path, dir: &Path, id: &str) -> Result<()> {
     Ok(())
 }
 
+// A worker can leave directories that their owner may not list or change.
+// Links are skipped, so nothing outside the job changes.
+fn open_dirs(path: &Path) -> std::io::Result<()> {
+    if fs::symlink_metadata(path)?.is_dir() {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+        for entry in fs::read_dir(path)? {
+            open_dirs(&entry?.path())?;
+        }
+    }
+    Ok(())
+}
+
 // Every command reads job.json after taking the job's lock, so one that opened
 // the lock file before it was unlinked finds no job.
 fn remove(cfg: &Config, root: &Path, dir: &Path) -> Result<()> {
@@ -310,6 +327,13 @@ fn remove(cfg: &Config, root: &Path, dir: &Path) -> Result<()> {
         fs::File::open(dir)?.sync_all()?;
     }
     fs::remove_dir_all(dir)
+        .or_else(|e| {
+            if e.kind() != std::io::ErrorKind::PermissionDenied {
+                return Err(e);
+            }
+            open_dirs(dir)?;
+            fs::remove_dir_all(dir)
+        })
         .with_context(|| format!("delete {}, then run the command again", dir.display()))
 }
 
