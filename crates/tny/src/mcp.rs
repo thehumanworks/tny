@@ -40,14 +40,15 @@ struct Server {
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Ask {
-    /// Self-contained assignment for Tiny.
+    /// Self-contained assignment for Tiny. Must be nonblank and at most 4 MiB in UTF-8 bytes.
     prompt: String,
-    /// Start a detached job in a private Git snapshot and return its ID immediately.
+    /// Start a detached job in a private Git snapshot and immediately return a job ID for tny_job.
     #[serde(default)]
     background: bool,
-    /// Optional saved agent name for a new turn or job.
+    /// Saved agent name for a new turn or job, not a file path.
     agent: Option<String>,
-    /// Continue a saved foreground turn by explicit ID. Omit to start fresh.
+    /// Resume a foreground turn with an explicit saved session ID, not "last" or a job ID.
+    /// Omit agent. Leave background unset or false. Omit session_id to start fresh.
     session_id: Option<String>,
 }
 
