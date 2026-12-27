@@ -299,11 +299,15 @@ fn unfinished(cfg: &Config, root: &Path, id: &str) -> Result<Option<String>> {
 fn settle(cfg: &Config, dir: &Path, id: &str) -> String {
     let stopped = format!("job {id} stopped partway in {}", cfg.cwd.display());
     match patch::resolvable(cfg, dir) {
-        Ok(()) => format!("{stopped}. Run tny jobs apply {id} or tny jobs revert {id} first."),
-        Err(e) => format!(
-            "{stopped}: {e:#}. Restore that file to either version in tny jobs diff {id}, \
-             or revert the jobs applied since, latest first. Then run tny jobs revert {id}."
-        ),
+        Ok(()) => {
+            format!("{stopped}. Run tny jobs apply {id} or tny jobs revert {id} first.")
+        }
+        Err(e) => {
+            let fix = patch::restore(cfg, dir).ok().flatten();
+            let fix = fix.unwrap_or("Fix that.".into());
+            let fix = fix.trim_start();
+            format!("{stopped}: {e:#}. {fix} Then run tny jobs revert {id}.")
+        }
     }
 }
 

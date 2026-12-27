@@ -209,11 +209,53 @@ fn stamp(meta: &fs::Metadata) -> [i64; 5] {
     ]
 }
 
+/// How to clear the first file that keeps a partway job from being finished or
+/// undone. The saved copies are whole files, unlike the diff.
+pub fn restore(cfg: &Config, dir: &Path) -> Result<Option<String>> {
+    let changes: Vec<Change> = serde_json::from_slice(&fs::read(dir.join("files.json"))?)?;
+    let blobs = dir.join("blobs");
+    for Change {
+        path,
+        before,
+        after,
+    } in changes
+    {
+        let path = cfg.cwd.join(path);
+        let below = || path.ancestors().take_while(|p| *p != cfg.cwd);
+        if !below().any(Path::is_symlink)
+            && [&before, &after]
+                .into_iter()
+                .any(|v| matches_file(&path, &blobs, v.as_ref()).unwrap_or(false))
+        {
+            continue;
+        }
+        // The file itself, or a file or link where its folder was.
+        let blocker = below()
+            .filter(|p| p.is_symlink() || p.exists() && (*p == path || !p.is_dir()))
+            .last();
+        let away = blocker.map(|p| format!("Move {} away.", p.display()));
+        // Without the file, a job that added or deleted it can go on.
+        let (Some(before), Some(after)) = (before, after) else {
+            return Ok(away);
+        };
+        return Ok(Some(format!(
+            "{} Copy {} (original, mode {:o}) or {} (job's version, mode {:o}) to {}.",
+            away.unwrap_or_default(),
+            blobs.join(before.blob).display(),
+            before.mode,
+            blobs.join(after.blob).display(),
+            after.mode,
+            path.display()
+        )));
+    }
+    Ok(None)
+}
+
 fn matches_file(path: &Path, blobs: &Path, version: Option<&Version>) -> Result<bool> {
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(version.is_none()),
-        Err(e) => return Err(e.into()),
+        Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
     };
     let Some(version) = version else {
         return Ok(false);

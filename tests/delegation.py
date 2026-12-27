@@ -4,6 +4,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -342,6 +343,87 @@ end""")
     done = wait(project, env, job)
     assert done["state"] == "done" and done["changes"], done
     return job
+
+
+def test_partway_conflict():
+    with service(None) as (root, env):
+        project = root.resolve() / "project"
+        (project / "folder").mkdir(parents=True)
+        paths = [project / name for name in ["edited", "gone", "folder/file"]]
+        edited, gone, nested = paths
+        folder, added = nested.parent, project / "added"
+
+        def reset():
+            shutil.rmtree(project)
+            folder.mkdir(parents=True)
+            for path in paths:
+                path.write_text("original\n")
+            nested.chmod(0o640)
+
+        def replace_with_link():
+            folder.rename(root / "elsewhere")
+            folder.symlink_to(root / "elsewhere")
+
+        reset()
+        job = edit(
+            project,
+            env,
+            "echo job > edited; rm gone; echo job > added; echo job > folder/file",
+        )
+        record = next((root / ".tny").glob(f"workspaces/*/jobs/{job}/job.json"))
+        data = json.loads(record.read_text())
+        record.write_text(json.dumps({**data, "state": "applying"}))
+
+        def refusal():
+            return cli(project, env, "jobs", "remove", job, status=1).stderr.decode()
+
+        # Following the message works for whatever is in the way.
+        for path, blocker, breaks in [
+            (edited, edited, [lambda: edited.write_text("mine\n")]),
+            (edited, edited, [lambda: edited.chmod(0o600)]),
+            (edited, edited, [edited.unlink, edited.mkdir]),
+            (edited, None, [edited.unlink]),
+            (gone, gone, [lambda: gone.write_text("mine\n")]),
+            (added, added, [lambda: added.write_text("mine\n")]),
+            (nested, None, [lambda: shutil.rmtree(folder)]),
+            (nested, folder, [lambda: shutil.rmtree(folder), folder.touch]),
+            (nested, folder, [replace_with_link]),
+        ]:
+            for version in [0, 1]:
+                reset()
+                for step in breaks:
+                    step()
+                text = refusal()
+                problem, _, advice = text.partition(". ")
+                assert f"job {job} stopped partway" in problem
+                assert str(path) in problem or path == nested and str(folder) in problem
+                assert advice.endswith(f"Then run tny jobs revert {job}.\n"), text
+                away = re.search(r"Move (\S+) away\.", advice)
+                assert (away and away[1]) == (blocker and str(blocker)), text
+                if away:
+                    blocker.rename(root / "away")
+                copies = re.search(
+                    r"Copy (\S+) \(original, mode (\d+)\) or (\S+) "
+                    r"\(job's version, mode (\d+)\) to (\S+)\.",
+                    advice,
+                )
+                assert bool(copies) == (path not in [gone, added]), text
+                if copies:
+                    assert copies[5] == str(path)
+                    path.parent.mkdir(exist_ok=True)
+                    shutil.copyfile(copies[1 + 2 * version], path)
+                    path.chmod(int(copies[2 + 2 * version], 8))
+                    assert path.read_text() == ["original\n", "job\n"][version]
+                assert f"Run tny jobs apply {job} or" in refusal()
+                for left in [root / "away", root / "elsewhere"]:
+                    if left.is_dir() and not left.is_symlink():
+                        shutil.rmtree(left)
+                    else:
+                        left.unlink(missing_ok=True)
+        cli(project, env, "jobs", "revert", job)
+        assert all(path.read_text() == "original\n" for path in paths)
+        assert not added.exists()
+    print("ok  a file that blocks a partway job can be replaced as the message says")
 
 
 def pause(project, env, job, action, ready, early):
@@ -883,6 +965,7 @@ if __name__ == "__main__":
     test_launch_failure()
     test_recovery()
     test_overlapping_jobs()
+    test_partway_conflict()
     test_busy()
     test_edits_while_applying()
     test_changes_around_apply()
