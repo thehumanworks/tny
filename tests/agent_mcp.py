@@ -54,9 +54,15 @@ def connect(process):
     return client
 
 
-def ask_schema(listing):
+def check_tools(listing):
     tools = {tool["name"]: tool for tool in listing["tools"]}
     assert set(tools) == {"tny_ask", "tny_job"}
+    description = tools["tny_ask"]["description"]
+    assert "Can execute commands and edit files" in description
+    assert "ephemeral mode" in description and "session_id is null" in description
+    assert "cannot resume" in description
+    requirement = "a saved local workspace in auto permission mode"
+    assert requirement in description
     schema = tools["tny_ask"]["inputSchema"]
     assert schema["required"] == ["prompt"]
     props = schema["properties"]
@@ -66,12 +72,16 @@ def ask_schema(listing):
     assert "nonblank" in prompt and "at most 4 MiB in UTF-8 bytes" in prompt
     agent = props["agent"]["description"]
     assert "Saved agent name" in agent and "not a file path" in agent
-    assert "job ID for tny_job" in props["background"]["description"]
+    background = props["background"]["description"]
+    assert "private Git snapshot" in background and "job ID for tny_job" in background
+    assert requirement in background
     resume = props["session_id"]["description"]
     assert "foreground" in resume and "explicit saved session ID" in resume
     assert 'not "last" or a job ID' in resume
     assert "Omit agent" in resume and "background unset or false" in resume
-    return schema
+    assert "Omit session_id to start fresh" in resume
+    assert "ephemeral mode" in resume and "cannot resume" in resume
+    return tools
 
 
 def ask(client, **arguments):
@@ -129,6 +139,41 @@ def test_stdio():
             assert client.reply(client.send("ping")) == {}
 
 
+def test_server_modes():
+    turns = 0
+
+    def fixture(h):
+        nonlocal turns
+        turns += 1
+        h.body()
+        answer(h, "done")
+
+    with service(fixture) as (root, env):
+        with server(root, env) as process:
+            saved = ask(connect(process), prompt="save")["structuredContent"]
+            assert saved["session_id"]
+        with server(root, env, "--ephemeral") as process:
+            client = connect(process)
+            fresh = ask(client, prompt="one turn")
+            assert fresh["structuredContent"] == {"output": "done", "session_id": None}
+            resume = ask(client, prompt="continue", session_id=saved["session_id"])
+            assert resume["isError"]
+            assert "cannot resume in ephemeral mode" in str(resume["content"])
+        for args in (
+            ("--ephemeral",),
+            ("--permission-mode", "ask"),
+            ("--remote", "host"),
+        ):
+            with server(root, env, *args) as process:
+                result = ask(connect(process), prompt="task", background=True)
+                assert result["isError"]
+                assert "saved local workspace in auto permission mode" in str(
+                    result["content"]
+                )
+        assert turns == 2
+        assert not list(root.glob(".tny/workspaces/*/jobs/*"))
+
+
 def test_permissions():
     def fixture(h):
         request = h.body()
@@ -144,7 +189,6 @@ def test_permissions():
         client = connect(process)
         assert ask(client, prompt="run")["structuredContent"]["output"] == "finished"
         assert not (root / "forbidden").exists()
-        assert ask(client, prompt="run", background=True)["isError"]
 
 
 def test_background_and_http():
@@ -164,7 +208,7 @@ def test_background_and_http():
         try:
             with server(root, env) as process:
                 client = connect(process)
-                stdio_schema = ask_schema(client.reply(client.send("tools/list")))
+                stdio_tools = check_tools(client.reply(client.send("tools/list")))
                 queued = ask(client, prompt="slow task", background=True)[
                     "structuredContent"
                 ]
@@ -219,7 +263,7 @@ def test_background_and_http():
                 post("initialize", HELLO, 403, Host="untrusted.example")
                 assert post("initialize", HELLO)["serverInfo"]["name"] == "tny"
                 post("notifications/initialized", {}, 202)
-                assert ask_schema(post("tools/list", {})) == stdio_schema
+                assert check_tools(post("tools/list", {})) == stdio_tools
                 status = post(
                     "tools/call", {"name": "tny_job", "arguments": {"id": job["id"]}}
                 )
@@ -234,6 +278,7 @@ def test_background_and_http():
 
 if __name__ == "__main__":
     test_stdio()
+    test_server_modes()
     test_permissions()
     test_background_and_http()
     print("ok  MCP stdio, session resume, permissions, detached job recovery and HTTP")
