@@ -209,8 +209,22 @@ fn stamp(meta: &fs::Metadata) -> [i64; 5] {
     ]
 }
 
+/// Whether an error says that there is nothing at a path.
+pub fn missing(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    matches!(error.kind(), NotFound | NotADirectory)
+}
+
+/// Whether a file could not be looked at. It may still be fine, so this is no
+/// conflict.
+pub fn unreadable(error: &anyhow::Error) -> bool {
+    let cause = error.root_cause().downcast_ref();
+    cause.is_some_and(|e| !missing(e))
+}
+
 /// How to clear the first file that keeps a partway job from being finished or
-/// undone. The saved copies are whole files, unlike the diff.
+/// undone. The saved copies are whole files, unlike the diff. Fails if that
+/// file cannot be read, because it may not be in the way.
 pub fn restore(cfg: &Config, dir: &Path) -> Result<Option<String>> {
     let changes: Vec<Change> = serde_json::from_slice(&fs::read(dir.join("files.json"))?)?;
     let blobs = dir.join("blobs");
@@ -222,11 +236,16 @@ pub fn restore(cfg: &Config, dir: &Path) -> Result<Option<String>> {
     {
         let path = cfg.cwd.join(path);
         let below = || path.ancestors().take_while(|p| *p != cfg.cwd);
-        if !below().any(Path::is_symlink)
-            && [&before, &after]
-                .into_iter()
-                .any(|v| matches_file(&path, &blobs, v.as_ref()).unwrap_or(false))
-        {
+        let mut fits = false;
+        if !below().any(Path::is_symlink) {
+            for version in [&before, &after] {
+                fits |= match matches_file(&path, &blobs, version.as_ref()) {
+                    Err(e) if unreadable(&e) => return Err(e),
+                    found => found.unwrap_or(false),
+                };
+            }
+        }
+        if fits {
             continue;
         }
         // The file itself, or a file or link where its folder was.
@@ -269,7 +288,8 @@ fn matches_file(path: &Path, blobs: &Path, version: Option<&Version>) -> Result<
     if !meta.is_file() || meta.permissions().mode() & 0o777 != version.mode {
         return Ok(false);
     }
-    let expected = fs::read(blobs.join(&version.blob))?;
+    let blob = blobs.join(&version.blob);
+    let expected = fs::read(&blob).with_context(|| format!("read {}", blob.display()))?;
     let found = fs::read(path);
     // Reading a large file takes long enough for an edit to land.
     if stat(path)?.is_none_or(|now| stamp(&now) != stamp(meta)) {
