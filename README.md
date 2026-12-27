@@ -127,7 +127,7 @@ Then restart that agent. It gets a user-level stdio server named `tiny`, which w
 
 To remove the server, run `claude mcp remove --scope user tiny`, `codex mcp remove tiny` or `pi mcp remove tiny`.
 
-The entry holds the path of the `tny` that you ran, so install Tiny at a stable path first. Codex does not pass `OPENAI_API_KEY` to the server. Sign in to ChatGPT in Tiny with `tny login`, or add `env_vars = ["OPENAI_API_KEY"]` to the `tiny` entry in Codex's `config.toml`.
+The entry holds the path of the `tny` that you ran, so install Tiny at a stable path first. Codex passes only a few environment variables to the server, such as `HOME` and `PATH`, and not `OPENAI_API_KEY`. Sign in to ChatGPT in Tiny with `tny login`, or add `env_vars = ["OPENAI_API_KEY"]` to the `tiny` entry in Codex's `config.toml`.
 
 For other clients, register `tny mcp` as a stdio server yourself. Choose the workspace and provider when starting the server. For example, in a client that reads `mcpServers`:
 
