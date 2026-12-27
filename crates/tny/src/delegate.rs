@@ -367,7 +367,8 @@ fn remove(cfg: &Config, root: &Path, dir: &Path) -> Result<()> {
         })
         .with_context(|| {
             format!(
-                "could not delete all of {}. Delete the rest yourself",
+                "could not delete all of {}. A command of the job may still be running there. \
+                 Wait for it or fix the cause, then run this command again",
                 dir.display()
             )
         })

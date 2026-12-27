@@ -921,12 +921,13 @@ def test_remove_waits():
                 assert record.exists() == bool(change)
         assert not directory.exists()
 
-        # A deletion that fails is reported. The user or another run finishes it.
+        # A deletion that fails is reported, and running it again finishes it.
+        # That holds for a full limit as for a command that still writes there.
         directory.mkdir()
         save(data)
         stuck = directory / "work-1"
         error = fail_deletion(project, env, stuck, "jobs", "remove", job)
-        assert f"{directory}. Delete the rest yourself" in error, error
+        assert "Wait for it or fix the cause, then run this command again" in error
         assert json.loads(cli(project, env, "jobs", "list").stdout) == []
         cli(project, env, "jobs", "remove", job)
         assert not directory.exists()
