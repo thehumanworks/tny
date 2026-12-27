@@ -7,9 +7,9 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     env, fs,
-    io::{ErrorKind, Read},
+    io::{self, ErrorKind, Read, Write},
     path::{Component, Path, PathBuf, absolute},
-    process::Command,
+    process::{Command, Output, Stdio},
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -77,15 +77,21 @@ impl Agent {
     }
 
     pub fn register(self, server: &Server) -> Result<()> {
-        let status = self
+        let result = self
             .registration_command(server)
-            .status()
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .output()
             .with_context(|| format!("could not run {} mcp add", self.name()))?;
         ensure!(
-            status.success(),
-            "{} mcp add failed ({status})",
-            self.name()
+            result.status.success(),
+            "{} mcp add failed ({}). To see the cause, run the command that --dry-run shows.\n{}",
+            self.name(),
+            result.status,
+            complaint(&result)
         );
+        // Its warnings. The server is registered, whether or not anyone reads them.
+        _ = io::stderr().write_all(&result.stderr);
         Ok(())
     }
 
@@ -279,10 +285,17 @@ fn codex_servers() -> Result<Vec<Value>> {
         .output()
         .context("could not run codex mcp list --json")?;
     if !result.status.success() {
-        // The causes can quote settings, secrets included.
-        let said = String::from_utf8_lossy(&result.stderr);
-        let said = said.split("Caused by:").next().unwrap_or_default().trim();
-        bail!("codex mcp list failed. Run it to see the cause.\n{said}");
+        bail!(
+            "codex mcp list failed. Run it to see the cause.\n{}",
+            complaint(&result)
+        );
     }
     Ok(serde_json::from_slice(&result.stdout)?)
+}
+
+/// What a failed host said, without the causes. They can quote settings, secrets included.
+fn complaint(result: &Output) -> String {
+    let said = String::from_utf8_lossy(&result.stderr);
+    let said = said.split("Caused by:").next().unwrap_or_default();
+    said.trim().to_owned()
 }

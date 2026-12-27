@@ -92,6 +92,23 @@ def save(entry):
     path.write_text(kept)
 
 
+if name == "codex":
+    # Servers of a project count if it is trusted. A folder's own trust wins over its parents'.
+    trust = config.get("projects", {})
+    if args[:3] == ["mcp", "list", "--json"] and args[3:]:
+        assert args[3] == "-c", args
+        trust |= tomllib.loads(args[4])["projects"]
+    for folder in [Path.cwd(), *Path.cwd().parents]:
+        levels = [trust[str(p)] for p in [folder, *folder.parents] if str(p) in trust]
+        project = folder / ".codex/config.toml"
+        if project.exists() and levels and levels[0]["trust_level"] == "trusted":
+            text_there = project.read_text()
+            try:
+                servers |= tomllib.loads(text_there)["mcp_servers"]
+            except ValueError as error:
+                cause = f"Caused by:\n    {project}: {error}\n{text_there}"
+                sys.exit(f"Error: failed to load bootstrap configuration\n\n{cause}")
+
 if args[:3] == ["mcp", "list", "--json"] and name == "codex":
     print("WARNING: a note that is not part of the list", file=sys.stderr)
     # Codex keeps helpers and locks in its folder.
@@ -101,16 +118,6 @@ if args[:3] == ["mcp", "list", "--json"] and name == "codex":
     notes = path.parent / config.get("model_instructions_file", "")
     if not notes.exists():
         sys.exit(f"Error: failed to load configuration\n\nCaused by: no {notes}")
-    # Servers of a project count if it is trusted. A folder's own trust wins over its parents'.
-    trust = config.get("projects", {})
-    if args[3:]:
-        assert args[3] == "-c", args
-        trust |= tomllib.loads(args[4])["projects"]
-    for folder in [Path.cwd(), *Path.cwd().parents]:
-        levels = [trust[str(p)] for p in [folder, *folder.parents] if str(p) in trust]
-        project = folder / ".codex/config.toml"
-        if project.exists() and levels and levels[0]["trust_level"] == "trusted":
-            servers |= tomllib.loads(project.read_text())["mcp_servers"]
     listed = []
     for server, entry in servers.items():
         kind = {"type": "stdio", "args": [], "env": None, "cwd": None}
@@ -676,6 +683,16 @@ def test_codex_project():
             assert s.config()[1] == ours("codex")
             assert "already configured" in s.install(cwd=folder).stdout
         assert (project / ".codex/config.toml").read_text() == listed
+        # The list leaves the project out, but adding a server reads its settings.
+        (project / ".codex/config.toml").write_text('env = { TOKEN = "sk-secret }\n')
+        s.write(trust)
+        s.calls()
+        run = s.install(cwd=project, status=1)
+        assert "codex mcp add failed (exit status: 1)" in run.stderr, run.stderr
+        assert "failed to load bootstrap" in run.stderr, run.stderr
+        assert "--dry-run" in run.stderr and "sk-secret" not in run.stderr, run.stderr
+        assert len(s.calls()) == 1 and run.stdout == "", run.stdout
+        assert s.settings.read_text() == trust
     print("ok  MCP registration ignores the servers of a Codex project")
 
 
