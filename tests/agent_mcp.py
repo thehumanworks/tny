@@ -86,6 +86,28 @@ def ask(client, **arguments):
     return client.reply(client.send("tools/call", name="tny_ask", arguments=arguments))
 
 
+def watch(client, token, **arguments):
+    """Ask with a progress token. Return the progress messages and the result."""
+    ident = client.send(
+        "tools/call",
+        name="tny_ask",
+        arguments=arguments,
+        _meta={"progressToken": token},
+    )
+    messages, values = [], []
+    while (message := client.receive()).get("method") == "notifications/progress":
+        params = message["params"]
+        assert set(params) == {"progressToken", "progress", "message"}, params
+        assert params["progressToken"] == token
+        values.append(params["progress"])
+        messages.append(params["message"])
+    assert message.get("id") == ident and "result" in message, message
+    assert values == sorted(set(values)), values
+    # Nothing may trail the response.
+    assert client.reply(client.send("ping")) == {}
+    return messages, message["result"]
+
+
 def job(client, job_id, **arguments):
     arguments["id"] = job_id
     return client.reply(client.send("tools/call", name="tny_job", arguments=arguments))
@@ -146,6 +168,57 @@ def test_stdio():
             assert client.reply(client.send("ping")) == {}
 
 
+def test_progress():
+    long = "true " + "é" * 300
+    commands = [
+        "echo one",
+        "printf '\x1b\t\r'\necho two\u2028three",
+        long,
+    ]
+    cut = "echo " + "x" * 194 + "é" * 9
+    commands.append(cut)
+
+    def fixture(h):
+        request = h.body()
+        done = sum(i.get("type") == "function_call_output" for i in request["input"])
+        if "sleep" in str(request["input"]):
+            call(h, "sleep 30", "slow")
+        elif done < len(commands):
+            call(h, commands[done], f"terminal_{done}")
+        else:
+            answer(h, "model text stays private")
+
+    with service(fixture) as (root, env), server(root, env) as process:
+        client = connect(process)
+        for token in ("tok", 7):
+            messages, result = watch(client, token, prompt="run")
+            assert result["structuredContent"]["output"] == "model text stays private"
+            assert len(messages) == len(commands), messages
+            assert messages[0] == "$ echo one"
+            assert messages[1].startswith("$ printf ") and "two" in messages[1]
+            assert messages[2].startswith("$ true é") and messages[2].endswith("é…")
+            # Byte 200 falls inside a character, which is left out whole.
+            assert messages[3] == "$ echo " + "x" * 194 + "…"
+            for message in messages:
+                assert len(message.encode()) <= 205, message
+                assert message.isprintable(), repr(message)
+        session = result["structuredContent"]["session_id"]
+        # Without a token the response is the only traffic.
+        ident = client.send("tools/call", name="tny_ask", arguments={"prompt": "run"})
+        assert client.reply(ident)["structuredContent"]["session_id"] != session
+        assert client.reply(client.send("ping")) == {}
+
+        ident = client.send(
+            "tools/call",
+            name="tny_ask",
+            arguments={"prompt": "sleep"},
+            _meta={"progressToken": "stop"},
+        )
+        assert client.receive()["params"]["message"] == "$ sleep 30"
+        client.write(method="notifications/cancelled", params={"requestId": ident})
+        assert client.reply(client.send("ping")) == {}
+
+
 def test_permissions():
     def fixture(h):
         request = h.body()
@@ -160,6 +233,10 @@ def test_permissions():
     ):
         client = connect(process)
         assert ask(client, prompt="run")["structuredContent"]["output"] == "finished"
+        assert not (root / "forbidden").exists()
+        # A denied command never starts, so there is nothing to report.
+        messages, result = watch(client, "tok", prompt="run")
+        assert messages == [] and result["structuredContent"]["output"] == "finished"
         assert not (root / "forbidden").exists()
         assert ask(client, prompt="run", background=True)["isError"]
 
@@ -283,6 +360,10 @@ def test_background_and_http():
             started.set()
             assert release.wait(10)
             answer(h, "job result")
+        elif "hello" in str(request["input"]) and not any(
+            i.get("type") == "function_call_output" for i in request["input"]
+        ):
+            call(h, "echo hello")
         else:
             answer(h, "HTTP result")
 
@@ -354,15 +435,26 @@ def test_background_and_http():
                     "tools/call", {"name": "tny_ask", "arguments": {"prompt": "hello"}}
                 )
                 assert result["structuredContent"]["output"] == "HTTP result"
+                # post() parses one JSON body, so an event stream would fail here.
+                result = post(
+                    "tools/call",
+                    {
+                        "name": "tny_ask",
+                        "arguments": {"prompt": "hello"},
+                        "_meta": {"progressToken": "tok"},
+                    },
+                )
+                assert result["structuredContent"]["output"] == "HTTP result"
             finally:
                 http.close()
 
 
 if __name__ == "__main__":
     test_stdio()
+    test_progress()
     test_permissions()
     test_job_actions()
     test_background_and_http()
     print(
-        "ok  MCP stdio, session resume, permissions, job review and apply, detached job recovery and HTTP"
+        "ok  MCP stdio, session resume, progress, permissions, job review and apply, detached job recovery and HTTP"
     )

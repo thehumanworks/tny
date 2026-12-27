@@ -15,7 +15,7 @@ use axum::{
 use rmcp::{
     RoleServer, ServiceExt,
     handler::server::wrapper::Parameters,
-    model::CallToolResult,
+    model::{CallToolResult, ProgressNotificationParam},
     schemars,
     service::RequestContext,
     tool, tool_router,
@@ -30,11 +30,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::sync::Arc;
 use tny_kernel::{controller, store};
-use tokio::net::TcpListener;
+use tokio::{net::TcpListener, sync::mpsc};
 
 #[derive(Clone)]
 struct Server {
     cfg: Arc<Config>,
+    http: bool,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -115,6 +116,15 @@ fn job_result(output: delegate::Output) -> Result<CallToolResult> {
     })
 }
 
+/// One bounded line naming a command, without control characters.
+fn running(command: &str) -> String {
+    let end = command.floor_char_boundary(200);
+    let cut = if end < command.len() { "…" } else { "" };
+    // single() leaves the Unicode line and paragraph separators in place.
+    let line = tny_ui::single(&command[..end]).replace(['\u{2028}', '\u{2029}'], " ");
+    format!("$ {line}{cut}")
+}
+
 impl Server {
     async fn job(&self, Job { id, action }: Job) -> Result<CallToolResult> {
         ensure!(
@@ -160,21 +170,52 @@ impl Server {
         }
 
         let mut session = control::open(&cfg, ask.session_id.as_deref())?;
+        // Over HTTP a notification would turn the JSON response into an event stream.
+        let token = context.meta.get_progress_token().filter(|_| !self.http);
+        let wanted = token.is_some();
+        // A client that reads slowly misses updates instead of holding up the turn.
+        let (updates, mut queued) = mpsc::channel::<String>(32);
         // MCP owns stdin and stdout. A caller cannot approve its own commands.
-        let notify: Notify = Arc::new(|notice| {
-            if let Notice::Confirm(_, response) = notice {
+        let notify: Notify = Arc::new(move |notice| match notice {
+            Notice::Confirm(_, response) => {
                 let _ = response.send(false);
             }
+            Notice::Running(command) if wanted => {
+                let _ = updates.try_send(running(&command));
+            }
+            _ => {}
         });
-        let report = Box::pin(agent::turn(
-            &cfg,
-            &mut session,
-            Prompt::new(&cfg, ask.prompt, vec![]),
-            &agent::Inputs::default(),
-            &notify,
-            context.ct.cancelled(),
-        ))
-        .await;
+        let prompt = Prompt::new(&cfg, ask.prompt, vec![]);
+        let turn = async move {
+            let inputs = agent::Inputs::default();
+            let stop = context.ct.cancelled();
+            let report = Box::pin(agent::turn(
+                &cfg,
+                &mut session,
+                prompt,
+                &inputs,
+                &notify,
+                stop,
+            ))
+            .await;
+            drop(notify); // Closes the channel, which ends forwarding.
+            report
+        };
+        // Each send is awaited here, so no progress can follow the response.
+        let forward = async {
+            let Some(token) = token else { return };
+            let mut progress = 0.0;
+            while let Some(message) = queued.recv().await {
+                progress += 1.0;
+                let update = ProgressNotificationParam::new(token.clone(), progress);
+                // Progress is advisory: a cancelled request or a closed client is fine.
+                let _ = context
+                    .peer
+                    .notify_progress(update.with_message(message))
+                    .await;
+            }
+        };
+        let (report, ()) = tokio::join!(turn, forward);
         let mut result = json!({"session_id":report.session_id, "output":report.output});
         if let Some(error) = report.error {
             result["error"] = json!(error);
@@ -190,7 +231,10 @@ pub async fn serve(cfg: Config, args: &Args) -> Result<()> {
         args.resume.is_none() && args.harness.is_none() && args.attach.is_empty(),
         "use tny mcp --help for supported options"
     );
-    let server = Server { cfg: Arc::new(cfg) };
+    let server = Server {
+        cfg: Arc::new(cfg),
+        http: args.http,
+    };
     if !args.http {
         server.serve(stdio_pipes()).await?.waiting().await?;
         return Ok(());
