@@ -426,6 +426,31 @@ def test_host_errors():
     print("ok  MCP registration reports a missing or failing host")
 
 
+def test_codex_project():
+    """Codex also lists the servers of a trusted project, which are not the user's."""
+    with setup("codex") as s:
+        project = s.root / "project"
+        (project / ".codex").mkdir(parents=True)
+        (s.bin / "user").mkdir()
+        (s.bin / "codex").rename(s.bin / "user/codex")
+        listed = [{"name": "tiny", "enabled": True, "transport": ours("codex")}]
+        (s.bin / "codex").write_text(
+            f"#!/bin/sh\nif [ -d .codex ] && [ $2 = list ]; then echo '{json.dumps(listed)}'\n"
+            'else exec "${0%/*}/user/codex" "$@"; fi\n'
+        )
+        (s.bin / "codex").chmod(0o755)
+        plan = s.install(dry=True, cwd=project).stdout
+        assert plan.startswith("Would register"), plan
+        s.install(cwd=project)
+        assert s.config()[1] == ours("codex")
+        # Tiny and Codex would resolve this in different folders.
+        s.env["CODEX_HOME"] = "settings"
+        run = s.install(status=1, cwd=project)
+        assert "CODEX_HOME must be an absolute" in run.stderr, run.stderr
+        assert [path.name for path in project.iterdir()] == [".codex"]
+    print("ok  MCP registration ignores the servers of a Codex project")
+
+
 def test_arguments():
     with setup("claude") as s:
         agent = ["mcp", "install", "--agent", "claude"]
@@ -587,5 +612,6 @@ if __name__ == "__main__":
         test_serves_project()
         test_refusals()
         test_host_errors()
+        test_codex_project()
         test_arguments()
         test_rules(awkward, chosen.first, chosen.seeds)

@@ -109,6 +109,7 @@ impl Agent {
     }
 
     fn current(self, name: &str) -> Result<Option<Value>> {
+        let path = self.settings()?;
         if self == Self::Codex {
             // Ask Codex to parse its TOML. Never echo other servers' configuration.
             let servers = codex_servers()?;
@@ -125,7 +126,6 @@ impl Agent {
             }
             return Ok(None);
         }
-        let path = self.settings()?;
         let data = match fs::read(&path) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
@@ -188,6 +188,8 @@ pub fn pi_dir() -> Result<PathBuf> {
 fn codex_servers() -> Result<Vec<Value>> {
     let result = Command::new("codex")
         .args(["mcp", "list", "--json"])
+        // In a trusted project the list would include servers of the project.
+        .current_dir("/")
         .output()
         .context("could not run codex mcp list --json")?;
     if !result.status.success() {
