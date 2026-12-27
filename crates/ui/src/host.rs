@@ -42,6 +42,14 @@ impl Agent {
         }
     }
 
+    /// The host's program, as a shell would find it.
+    pub fn program(self) -> Result<PathBuf> {
+        let mut paths = on_path(self.name()).into_iter();
+        paths
+            .find(|path| path.is_file() && executable(path))
+            .with_context(|| format!("could not run {}: no such program on PATH", self.name()))
+    }
+
     /// The host command that removes a server.
     pub fn removal(self, server: &str) -> String {
         let scope = if self == Self::Claude {
@@ -69,8 +77,8 @@ impl Agent {
     }
 
     pub fn register(self, server: &Server) -> Result<()> {
-        let status = self
-            .registration_command(server)
+        let status = Command::new(self.program()?)
+            .args(self.registration_command(server).get_args())
             .status()
             .with_context(|| format!("could not run {} mcp add", self.name()))?;
         ensure!(
@@ -171,8 +179,22 @@ pub fn this_program() -> Result<String> {
     Ok(real.into())
 }
 
+#[cfg(unix)]
+fn executable(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    // SAFETY: access only reads the terminated string.
+    std::ffi::CString::new(path.as_os_str().as_bytes())
+        .is_ok_and(|path| unsafe { libc::access(path.as_ptr(), libc::X_OK) == 0 })
+}
+
+#[cfg(not(unix))]
+fn executable(_: &Path) -> bool {
+    true
+}
+
 fn on_path(name: impl AsRef<Path>) -> Vec<PathBuf> {
-    let path = env::var_os("PATH").unwrap_or_default();
+    // Without PATH, search where execvp does.
+    let path = env::var_os("PATH").unwrap_or_else(|| "/bin:/usr/bin".into());
     env::split_paths(&path)
         .filter_map(|dir| absolute(dir.join(&name)).ok())
         .collect()
@@ -195,7 +217,8 @@ pub fn pi_dir() -> Result<PathBuf> {
 }
 
 fn codex_servers() -> Result<Vec<Value>> {
-    let result = Command::new("codex")
+    // Codex runs in another folder, where a relative PATH would lead elsewhere.
+    let result = Command::new(Agent::Codex.program()?)
         .args(["mcp", "list", "--json"])
         // In a trusted project the list would include servers of the project.
         .current_dir("/")

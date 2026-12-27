@@ -6,7 +6,9 @@ can protect it.
 """
 
 import argparse
+import ctypes
 import json
+import os
 import random
 import re
 import shlex
@@ -443,6 +445,25 @@ def test_refusals():
     print("ok  MCP registration refuses other entries and settings it cannot read")
 
 
+def drop_override():
+    """Make file modes count for root too, as they do for anyone else."""
+    if os.geteuid() == 0:
+        PR_CAPBSET_DROP, CAP_DAC_OVERRIDE = 24, 1
+        assert ctypes.CDLL(None).prctl(PR_CAPBSET_DROP, CAP_DAC_OVERRIDE, 0, 0, 0) == 0
+
+
+def test_relative_path():
+    """PATH can hold a relative folder, such as node_modules/.bin."""
+    for host in HOSTS:
+        with setup(host) as s:
+            s.env["PATH"] = "missing:bin"
+            assert s.install(dry=True).stdout.startswith("Would register")
+            s.install()
+            assert s.config()[1] == ours(host)
+            assert "already configured" in s.install().stdout
+    print("ok  MCP registration finds the host in a relative folder")
+
+
 def test_host_errors():
     for host in HOSTS:
         with setup(host) as s:
@@ -455,12 +476,17 @@ def test_host_errors():
             assert "configured" not in run.stdout and s.files() == before
             (s.bin / "broken").unlink()
 
-            (s.bin / host).chmod(0o644)
-            for missing in (False, True):
-                if missing:
-                    (s.bin / host).unlink()
+            program = s.bin / host
+            # In turn: not executable, executable for others only, a folder and missing.
+            for change in (
+                lambda program=program: program.chmod(0o644),
+                lambda program=program: program.chmod(0o611),
+                lambda program=program: (program.unlink(), program.mkdir()),
+                lambda program=program: program.rmdir(),
+            ):
+                change()
                 for dry in (True, False):
-                    run = s.install(dry=dry, status=1)
+                    run = s.install(dry=dry, status=1, preexec_fn=drop_override)
                     assert f"could not run {host}" in run.stderr, run.stderr
                     assert run.stdout == "" and s.files() == before
 
@@ -685,6 +711,7 @@ if __name__ == "__main__":
         test_serves_project()
         test_refusals()
         test_host_errors()
+        test_relative_path()
         test_codex_project()
         test_arguments()
         test_rules(awkward, chosen.first, chosen.seeds)
