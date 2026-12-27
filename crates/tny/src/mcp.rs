@@ -172,15 +172,16 @@ impl Server {
         let mut session = control::open(&cfg, ask.session_id.as_deref())?;
         // Over HTTP a notification would turn the JSON response into an event stream.
         let token = context.meta.get_progress_token().filter(|_| !self.http);
-        // Room for 128 full batches, far more than a client that keeps up falls behind.
-        // One that stops reading misses the rest and holds under 2 MB of short lines.
+        // Room for a burst of 128 full batches, under 2 MB of short lines. A turn never
+        // waits, so a client that stops reading misses the rest. So can one that keeps
+        // up, if several asks at once each start more instant commands than this.
         let (updates, mut queued) = mpsc::channel(4096);
         // MCP owns stdin and stdout. A caller cannot approve its own commands.
         let notify: Notify = Arc::new(move |notice| match notice {
             Notice::Confirm(_, response) => {
                 let _ = response.send(false);
             }
-            Notice::Running(command) => {
+            Notice::Running(command) | Notice::Delegated(command) => {
                 let _ = updates.try_send(running(&command));
             }
             _ => {}

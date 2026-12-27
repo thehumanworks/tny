@@ -225,67 +225,128 @@ end"""
         assert messages == [f"$ echo {i}" for i in range(1, 33)], messages
 
 
+def test_delegate():
+    """A long delegate is one command of its parent, so its own must be heard too."""
+
+    def fixture(h):
+        items = h.body()["input"]
+        done = sum(i.get("type") == "function_call_output" for i in items)
+        if "child task" in str([i for i in items if i.get("role") == "user"]):
+            commands, text = ["echo one", "echo two"], "child done"
+        else:
+            commands = ["tny delegate worker 'child task'", "echo after"]
+            text = "parent done"
+        if done < len(commands):
+            call(h, commands[done], f"terminal_{done}")
+        else:
+            answer(h, text)
+
+    with service(fixture) as (root, env):
+        cli(root, env, "agent", "define", "worker", "Work")
+        with server(root, env) as process:
+            messages, result = watch(connect(process), "tok", prompt="run")
+    assert result["structuredContent"]["output"] == "parent done", result
+    assert messages == [
+        "$ tny delegate worker 'child task'",
+        "$ echo one",
+        "$ echo two",
+        "$ echo after",
+    ], messages
+
+
+# The prompt is how many full batches to start. Built-in commands finish without ever
+# letting other work run in between.
+BURST = """
+return function(e)
+  if #e.commands > 0 then return {run=e.commands} end
+  local batches = tonumber(e.text) or 0
+  if e.step == batches then return {run={"touch ended"}} end
+  if e.step > batches then return {answer="done"} end
+  local commands = {}
+  for i = 1, 32 do commands[i] = "tny context list " .. e.step * 32 + i end
+  return {run=commands}
+end"""
+# The server queues this many updates for a client that has fallen behind.
+QUEUE = 4096
+
+
+@contextmanager
+def burst():
+    with service(lambda h: None) as (root, env):
+        (root / "burst.lua").write_text(BURST)
+        with server(root, env, "--ephemeral", "--agent", "./burst.lua") as process:
+            yield connect(process), root / "ended"
+
+
+def announced(batches):
+    commands = [f"$ tny context list {i}" for i in range(1, batches * 32 + 1)]
+    return [*commands, "$ touch ended"]
+
+
 def test_quick_commands():
     """A client that keeps up hears of every command, however quickly they start."""
     asks, batches = 6, 4
-    # Built-in commands finish without ever letting other work run in between.
-    controller = f"""
-return function(e)
-  if #e.commands > 0 then return {{run=e.commands}} end
-  if e.step >= {batches} then return {{answer="done"}} end
-  local commands = {{}}
-  for i = 1, 32 do commands[i] = "tny context list " .. e.step * 32 + i end
-  return {{run=commands}}
-end"""
-    expected = [f"$ tny context list {i}" for i in range(1, batches * 32 + 1)]
+    with burst() as (client, _):
+        # Far more than the queue holds, so the updates must go out during the turn.
+        messages, result = watch(client, "alone", prompt="150")
+        assert result["structuredContent"]["output"] == "done", result
+        assert messages == announced(150), len(messages)
 
-    with service(lambda h: None) as (root, env):
-        (root / "quick.lua").write_text(controller)
-        with server(root, env, "--agent", "./quick.lua") as process:
-            client = connect(process)
-            messages, result = watch(client, "alone", prompt="run")
-            assert result["structuredContent"]["output"] == "done", result
-            assert messages == expected, len(messages)
+        waiting = {}
+        for token in range(asks):
+            ident = client.send(
+                "tools/call",
+                name="tny_ask",
+                arguments={"prompt": str(batches)},
+                _meta={"progressToken": token},
+            )
+            waiting[ident] = token
+        updates = {token: [] for token in range(asks)}
+        while waiting:
+            message = client.receive()
+            if message.get("method") == "notifications/progress":
+                params = message["params"]
+                assert params["progressToken"] in waiting.values(), message
+                updates[params["progressToken"]].append(params["message"])
+            else:
+                result = message["result"]["structuredContent"]
+                assert result["output"] == "done", message
+                token = waiting.pop(message["id"])
+                assert updates[token] == announced(batches), len(updates[token])
+        assert client.reply(client.send("ping")) == {}
 
-            started = {}
-            for token in range(asks):
-                ident = client.send(
-                    "tools/call",
-                    name="tny_ask",
-                    arguments={"prompt": "run"},
-                    _meta={"progressToken": token},
-                )
-                started[ident] = token
-            updates = {token: [] for token in range(asks)}
-            while started:
-                message = client.receive()
-                if message.get("method") == "notifications/progress":
-                    params = message["params"]
-                    assert params["progressToken"] in started.values(), message
-                    updates[params["progressToken"]].append(params["message"])
-                else:
-                    result = message["result"]["structuredContent"]
-                    assert result["output"] == "done", message
-                    token = started.pop(message["id"])
-                    assert updates[token] == expected, (token, len(updates[token]))
-            assert client.reply(client.send("ping")) == {}
+
+def test_full_queue():
+    """A stuck client misses updates past a full queue, and the turn still ends."""
+    batches = QUEUE // 32 + 4
+    with burst() as (client, ended):
+        # Unread listings fill the pipe ahead of the updates.
+        listings = {client.send("tools/list") for _ in range(100)}
+        ident = client.send(
+            "tools/call",
+            name="tny_ask",
+            arguments={"prompt": str(batches)},
+            _meta={"progressToken": "tok"},
+        )
+        deadline = time.monotonic() + 120
+        while not ended.exists():
+            assert time.monotonic() < deadline, "the turn waits for its client"
+            time.sleep(0.05)
+        updates = []
+        while (message := client.receive()).get("id") != ident:
+            if message.get("method") == "notifications/progress":
+                updates.append(message["params"]["message"])
+            else:
+                listings.remove(message["id"])
+        assert message["result"]["structuredContent"]["output"] == "done", message
+        assert updates == announced(batches)[: len(updates)]
+        assert QUEUE <= len(updates) < batches * 32, len(updates)
+        assert not listings and client.reply(client.send("ping")) == {}
 
 
 def test_stuck_client():
     """A client that stops reading must not hold up a turn or its cancellation."""
-    # More commands than the server queues for a client, in full batches.
-    steps = 132 * 32
-    controller = f"""
-return function(e)
-  if #e.commands > 0 then return {{run=e.commands}} end
-  if e.text == "run" and e.step * 32 < {steps} then
-    local commands = {{}}
-    for i = 0, 31 do commands[i + 1] = "tny context list " .. e.step * 32 + i end
-    return {{run=commands}}
-  end
-  if e.kind == "reply" then return {{answer=e.text}} end
-  return {{infer=true}}
-end"""
+    steps = 40
     reached = threading.Event()
 
     def fixture(h):
@@ -293,20 +354,16 @@ end"""
         done = sum(i.get("type") == "function_call_output" for i in request["input"])
         if "resume" in str(request["input"]):
             answer(h, "resumed")
-        elif "sleep" in str(request["input"]):
-            if done:
-                reached.set()
-            call(h, "sleep 30" if done else "echo 0", f"terminal_{done}")
+        elif "sleep" in str(request["input"]) and done:
+            reached.set()
+            call(h, "sleep 30", "slow")
+        elif done < steps:
+            call(h, f"echo {done}", f"terminal_{done}")
         else:
-            assert done == steps, done
             reached.set()
             answer(h, "finished")
 
-    with (
-        service(fixture) as (root, env),
-        server(root, env, "--agent", "./burst.lua") as process,
-    ):
-        (root / "burst.lua").write_text(controller)
+    with service(fixture) as (root, env), server(root, env) as process:
         client = connect(process)
 
         def start(prompt):
@@ -317,7 +374,7 @@ end"""
                 arguments={"prompt": prompt},
                 _meta={"progressToken": prompt},
             )
-            assert reached.wait(60)
+            assert reached.wait(10)
             return ident
 
         def released():
@@ -341,8 +398,8 @@ end"""
         client.write(method="notifications/cancelled", params={"requestId": cancelled})
         released()
 
-        # Reading again finds the oldest updates, then the response, and nothing
-        # for the cancelled call.
+        # Reading again finds every update, then the response, and nothing for the
+        # cancelled call.
         last = client.send("ping")
         updates, answered = [], set()
         while not {finished, last} <= answered:
@@ -354,10 +411,7 @@ end"""
             else:
                 answered.add(message["id"])
         assert answered == {*listings, finished, last}, answered
-        assert updates == [f"$ tny context list {i}" for i in range(len(updates))], (
-            updates
-        )
-        assert 0 < len(updates) < steps, len(updates)
+        assert updates == [f"$ echo {i}" for i in range(steps)], updates
         assert client.reply(client.send("ping")) == {}
 
 
@@ -594,11 +648,13 @@ def test_background_and_http():
 if __name__ == "__main__":
     test_stdio()
     test_progress()
+    test_delegate()
     test_quick_commands()
+    test_full_queue()
     test_stuck_client()
     test_permissions()
     test_job_actions()
     test_background_and_http()
     print(
-        "ok  MCP stdio, session resume, progress, stuck clients, permissions, job review and apply, detached job recovery and HTTP"
+        "ok  MCP stdio, session resume, progress, delegates, full queues, stuck clients, permissions, job review and apply, detached job recovery and HTTP"
     )

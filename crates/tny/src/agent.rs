@@ -23,6 +23,8 @@ pub enum Notice {
     Text(String),
     Message(String),
     Running(String),
+    /// A command started by a foreground delegate, while the parent's own still runs.
+    Delegated(String),
     Receipt {
         command: String,
         ok: bool,

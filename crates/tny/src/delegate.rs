@@ -56,10 +56,10 @@ async fn run(
     session.install(source)?;
     // A child's text belongs in the terminal receipt, not the parent's stream.
     let parent = parent.clone();
-    let notify: Notify = Arc::new(move |notice| {
-        if matches!(notice, Notice::Confirm(..)) {
-            parent(notice);
-        }
+    let notify: Notify = Arc::new(move |notice| match notice {
+        Notice::Confirm(..) => parent(notice),
+        Notice::Running(command) => parent(Notice::Delegated(command)),
+        _ => {}
     });
     let report = Box::pin(agent::turn(
         &cfg,
