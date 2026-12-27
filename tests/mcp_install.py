@@ -16,7 +16,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 import tomllib
@@ -44,7 +46,7 @@ FOLDER = {
 FOLDER_NAME = """it's "my" $HOME `x` \\ 界"""
 
 HOST = r"""
-import json, os, re, sys, tomllib
+import json, os, re, sys, tomllib, urllib.request
 from pathlib import Path
 
 name, args, here = Path(sys.argv[0]).name, sys.argv[1:], Path(sys.argv[0]).parent
@@ -60,6 +62,8 @@ if name == "claude":
     folder = Path(os.environ.get(key) or Path(os.environ["HOME"]) / ".claude")
     if (folder / ".config.json").exists():
         path = folder / ".config.json"
+if name == "codex" and os.environ.get(key) and not path.parent.is_dir():
+    sys.exit(f"Error: CODEX_HOME points to {str(path.parent)!r}, which does not exist")
 if (here / "broken").exists():
     sys.exit("the host has a problem")
 try:
@@ -90,6 +94,19 @@ def save(entry):
 
 if args == ["mcp", "list", "--json"] and name == "codex":
     print("WARNING: a note that is not part of the list", file=sys.stderr)
+    # Codex keeps helpers and locks in its folder and asks each HTTP server for its sign-in.
+    for folder in ("tmp", "mcp-oauth-locks"):
+        (path.parent / folder).mkdir(parents=True, exist_ok=True)
+        (path.parent / folder / "file").touch()
+    notes = path.parent / config.get("model_instructions_file", "")
+    if not notes.exists():
+        sys.exit(f"Error: failed to load configuration\n\nCaused by: no {notes}")
+    for entry in servers.values():
+        if entry.get("url", "").startswith("http://127.0.0.1:"):
+            try:
+                urllib.request.urlopen(entry["url"], timeout=5).close()
+            except OSError:
+                pass
     listed = []
     for server, entry in servers.items():
         kind = {"type": "stdio", "args": [], "env": None, "cwd": None}
@@ -144,6 +161,9 @@ class Setup:
             folder = self.home / "custom settings"
             self.env[FOLDER[host]] = str(folder)
             self.settings = folder / Path(FILE[host]).name
+            if host == "codex":
+                # Codex refuses a CODEX_HOME that does not exist.
+                folder.mkdir()
 
     def write(self, text):
         self.settings.parent.mkdir(parents=True, exist_ok=True)
@@ -600,12 +620,56 @@ def test_codex_project():
         assert plan.startswith("Would register"), plan
         s.install(cwd=project)
         assert s.config()[1] == ours("codex")
-        # Tiny and Codex would resolve this in different folders.
-        s.env["CODEX_HOME"] = "settings"
-        run = s.install(status=1, cwd=project)
-        assert "CODEX_HOME must be an absolute" in run.stderr, run.stderr
-        assert [path.name for path in project.iterdir()] == [".codex"]
     print("ok  MCP registration ignores the servers of a Codex project")
+
+
+def test_codex_folder():
+    """Codex takes a relative folder, but only one that exists."""
+    with setup("codex") as s:
+        s.env["CODEX_HOME"] = "relative"
+        for dry in (True, False):
+            assert "CODEX_HOME" in s.install(dry=dry, status=1).stderr
+        s.settings = s.root / "relative/config.toml"
+        s.write(settings("codex", OTHER))
+        assert s.install(dry=True).stdout.startswith("Would register")
+        s.install()
+        assert s.config()[1] == ours("codex")
+        assert "already configured" in s.install().stdout
+    print("ok  MCP registration in a relative Codex folder")
+
+
+def test_codex_preview():
+    """Codex writes files and contacts the user's servers when it lists them."""
+    asked = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            asked.append(self.path)
+            self.send_error(404)
+
+        def log_message(self, *_):
+            pass
+
+    with setup("codex") as s, HTTPServer(("127.0.0.1", 0), Handler) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        temporary = s.root / "temporary"
+        temporary.mkdir()
+        s.env |= {"TMPDIR": str(temporary), "no_proxy": "*"}
+        web = {"web": {"url": f"http://127.0.0.1:{server.server_port}/mcp"}}
+        # A setting that names a file beside config.toml.
+        s.write(settings("codex", web, {"model_instructions_file": "notes.md"}))
+        (s.settings.parent / "notes.md").touch()
+        for old in ("tmp", "mcp-oauth-locks"):
+            (s.settings.parent / old).mkdir()
+        before = s.files()
+        assert s.install(dry=True).stdout.startswith("Would register")
+        assert s.files() == before and not asked, asked
+        s.install()
+        assert not asked and not list(temporary.iterdir())
+        s.env["TMPDIR"] = "temporary"
+        assert "already configured" in s.install().stdout
+        server.shutdown()
+    print("ok  MCP preview for Codex writes nothing and contacts no server")
 
 
 def test_arguments():
@@ -782,5 +846,7 @@ if __name__ == "__main__":
         test_relative_path()
         test_expansion()
         test_codex_project()
+        test_codex_folder()
+        test_codex_preview()
         test_arguments()
         test_rules(awkward, chosen.first, chosen.seeds)

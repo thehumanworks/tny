@@ -104,14 +104,21 @@ impl Agent {
                     directory("CLAUDE_CONFIG_DIR", "")?.join(".claude.json")
                 }
             }
-            Self::Codex => directory("CODEX_HOME", ".codex")?.join("config.toml"),
+            Self::Codex => match env::var_os("CODEX_HOME").filter(|s| !s.is_empty()) {
+                // Codex takes a relative folder too, but only one that exists.
+                Some(dir) => Path::new(&dir)
+                    .canonicalize()
+                    .with_context(|| format!("cannot open CODEX_HOME {dir:?}"))?,
+                None => directory("CODEX_HOME", ".codex")?,
+            }
+            .join("config.toml"),
         })
     }
 
     fn current(self, name: &str, path: &Path) -> Result<Option<Value>> {
         if self == Self::Codex {
             // Ask Codex to parse its TOML. Never echo other servers' configuration.
-            for mut server in codex_servers()? {
+            for mut server in codex_servers(path.parent().unwrap_or(path))? {
                 let found = server["name"]
                     .as_str()
                     .context("unexpected Codex MCP entry")?;
@@ -249,19 +256,61 @@ pub fn pi_dir() -> Result<PathBuf> {
     directory("PI_CODING_AGENT_DIR", ".pi/agent")
 }
 
-fn codex_servers() -> Result<Vec<Value>> {
-    // Codex runs in another folder, where a relative PATH would lead elsewhere.
-    let result = Command::new(Agent::Codex.program()?)
-        .args(["mcp", "list", "--json"])
-        // In a trusted project the list would include servers of the project.
-        .current_dir("/")
-        .output()
-        .context("could not run codex mcp list --json")?;
+fn codex_servers(home: &Path) -> Result<Vec<Value>> {
+    // Even to list servers, Codex writes to its folder and contacts them. Give it a folder of
+    // its own that links to the user's files, and a proxy that nothing listens on.
+    let own = absolute(env::temp_dir())?.join(format!("tny-codex-{}", std::process::id()));
+    fs::create_dir(&own).with_context(|| format!("could not create {}", own.display()))?;
+    let result = link_files(home, &own).and_then(|()| {
+        let mut list = Command::new(Agent::Codex.program()?);
+        for (key, value) in [
+            ("http_proxy", "http://127.0.0.1:1"),
+            ("https_proxy", "http://127.0.0.1:1"),
+            ("all_proxy", "http://127.0.0.1:1"),
+            ("no_proxy", ""),
+        ] {
+            list.env(key, value).env(key.to_uppercase(), value);
+        }
+        list.args(["mcp", "list", "--json"])
+            .env("CODEX_HOME", &own)
+            // In a trusted project the list would include servers of the project.
+            .current_dir("/")
+            .output()
+            .context("could not run codex mcp list --json")
+    });
+    fs::remove_dir_all(&own)?;
+    let result = result?;
     if !result.status.success() {
-        // The causes can quote settings, secrets included.
+        // The causes can quote settings, secrets included. Warnings are about the folder above.
         let said = String::from_utf8_lossy(&result.stderr);
-        let said = said.split("Caused by:").next().unwrap_or_default().trim();
-        bail!("codex mcp list failed. Run it to see the cause.\n{said}");
+        let said = said.split("Caused by:").next().unwrap_or_default();
+        let said: Vec<_> = said
+            .lines()
+            .filter(|line| !line.is_empty() && !line.starts_with("WARNING:"))
+            .collect();
+        bail!(
+            "codex mcp list failed. Run it to see the cause.\n{}",
+            said.join("\n")
+        );
     }
     Ok(serde_json::from_slice(&result.stdout)?)
+}
+
+fn link_files(from: &Path, to: &Path) -> Result<()> {
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
+    #[cfg(windows)]
+    use std::os::windows::fs::symlink_file as symlink;
+    let files = match fs::read_dir(from) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        files => files?,
+    };
+    for file in files {
+        let name = file?.file_name();
+        // Codex writes to these two.
+        if name != "tmp" && name != "mcp-oauth-locks" {
+            symlink(from.join(&name), to.join(&name))?;
+        }
+    }
+    Ok(())
 }
