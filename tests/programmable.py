@@ -366,6 +366,25 @@ def test_interrupted_session_removal():
         remove()
         assert not mail.exists()
 
+        # Senders can add letters while the removal deletes the others. One in
+        # the way of the last step is likely, so a few rounds meet it.
+        for _ in range(5):
+            mail.mkdir()
+            for n in range(1000):
+                (mail / f"{n}.json").write_text(text)
+            directory.mkdir()
+            (directory / "session.json").write_text(info)
+            with subprocess.Popen(
+                [BIN, "sessions", "remove", victim], cwd=root, env=env
+            ) as process:
+                while directory.exists() and process.poll() is None:
+                    pass
+                with contextlib.suppress(FileNotFoundError):
+                    for n in range(90):
+                        (mail / f"late-{n}.json").write_text(text)
+            assert process.returncode == 0
+            assert not directory.exists() and not mail.exists()
+
         # Hold a sender at each read of the session list with a pipe.
         directory.mkdir()
         (directory / "events.jsonl").touch()

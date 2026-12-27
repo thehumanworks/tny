@@ -77,11 +77,17 @@ pub fn not_link(path: &Path) -> Result<()> {
     );
     Ok(())
 }
-// Peer mail addressed to a removed session has no other reader.
+// Peer mail addressed to a removed session has no other reader. A sender that
+// listed the session earlier can still add to the folder while this empties it.
 fn remove_mail(dir: &Path) -> Result<()> {
-    match fs::remove_dir_all(dir) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
-        _ => Ok(()),
+    use std::io::ErrorKind::{DirectoryNotEmpty, NotFound};
+    let mut tries = 0..100;
+    loop {
+        match fs::remove_dir_all(dir) {
+            Err(e) if e.kind() == DirectoryNotEmpty && tries.next().is_some() => {}
+            Err(e) if e.kind() != NotFound => return Err(e.into()),
+            _ => return Ok(()),
+        }
     }
 }
 pub fn initial(cfg: &Config, file: Option<&Path>) -> Result<Option<String>> {
