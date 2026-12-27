@@ -90,7 +90,7 @@ def save(entry):
     path.write_text(kept)
 
 
-if args == ["mcp", "list", "--json"] and name == "codex":
+if args[:3] == ["mcp", "list", "--json"] and name == "codex":
     print("WARNING: a note that is not part of the list", file=sys.stderr)
     # Codex keeps helpers and locks in its folder.
     for folder in ("tmp", "mcp-oauth-locks"):
@@ -99,6 +99,16 @@ if args == ["mcp", "list", "--json"] and name == "codex":
     notes = path.parent / config.get("model_instructions_file", "")
     if not notes.exists():
         sys.exit(f"Error: failed to load configuration\n\nCaused by: no {notes}")
+    # Servers of a project count if it is trusted. A folder's own trust wins over its parents'.
+    trust = config.get("projects", {})
+    if args[3:]:
+        assert args[3] == "-c", args
+        trust |= tomllib.loads(args[4])["projects"]
+    for folder in [Path.cwd(), *Path.cwd().parents]:
+        levels = [trust[str(p)] for p in [folder, *folder.parents] if str(p) in trust]
+        project = folder / ".codex/config.toml"
+        if project.exists() and levels and levels[0]["trust_level"] == "trusted":
+            servers |= tomllib.loads(project.read_text())["mcp_servers"]
     listed = []
     for server, entry in servers.items():
         kind = {"type": "stdio", "args": [], "env": None, "cwd": None}
@@ -186,7 +196,7 @@ class Setup:
         log = self.bin / "calls"
         calls = [json.loads(line) for line in log.open()] if log.exists() else []
         log.unlink(missing_ok=True)
-        return [c for c in calls if c != ["codex", "mcp", "list", "--json"]]
+        return [c for c in calls if c[:4] != ["codex", "mcp", "list", "--json"]]
 
     def tiny(self, *args, status=0, program=BIN, cwd=None, **more):
         run = subprocess.run(
@@ -583,7 +593,8 @@ def test_host_errors():
             (s.bin / "codex").write_text(script)
             s.install(status=1)
             log = s.bin / "codex.log"
-            assert log.read_text() == "mcp list --json\n", log.read_text()
+            asked = log.read_text().splitlines()
+            assert len(asked) == 1 and asked[0].startswith("mcp list --json"), asked
             log.unlink()
 
         # What Codex says about bad settings can quote them, secrets included.
@@ -636,21 +647,42 @@ def test_expansion():
 def test_codex_project():
     """Codex also lists the servers of a trusted project, which are not the user's."""
     with setup("codex") as s:
-        project = s.root / "project"
-        (project / ".codex").mkdir(parents=True)
-        (s.bin / "user").mkdir()
-        (s.bin / "codex").rename(s.bin / "user/codex")
-        listed = [{"name": "tiny", "enabled": True, "transport": ours("codex")}]
-        (s.bin / "codex").write_text(
-            f"#!/bin/sh\nif [ -d .codex ] && [ $2 = list ]; then echo '{json.dumps(listed)}'\n"
-            'else exec "${0%/*}/user/codex" "$@"; fi\n'
-        )
-        (s.bin / "codex").chmod(0o755)
-        plan = s.install(dry=True, cwd=project).stdout
-        assert plan.startswith("Would register"), plan
-        s.install(cwd=project)
-        assert s.config()[1] == ours("codex")
+        project = s.root / 'my "project" 界'
+        (project / "sub").mkdir(parents=True)
+        (project / ".codex").mkdir()
+        listed = settings("codex", {"tiny": ours("codex")})
+        (project / ".codex/config.toml").write_text(listed)
+        trust = f'[projects.{toml(str(project))}]\ntrust_level = "trusted"\n'
+        for folder in (project, project / "sub"):
+            s.write(trust)
+            plan = s.install(dry=True, cwd=folder).stdout
+            assert plan.startswith("Would register"), plan
+            s.install(cwd=folder)
+            assert s.config()[1] == ours("codex")
+            assert "already configured" in s.install(cwd=folder).stdout
+        assert (project / ".codex/config.toml").read_text() == listed
     print("ok  MCP registration ignores the servers of a Codex project")
+
+
+def test_version_manager():
+    """A version manager can offer the host in the user's folder alone."""
+    for host in HOSTS:
+        with setup(host) as s:
+            project = s.root / "project"
+            project.mkdir()
+            (project / ".node-version").touch()
+            (s.bin / "real").mkdir()
+            (s.bin / host).rename(s.bin / "real" / host)
+            (s.bin / host).write_text(
+                f"#!/bin/sh\n[ -f .node-version ] || exit 127\n"
+                f'exec "{s.bin}/real/{host}" "$@"\n'
+            )
+            (s.bin / host).chmod(0o755)
+            assert s.install(dry=True, cwd=project).stdout.startswith("Would register")
+            s.install(cwd=project)
+            assert s.config()[1] == ours(host)
+            assert "already configured" in s.install(cwd=project).stdout
+    print("ok  MCP registration runs the host in the user's folder")
 
 
 def test_codex_folder():
@@ -662,6 +694,12 @@ def test_codex_folder():
         s.settings = s.root / "relative/config.toml"
         s.write(settings("codex", OTHER))
         assert s.install(dry=True).stdout.startswith("Would register")
+        s.install()
+        assert s.config()[1] == ours("codex")
+        assert "already configured" in s.install().stdout
+        del s.env["CODEX_HOME"]
+        s.env["HOME"] = "home"
+        s.settings = s.home / ".codex/config.toml"
         s.install()
         assert s.config()[1] == ours("codex")
         assert "already configured" in s.install().stdout
@@ -864,6 +902,7 @@ if __name__ == "__main__":
         test_host_path()
         test_expansion()
         test_codex_project()
+        test_version_manager()
         test_codex_folder()
         test_codex_preview()
         test_arguments()

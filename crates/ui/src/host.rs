@@ -102,21 +102,14 @@ impl Agent {
                     directory("CLAUDE_CONFIG_DIR", "")?.join(".claude.json")
                 }
             }
-            Self::Codex => match env::var_os("CODEX_HOME").filter(|s| !s.is_empty()) {
-                // Codex takes a relative folder too, but only one that exists.
-                Some(dir) => Path::new(&dir)
-                    .canonicalize()
-                    .with_context(|| format!("cannot open CODEX_HOME {dir:?}"))?,
-                None => directory("CODEX_HOME", ".codex")?,
-            }
-            .join("config.toml"),
+            Self::Codex => folder("CODEX_HOME", ".codex")?.join("config.toml"),
         })
     }
 
     fn current(self, name: &str, path: &Path) -> Result<Option<Value>> {
         if self == Self::Codex {
             // Ask Codex to parse its TOML. Never echo other servers' configuration.
-            for mut server in codex_servers(path.parent().unwrap_or(path))? {
+            for mut server in codex_servers()? {
                 let found = server["name"]
                     .as_str()
                     .context("unexpected Codex MCP entry")?;
@@ -213,21 +206,15 @@ pub fn this_program() -> Result<String> {
 /// The file that a shell would run for this name, absolute but with links kept.
 fn find(name: impl AsRef<Path>) -> Option<PathBuf> {
     let name = name.as_ref();
-    let paths = if name.components().count() > 1 {
-        vec![absolute(name).ok()?]
+    let path = if name.components().count() > 1 {
+        "".into()
     } else {
-        folders().iter().map(|dir| dir.join(name)).collect()
+        // Without PATH, search where execvp does.
+        env::var_os("PATH").unwrap_or_else(|| "/bin:/usr/bin".into())
     };
-    let mut paths = paths.into_iter();
-    paths.find(|path| path.is_file() && executable(path))
-}
-
-/// The folders of PATH, or those that execvp searches without it, as absolute paths.
-fn folders() -> Vec<PathBuf> {
-    let path = env::var_os("PATH").unwrap_or_else(|| "/bin:/usr/bin".into());
     env::split_paths(&path)
-        .filter_map(|dir| absolute(dir.join(".")).ok())
-        .collect()
+        .filter_map(|dir| absolute(dir.join(name)).ok())
+        .find(|path| path.is_file() && executable(path))
 }
 
 #[cfg(unix)]
@@ -243,13 +230,17 @@ fn executable(_: &Path) -> bool {
     true
 }
 
-fn directory(key: &str, default: &str) -> Result<PathBuf> {
-    let dir = match env::var_os(key).filter(|s| !s.is_empty()) {
+fn folder(key: &str, default: &str) -> Result<PathBuf> {
+    Ok(match env::var_os(key).filter(|s| !s.is_empty()) {
         Some(value) => PathBuf::from(value),
         None => env::home_dir()
             .context("cannot locate home directory")?
             .join(default),
-    };
+    })
+}
+
+fn directory(key: &str, default: &str) -> Result<PathBuf> {
+    let dir = folder(key, default)?;
     ensure!(dir.is_absolute(), "{key} must be an absolute directory");
     Ok(dir)
 }
@@ -259,15 +250,17 @@ pub fn pi_dir() -> Result<PathBuf> {
     directory("PI_CODING_AGENT_DIR", ".pi/agent")
 }
 
-fn codex_servers(home: &Path) -> Result<Vec<Value>> {
-    let folder = env::var_os("CODEX_HOME").filter(|s| !s.is_empty());
-    // Codex runs in another folder, where a relative PATH or CODEX_HOME would lead elsewhere.
+fn codex_servers() -> Result<Vec<Value>> {
+    // In a trusted project the list would include servers of the project. Codex has to run
+    // here, where a version manager may pick it, so trust neither this folder nor its parents.
+    let here = env::current_dir()?;
+    let folders = here.ancestors().map(|dir| json!(dir.to_string_lossy()));
+    let projects: Vec<_> = folders
+        .map(|dir| format!("{dir}={{trust_level=\"untrusted\"}}"))
+        .collect();
     let result = Command::new("codex")
-        .args(["mcp", "list", "--json"])
-        .env("PATH", env::join_paths(folders())?)
-        .envs(folder.map(|_| ("CODEX_HOME", home)))
-        // In a trusted project the list would include servers of the project.
-        .current_dir("/")
+        .args(["mcp", "list", "--json", "-c"])
+        .arg(format!("projects={{{}}}", projects.join(",")))
         .output()
         .context("could not run codex mcp list --json")?;
     if !result.status.success() {
