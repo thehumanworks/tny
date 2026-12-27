@@ -111,27 +111,31 @@ pub async fn command(cfg: &Config, args: &[String], notify: &Notify) -> Result<O
                     .await
                     .map(Output::success);
             }
-            unattended(cfg)?;
-            controller::validate(&source)?;
-            let mut job = Job {
-                id: journal::id()?,
-                agent: name.to_owned(),
-                source,
-                task,
-                attempt: 0,
-                state: State::Queued,
-                result: String::new(),
-                changes: false,
-            };
-            let dir = control::workspace_dir(cfg).join("jobs").join(&job.id);
-            fs::create_dir_all(dir.parent().unwrap())?;
-            fs::DirBuilder::new().mode(0o700).create(&dir)?;
-            let _lock = lock(&dir)?;
-            job.launch(cfg, &dir)
+            submit(cfg, name, source, task)
         }
         ["jobs", rest @ ..] => jobs(cfg, rest),
         _ => bail!("use delegate NAME [--background] TEXT or jobs list"),
     }
+}
+
+pub fn submit(cfg: &Config, name: &str, source: String, task: String) -> Result<Output> {
+    unattended(cfg)?;
+    controller::validate(&source)?;
+    let mut job = Job {
+        id: journal::id()?,
+        agent: name.to_owned(),
+        source,
+        task,
+        attempt: 0,
+        state: State::Queued,
+        result: String::new(),
+        changes: false,
+    };
+    let dir = control::workspace_dir(cfg).join("jobs").join(&job.id);
+    fs::create_dir_all(dir.parent().unwrap())?;
+    fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    let _lock = lock(&dir)?;
+    job.launch(cfg, &dir)
 }
 
 fn unattended(cfg: &Config) -> Result<()> {
@@ -244,7 +248,7 @@ fn unfinished(cfg: &Config, root: &Path, id: &str) -> Result<Option<String>> {
     Ok(None)
 }
 
-fn jobs(cfg: &Config, args: &[&str]) -> Result<Output> {
+pub fn jobs(cfg: &Config, args: &[&str]) -> Result<Output> {
     ensure!(!cfg.ephemeral, "jobs disabled in ephemeral mode");
     let root = control::workspace_dir(cfg).join("jobs");
     if matches!(args, [] | ["list"]) {

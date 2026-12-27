@@ -8,6 +8,7 @@ mod delegate;
 mod goals;
 mod help;
 mod host;
+mod mcp;
 use tny_ui::input;
 mod media;
 mod metrics;
@@ -45,6 +46,7 @@ fn main() -> std::process::ExitCode {
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn start(mut args: Args) -> Result<u8> {
+    ensure!(!args.http || args.words == ["mcp"], "use tny mcp --http");
     if args.continue_session {
         args.resume = Some("last".into());
     }
@@ -66,6 +68,7 @@ async fn start(mut args: Args) -> Result<u8> {
     let cfg = Config::new(&args, home)?;
     cfg.workspace().validate()?;
     match args.words.first().map(String::as_str) {
+        Some("mcp") => mcp::serve(cfg, &args).await?,
         Some("__worker") => {
             ensure!(args.words.len() == 3, "expected job and attempt");
             delegate::worker(cfg, &args.words[1], args.words[2].parse()?).await?;

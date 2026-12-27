@@ -1,0 +1,214 @@
+//! Inbound MCP calls use the workspace and credentials selected by the server.
+use crate::{
+    Args, Config,
+    agent::{self, Notice, Notify, Prompt},
+    control, delegate,
+};
+use anyhow::{Result, ensure};
+use axum::{
+    Router,
+    extract::Request,
+    http::{StatusCode, header},
+    middleware::{self, Next},
+    response::Response,
+};
+use rmcp::{
+    RoleServer, ServiceExt,
+    handler::server::wrapper::Parameters,
+    model::CallToolResult,
+    schemars,
+    service::RequestContext,
+    tool, tool_router,
+    transport::{
+        stdio_pipes,
+        streamable_http_server::{
+            StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
+        },
+    },
+};
+use serde::Deserialize;
+use serde_json::json;
+use std::sync::Arc;
+use tny_kernel::{controller, store};
+use tokio::net::TcpListener;
+
+#[derive(Clone)]
+struct Server {
+    cfg: Arc<Config>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Ask {
+    /// Self-contained assignment for Tiny.
+    prompt: String,
+    /// Start a detached job in a private Git snapshot and return its ID immediately.
+    #[serde(default)]
+    background: bool,
+    /// Optional saved agent name for a new turn or job.
+    agent: Option<String>,
+    /// Continue a saved foreground turn by explicit ID. Omit to start fresh.
+    session_id: Option<String>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Job {
+    /// Job ID returned by tny_ask with background=true.
+    id: String,
+}
+
+#[tool_router(server_handler)]
+impl Server {
+    /// Ask Tiny to work in the server workspace. Returns output and session_id, or a job ID for background work. Can execute commands and edit files.
+    #[tool]
+    async fn tny_ask(
+        &self,
+        Parameters(ask): Parameters<Ask>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, String> {
+        self.ask(ask, context).await.map_err(|e| format!("{e:#}"))
+    }
+
+    /// Check a background job's state, result and whether it produced changes. Review changes with tny jobs diff ID before applying them.
+    #[tool]
+    fn tny_job(&self, Parameters(job): Parameters<Job>) -> Result<CallToolResult, String> {
+        delegate::jobs(&self.cfg, &["show", &job.id])
+            .and_then(job_result)
+            .map_err(|e| format!("{e:#}"))
+    }
+}
+
+fn job_result(output: delegate::Output) -> Result<CallToolResult> {
+    let status = serde_json::from_str(&output.text)?;
+    Ok(if output.launch_failed {
+        CallToolResult::structured_error(status)
+    } else {
+        CallToolResult::structured(status)
+    })
+}
+
+impl Server {
+    async fn ask(&self, ask: Ask, context: RequestContext<RoleServer>) -> Result<CallToolResult> {
+        ensure!(
+            !ask.prompt.trim().is_empty() && ask.prompt.len() <= 4 << 20,
+            "provide a prompt up to 4 MiB"
+        );
+        if let Some(id) = &ask.session_id {
+            ensure!(
+                id != "last" && !ask.background && ask.agent.is_none(),
+                "use an explicit session_id without background or agent"
+            );
+        }
+        let mut cfg = (*self.cfg).clone();
+        if let Some(name) = ask.agent {
+            // Only the operator can select a controller file via --agent.
+            store::name(&name)?;
+            cfg.agent = Some(name);
+        }
+        if ask.background {
+            let source =
+                control::initial(&cfg, None)?.unwrap_or_else(|| controller::DEFAULT.to_owned());
+            let name = cfg.agent.as_deref().unwrap_or("default");
+            return job_result(delegate::submit(&cfg, name, source, ask.prompt)?);
+        }
+
+        let mut session = control::open(&cfg, ask.session_id.as_deref())?;
+        // MCP owns stdin and stdout. A caller cannot approve its own commands.
+        let notify: Notify = Arc::new(|notice| {
+            if let Notice::Confirm(_, response) = notice {
+                let _ = response.send(false);
+            }
+        });
+        let report = Box::pin(agent::turn(
+            &cfg,
+            &mut session,
+            Prompt::new(&cfg, ask.prompt, vec![]),
+            &agent::Inputs::default(),
+            &notify,
+            context.ct.cancelled(),
+        ))
+        .await;
+        let mut result = json!({"session_id":report.session_id, "output":report.output});
+        if let Some(error) = report.error {
+            result["error"] = json!(error);
+            return Ok(CallToolResult::structured_error(result));
+        }
+        Ok(CallToolResult::structured(result))
+    }
+}
+
+pub async fn serve(cfg: Config, args: &Args) -> Result<()> {
+    ensure!(args.words == ["mcp"], "use tny mcp [--http]");
+    ensure!(
+        args.resume.is_none() && args.harness.is_none() && args.attach.is_empty(),
+        "use tny mcp --help for supported options"
+    );
+    let server = Server { cfg: Arc::new(cfg) };
+    if !args.http {
+        server.serve(stdio_pipes()).await?.waiting().await?;
+        return Ok(());
+    }
+
+    let host = args.host.as_deref().unwrap_or("127.0.0.1");
+    let listener = TcpListener::bind((host, args.port.unwrap_or(8080))).await?;
+    let address = listener.local_addr()?;
+    let token = match std::env::var("TNY_MCP_TOKEN") {
+        Err(std::env::VarError::NotPresent) => None,
+        Ok(value) if !value.is_empty() && value.bytes().all(|b| b.is_ascii_graphic()) => {
+            Some(value)
+        }
+        _ => anyhow::bail!("TNY_MCP_TOKEN must be nonempty printable ASCII without spaces"),
+    };
+    ensure!(
+        address.ip().is_loopback() || token.is_some(),
+        "set TNY_MCP_TOKEN to serve HTTP beyond loopback"
+    );
+    let mut config = StreamableHttpServerConfig::default()
+        .with_legacy_session_mode(false)
+        .with_json_response(true)
+        .enforce_origin_validation();
+    if address.ip().is_unspecified() {
+        // A wildcard bind accepts any interface, always with bearer authentication.
+        config = config.disable_allowed_hosts();
+    } else {
+        config
+            .allowed_hosts
+            .extend([host.to_owned(), address.ip().to_string()]);
+    }
+    let service = StreamableHttpService::new(
+        move || Ok(server.clone()),
+        Arc::new(LocalSessionManager::default()),
+        config,
+    );
+    let mut router = Router::new().route_service("/mcp", service);
+    if let Some(token) = token {
+        let expected = Arc::new(format!("Bearer {token}"));
+        router = router.layer(middleware::from_fn(move |request: Request, next: Next| {
+            let expected = expected.clone();
+            async move {
+                let authorized =
+                    request
+                        .headers()
+                        .get(header::AUTHORIZATION)
+                        .is_some_and(|value| {
+                            aws_lc_rs::constant_time::verify_slices_are_equal(
+                                value.as_bytes(),
+                                expected.as_bytes(),
+                            )
+                            .is_ok()
+                        });
+                if !authorized {
+                    return Err((
+                        StatusCode::UNAUTHORIZED,
+                        [(header::WWW_AUTHENTICATE, "Bearer")],
+                    ));
+                }
+                Ok::<Response, _>(next.run(request).await)
+            }
+        }));
+    }
+    eprintln!("tny MCP listening at http://{address}/mcp");
+    axum::serve(listener, router).await?;
+    Ok(())
+}

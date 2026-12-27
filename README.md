@@ -110,6 +110,37 @@ Background jobs require Git, a local workspace, saved state and auto permissions
 
 Use `tny jobs retry ID` after a failed or interrupted attempt. Tiny reuses the submitted task and controller with a fresh copy of the workspace. Workers run with your account’s permissions. Check for external effects first. Reverting only covers the job’s applied project files.
 
+### Call Tiny from another agent
+
+Register `tny mcp` as a stdio server in your MCP client. Choose the workspace and provider when starting the server. Clients can run commands with your permissions. For example, in a client that reads `mcpServers`:
+
+```json
+{
+  "mcpServers": {
+    "tiny": { "command": "tny", "args": ["mcp", "--cwd", "/path/to/project"] }
+  }
+}
+```
+
+| MCP tool | Example arguments | Result |
+| --- | --- | --- |
+| `tny_ask` | `{"prompt":"Review the staged changes"}` | Wait for `output` and a `session_id`. Pass that ID as `session_id` to continue. |
+| `tny_ask` | `{"prompt":"Add a regression test","background":true}` | Get an `id` immediately. The job runs in a private snapshot and survives client and server exit. |
+| `tny_job` | `{"id":"JOB_ID"}` | Check `state`, `result` and `changes` from the same workspace. Use `tny jobs diff ID` and `tny jobs apply ID` to review and apply edits. |
+
+New turns and jobs use Tiny's default controller or the server's `--agent`. Pass an `agent` name to choose a saved specialist. The [background job requirements](#delegate-a-task) apply. With `--permission-mode ask`, Tiny denies commands that need confirmation. Use `--ephemeral` for foreground calls without saved sessions.
+
+For Streamable HTTP, run `tny mcp --http` and connect to `http://127.0.0.1:8080/mcp`. Override either setting with `--host` or `--port`. Port `0` selects a free port and Tiny prints the endpoint on stderr. Set `TNY_MCP_TOKEN` to require an `Authorization: Bearer <token>` header. A non-loopback bind requires this token. Use a trusted network or a TLS proxy for remote access.
+
+Tiny can also call another instance through its terminal. For example, with the default HTTP listener running:
+
+```sh
+curl -sS http://127.0.0.1:8080/mcp \
+  -H 'Accept: application/json, text/event-stream' \
+  -H 'Content-Type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"tny_ask","arguments":{"prompt":"Summarize the latest commit"}}}'
+```
+
 ### Providers and verification
 
 `OPENAI_API_KEY` takes precedence over ChatGPT. Realtime voice and Astra video uploads require an API key. Use `ANTHROPIC_API_KEY` or `OPENROUTER_API_KEY` for those providers. Compatible endpoints support `--wire-api responses` and `--wire-api chat`.
