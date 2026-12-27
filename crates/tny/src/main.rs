@@ -80,6 +80,7 @@ async fn start(mut args: Args) -> Result<u8> {
             }
             let notify = cli_notify(args.json);
             let result = tokio::select! {
+                biased;
                 _ = tokio::signal::ctrl_c() => return Ok(130),
                 result = delegate::command(&cfg, &words, &notify) => result?,
             };

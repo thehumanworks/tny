@@ -418,6 +418,92 @@ def test_stuck_client():
         assert client.reply(client.send("ping")) == {}
 
 
+def test_cancel_between_commands():
+    """A cancel during a built-in command keeps the rest of its reply from starting."""
+    commands = []
+
+    def fixture(h):
+        items = h.body()["input"]
+        if any(i.get("type") == "function_call_output" for i in items):
+            answer(h, "resumed")
+        elif "edit task" in str(items):
+            call(h, "echo changed > file")
+        else:
+            calls = [
+                {
+                    "type": "function_call",
+                    "call_id": f"terminal_{i}",
+                    "name": "terminal",
+                    "arguments": json.dumps({"command": command}),
+                }
+                for i, command in enumerate(commands)
+            ]
+            h.reply({"status": "completed", "output": calls})
+
+    with service(fixture) as (root, env):
+        project = root / "project"
+        project.mkdir()
+        (project / "file").write_text("original\n")
+        with server(project, env) as process:
+            client = connect(process)
+            queued = ask(client, prompt="edit task", background=True)
+            name = queued["structuredContent"]["id"]
+            assert wait(project, env, name)["changes"]
+            commands += [
+                f"tny jobs apply {name}",
+                "tny memory set late yes",
+                "touch late",
+            ]
+
+            def events(kind):
+                lines = journal.read_text().splitlines(keepends=True)
+                items = [json.loads(line) for line in lines if line.endswith("\n")]
+                return [item for item in items if item["event"] == kind]
+
+            def until(ready):
+                limit = time.monotonic() + 30
+                while not (found := ready()):
+                    assert time.monotonic() < limit, "the turn did not get there"
+                    time.sleep(0.01)
+                return found
+
+            def journals():
+                return set(root.glob(".tny/runs/*/events.jsonl"))
+
+            for _ in range(5):
+                before = journals()
+                with next(root.glob(f".tny/**/jobs/{name}/lock")).open("a") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    arguments = {"prompt": "run"}
+                    turn = client.send(
+                        "tools/call", name="tny_ask", arguments=arguments
+                    )
+                    (journal,) = until(lambda seen=before: journals() - seen)
+                    until(lambda: events("dispatch"))
+                    client.write(
+                        method="notifications/cancelled", params={"requestId": turn}
+                    )
+                    ping = client.send("ping")
+                    while client.receive()["id"] != ping:
+                        pass
+                    # The apply gives up after two seconds. On a very slow machine
+                    # that can come before the cancel, which then proves nothing.
+                    roles = [event["message"]["role"] for event in events("message")]
+                until(lambda: events("finish"))
+                if "tool" not in roles:
+                    break
+            assert "tool" not in roles, "no cancel reached a waiting apply"
+
+            assert [event["command"] for event in events("dispatch")] == commands[:1]
+            # The command in progress did finish, and the session can go on.
+            assert (project / "file").read_text() == "changed\n"
+            session = journal.parent.name
+            # The turn lets go of the session just after its last record.
+            until(lambda: "resumed" in str(ask(client, prompt="x", session_id=session)))
+            text = cli(project, env, "session", session).stdout.decode()
+            assert text.count("interrupted (not started)") == 2, text
+
+
 def test_permissions():
     def fixture(h):
         request = h.body()
@@ -706,9 +792,10 @@ if __name__ == "__main__":
     test_quick_commands()
     test_full_queue()
     test_stuck_client()
+    test_cancel_between_commands()
     test_permissions()
     test_job_actions()
     test_background_and_http()
     print(
-        "ok  MCP stdio, session resume, progress, delegates, full queues, stuck clients, permissions, job review and apply, detached job recovery and HTTP"
+        "ok  MCP stdio, session resume, progress, delegates, full queues, stuck clients, cancelled batches, permissions, job review and apply, detached job recovery and HTTP"
     )
