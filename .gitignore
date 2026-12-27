@@ -7,7 +7,6 @@
 /.worktrees/
 .claude/worktrees
 .cursor/hooks/state/
-agents/out
 *.dSYM/
 *.swp
 .DS_Store
