@@ -209,6 +209,45 @@ fn blocked_worker_stops_dependents_and_preserves_previous_answers() {
 }
 
 #[test]
+fn open_and_interrupted_goals_hold_their_sessions() {
+    fixture(|ledger| {
+        let held = |session: &str| ledger.holder(session).unwrap().map(|(id, _)| id);
+        ledger.request(add("a")).unwrap();
+        ledger
+            .edit(|board, _| {
+                board.goal("a")?.every = Some(60);
+                Ok(())
+            })
+            .unwrap();
+        let mut owner = ledger.supervise().unwrap();
+        let planner = finish(&mut owner, PLAN).runs[0].session.clone();
+        assert_eq!(held(&planner).as_deref(), Some("a"));
+        assert_eq!(held("other"), None);
+        // A passed cycle of a routine needs none of its sessions.
+        finish(&mut owner, WORK);
+        let asleep = finish(&mut owner, PASS);
+        assert_eq!(asleep.phase, Phase::Sleeping);
+        assert!(asleep.runs.iter().all(|r| held(&r.session).is_none()));
+        ledger
+            .edit(|board, _| {
+                board.goal("a")?.due = 0;
+                Ok(())
+            })
+            .unwrap();
+        // Cancelled mid-turn, the run is held until the turn settles.
+        let job = owner.claim().unwrap().unwrap();
+        let running = job.session().to_owned();
+        ledger.request(Command::Cancel { id: "a".into() }).unwrap();
+        assert_eq!(held(&running).as_deref(), Some("a"));
+        // An unknown outcome holds it until the goal is cancelled again.
+        job.unresolved(None).unwrap();
+        assert_eq!(held(&running).as_deref(), Some("a"));
+        ledger.request(Command::Cancel { id: "a".into() }).unwrap();
+        assert_eq!(held(&running), None);
+    });
+}
+
+#[test]
 fn single_drain_excludes_later_goals_and_new_cycles() {
     fixture(|ledger| {
         let mut owner = ledger.supervise().unwrap();

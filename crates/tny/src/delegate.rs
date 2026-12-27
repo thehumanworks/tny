@@ -197,6 +197,23 @@ impl Job {
                "changes":self.changes,"result":self.result})
     }
 
+    fn removable(&self) -> Result<()> {
+        let id = &self.id;
+        match self.state {
+            State::Queued => bail!(
+                "job {id} is queued and its worker may still start. Check tny jobs show {id}. \
+                 If it stays queued, run tny jobs retry {id} and remove it once that attempt ends."
+            ),
+            State::Running => bail!(
+                "job {id} is running. Wait until tny jobs show {id} reports that it finished."
+            ),
+            State::Applying | State::Reverting => bail!(
+                "job {id} has changes partway. Run tny jobs apply {id} or tny jobs revert {id} first."
+            ),
+            State::Failed | State::Done | State::Applied => Ok(()),
+        }
+    }
+
     fn launch(&mut self, cfg: &Config, dir: &Path) -> Result<Output> {
         self.state = State::Queued;
         self.attempt += 1;
@@ -248,6 +265,22 @@ fn unfinished(cfg: &Config, root: &Path, id: &str) -> Result<Option<String>> {
     Ok(None)
 }
 
+// Every command reads job.json after taking the job's lock, so one that opened
+// the lock file before it was unlinked finds no job.
+fn remove(root: &Path, dir: &Path) -> Result<()> {
+    // A live worker holds the lock, so name the state before asking for it.
+    Job::inspect(dir)?.removable()?;
+    let _lock = lock(dir)?;
+    let _writer =
+        lock(root).context("an apply or snapshot is in progress, run the command again")?;
+    Job::read(dir)?.removable()?;
+    // Listing skips a job without its record, so that goes first.
+    fs::remove_file(dir.join("job.json"))?;
+    fs::File::open(dir)?.sync_all()?;
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
 pub fn jobs(cfg: &Config, args: &[&str]) -> Result<Output> {
     ensure!(!cfg.ephemeral, "jobs disabled in ephemeral mode");
     let root = control::workspace_dir(cfg).join("jobs");
@@ -264,7 +297,7 @@ pub fn jobs(cfg: &Config, args: &[&str]) -> Result<Output> {
         return Ok(Output::success(serde_json::to_string(&list)?));
     }
     let [action, id] = args else {
-        bail!("use jobs list, show, diff, retry, apply or revert ID")
+        bail!("use jobs list, show, diff, retry, apply, revert or remove ID")
     };
     let dir = root.join(store::name(id)?);
     ensure!(dir.is_dir(), "unknown job");
@@ -273,6 +306,10 @@ pub fn jobs(cfg: &Config, args: &[&str]) -> Result<Output> {
         let mut status = job.status();
         status["task"] = json!(job.task);
         return Ok(Output::success(status.to_string()));
+    }
+    if *action == "remove" {
+        remove(&root, &dir)?;
+        return Ok(Output::success(format!("removed job {id}")));
     }
     let _lock = lock(&dir)?;
     let mut job = Job::read(&dir)?;
@@ -330,7 +367,7 @@ pub fn jobs(cfg: &Config, args: &[&str]) -> Result<Output> {
             job.save(&dir)?;
         }
         "diff" | "apply" | "revert" => bail!("job has no published changes"),
-        _ => bail!("use jobs list, show, diff, retry, apply or revert ID"),
+        _ => bail!("use jobs list, show, diff, retry, apply, revert or remove ID"),
     }
     Ok(Output::success(job.status().to_string()))
 }

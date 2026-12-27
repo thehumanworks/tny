@@ -13,6 +13,8 @@ Run `tny --help` to list commands. Add `--help` or `-h` at any level to see the 
 
 Run `tny --continue` (or `tny -c`) to resume the foreground conversation with the most recent user message in this workspace. Like `tny --resume last`, it fails if there is no saved conversation or the latest one is in use. Use `tny --resume ID` to choose a specific session.
 
+`tny sessions` lists the saved conversations in this workspace. `tny sessions remove ID` deletes one by its whole ID. Tiny refuses while the session is in use or a goal still depends on it.
+
 **Commands run with your permissions on the selected host.** Use a trusted workspace. Add `--permission-mode ask` to review each agent call. Ephemeral runs can still change files.
 
 | Action | Shortcut |
@@ -102,6 +104,7 @@ tny jobs show ID
 tny jobs diff ID
 tny jobs apply ID
 tny jobs revert ID
+tny jobs remove ID
 ```
 
 Background jobs require Git, a local workspace, saved state and auto permissions. Each attempt starts in a private Git snapshot of the current directory, including uncommitted files and excluding ignored files and Tiny state. Snapshots can run together. While Git reads the workspace, a competing apply or revert reports “job busy”. Retry it once the snapshot finishes. Review the result and diff before applying. Tiny checks all affected regular files for conflicts and records both versions before replacing files individually. If interrupted, repeat `apply` to finish or `revert` to restore the originals. While that edit can still be finished or undone, Tiny refuses to apply or revert other jobs. Run job commands from the same workspace.
@@ -109,6 +112,8 @@ Background jobs require Git, a local workspace, saved state and auto permissions
 `tny delegate NAME --background TASK` and `tny jobs retry ID` print one JSON status to stdout and exit 1 if the worker cannot start. Exit 0 means the worker launched, not that the task succeeded. Neither command waits for completion. `tny jobs show ID` exits 0 when it reads the job, even if the job failed.
 
 Use `tny jobs retry ID` after a failed or interrupted attempt. Tiny reuses the submitted task and controller with a fresh copy of the workspace. Workers run with your account’s permissions. Check for external effects first. Reverting only covers the job’s applied project files.
+
+`tny jobs remove ID` deletes a finished or failed job. Tiny refuses while the job is queued or running, or while its changes are partly applied or reverted. Removing an applied job leaves its changes in your project, and Tiny can no longer revert them.
 
 ### Call Tiny from another agent
 

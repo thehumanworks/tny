@@ -8,8 +8,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
-    fs::{self, File},
+    fs::{self, File, OpenOptions},
     io::{BufRead, BufReader, Read, Seek, Write},
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -251,6 +252,41 @@ pub fn transcript(root: &Path, id: &str) -> Result<String> {
     Ok(recent)
 }
 
+const UNKNOWN: &str = "unknown session for this workspace";
+
+fn open_journal(path: &Path, create: bool) -> Result<File> {
+    if create {
+        return store::private(path);
+    }
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .context(UNKNOWN)
+}
+
+// The journal is also the writer lock. A descriptor opened just before `remove`
+// unlinked it can still be locked afterwards, so the file must still have a name.
+fn claim(file: &File) -> Result<()> {
+    file.try_lock().context("session busy in another agent")?;
+    ensure!(file.metadata()?.nlink() > 0, UNKNOWN);
+    Ok(())
+}
+
+/// Delete a saved session of this workspace, named by its whole id.
+pub fn remove(root: &Path, workspace: &str, id: &str) -> Result<()> {
+    ensure!(list(root, workspace)?.iter().any(|s| s.id == id), UNKNOWN);
+    let dir = root.join("runs").join(store::name(id)?);
+    let file = open_journal(&dir.join("events.jsonl"), false)?;
+    claim(&file)?;
+    // Listing and resume skip a session without metadata, so it goes first.
+    fs::remove_file(dir.join("session.json"))?;
+    File::open(&dir)?.sync_all()?;
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
 // A dispatch is single-use. Only a successful durable journal append can mint it.
 pub struct Dispatch(String);
 impl Dispatch {
@@ -284,6 +320,16 @@ impl Drop for Session {
 
 impl Session {
     pub fn open(root: &Path, workspace: &str, id: &str, ephemeral: bool) -> Result<Self> {
+        Self::load(root, workspace, id, ephemeral, true)
+    }
+
+    /// Open a saved session without creating it, so one removed since it was
+    /// listed does not come back empty.
+    pub fn resume(root: &Path, workspace: &str, id: &str) -> Result<Self> {
+        Self::load(root, workspace, id, false, false)
+    }
+
+    fn load(root: &Path, workspace: &str, id: &str, ephemeral: bool, create: bool) -> Result<Self> {
         let dir = root.join("runs").join(store::name(id)?);
         let mut state = State::default();
         let mut info = Info {
@@ -297,8 +343,8 @@ impl Session {
             None
         } else {
             let path = dir.join("events.jsonl");
-            let mut file = store::private(&path)?;
-            file.try_lock().context("session busy in another agent")?;
+            let mut file = open_journal(&path, create)?;
+            claim(&file)?;
             if let Some(s) = store::read(&dir.join("session.json"))? {
                 info = serde_json::from_str(&s)?;
                 ensure!(
@@ -306,6 +352,7 @@ impl Session {
                     "session belongs to another workspace"
                 );
             } else {
+                ensure!(create, UNKNOWN);
                 ensure!(file.metadata()?.len() == 0, "session metadata missing");
                 store::publish(&dir.join("session.json"), serde_json::to_vec(&info)?)?;
             }
@@ -537,7 +584,6 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs::OpenOptions;
 
     #[test]
     fn fork_inherits_goal_before_first_publication() -> Result<()> {
@@ -566,6 +612,34 @@ mod tests {
         let sessions = list(&root, "here")?;
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].id, "s");
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn remove_takes_the_writer_lock_and_the_literal_id() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("tny-test-{}", id()?));
+        let mut s = Session::open(&root, "here", "s1", false)?;
+        s.message(Message::User {
+            text: "hello".into(),
+            media: vec![],
+        })?;
+        let busy = remove(&root, "here", "s1").unwrap_err();
+        assert!(busy.to_string().contains("busy"));
+        drop(s);
+        for name in ["s", "s*", "last", "all", "", "../runs/s1"] {
+            assert!(remove(&root, "here", name).is_err(), "{name}");
+        }
+        assert!(remove(&root, "elsewhere", "s1").is_err());
+        assert_eq!(list(&root, "here")?.len(), 1);
+        // A resume that opened the journal first cannot use it afterwards.
+        let early = open_journal(&root.join("runs/s1/events.jsonl"), false)?;
+        remove(&root, "here", "s1")?;
+        assert!(claim(&early).is_err());
+        // Nor can one that listed the session first and opens it afterwards.
+        assert!(Session::resume(&root, "here", "s1").is_err());
+        assert!(!root.join("runs/s1").exists());
+        assert!(remove(&root, "here", "s1").is_err());
         fs::remove_dir_all(root)?;
         Ok(())
     }

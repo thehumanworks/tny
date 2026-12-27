@@ -177,6 +177,44 @@ def test_continue():
     print("ok  continue most recently used foreground session")
 
 
+def test_remove_session():
+    with service(lambda h: answer(h, "ok")) as (root, env):
+        first = ask(root, env, "first")["session_id"]
+        second = ask(root, env, "second")["session_id"]
+        other = root / "other"
+        other.mkdir()
+        foreign = ask(other, env, "another workspace")["session_id"]
+        runs = root / ".tny/runs"
+
+        def listed(cwd=root):
+            return json.loads(cli(cwd, env, "sessions", "--json").stdout)
+
+        def refused(expected, *args):
+            run = cli(root, env, "sessions", "remove", *args, status=1)
+            assert expected.encode() in run.stderr, run.stderr
+            assert not run.stdout
+            assert listed() == [second, first] and listed(other) == [foreign]
+
+        names = ["missing", foreign, first[:8], "*", "all", "last", f"../runs/{first}"]
+        for name in names:
+            refused("unknown session", name)
+        refused("use tny sessions remove ID")
+        refused("use tny sessions remove ID", first, second)
+        with terminal(BIN, root, env, "--resume", first):
+            refused("session busy", first)
+        run = cli(root, env, "sessions", "remove", first)
+        assert run.stdout == f"removed session {first}\n".encode()
+        assert not (runs / first).exists()
+        assert listed() == [second] and listed(other) == [foreign]
+        cli(root, env, "session", first, status=1)
+        cli(root, env, "ask", "--resume", first, "again", status=1)
+        assert not (runs / first).exists()
+        # A deletion that stopped after the metadata does not break listing.
+        (runs / second / "session.json").unlink()
+        assert listed() == []
+    print("ok  remove one saved session of this workspace, never one in use")
+
+
 def test_controller():
     code = """
 return function(e)
@@ -995,6 +1033,7 @@ if __name__ == "__main__":
     if "--valgrind" in sys.argv:
         sys.exit(0)
     test_continue()
+    test_remove_session()
     test_controller_steps()
     test_definitions()
     test_chat_usage()

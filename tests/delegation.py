@@ -1,5 +1,6 @@
 """Exercise terminal delegation and detached workers with no external service."""
 
+import fcntl
 import hashlib
 import json
 import shutil
@@ -290,6 +291,72 @@ end""")
     print("ok  a job stopped partway stays recoverable when another edits its files")
 
 
+def test_remove():
+    with service(None) as (root, env):
+        project = root / "project"
+        project.mkdir()
+        source = root / "edit.lua"
+        source.write_text("""return function(e)
+  if #e.commands > 0 then return {run=e.commands} end
+  if e.kind == "start" then return {run={"echo new > added"}} end
+  return {answer="ok"}
+end""")
+        cli(project, env, "agent", "save", "worker", "--agent", source, "--project")
+        result = cli(project, env, "delegate", "worker", "--background", "edit")
+        job = json.loads(result.stdout)["id"]
+        assert wait(project, env, job)["changes"]
+        record = next((root / ".tny").glob(f"workspaces/*/jobs/{job}/job.json"))
+        directory, data = record.parent, json.loads(record.read_text())
+
+        def refused(expected, target=job, cwd=project):
+            run = cli(cwd, env, "jobs", "remove", target, status=1)
+            assert expected.encode() in run.stderr, run.stderr
+            assert not run.stdout and record.exists()
+
+        for name in ["missing", job[:6], "all", "last", "*", f"../jobs/{job}"]:
+            refused("", name)
+        refused("unknown job", cwd=root)
+        for state, expected in [
+            ("queued", f"tny jobs retry {job}"),
+            ("applying", f"tny jobs revert {job}"),
+            ("reverting", f"tny jobs apply {job}"),
+        ]:
+            record.write_text(json.dumps({**data, "state": state}))
+            refused(expected)
+        record.write_text(json.dumps({**data, "state": "running"}))
+        with (directory / "lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            refused("is running")
+        record.write_text(json.dumps(data))
+        for path, mode in [
+            (directory / "lock", fcntl.LOCK_EX),
+            (directory.parent / "lock", fcntl.LOCK_SH),
+        ]:
+            with path.open("a") as lock:
+                fcntl.flock(lock, mode)
+                refused("busy")
+
+        cli(project, env, "jobs", "apply", job)
+        run = cli(project, env, "jobs", "remove", job)
+        assert run.stdout == f"removed job {job}\n".encode()
+        assert not directory.exists() and (project / "added").read_text() == "new\n"
+        assert json.loads(cli(project, env, "jobs", "list").stdout) == []
+        for command in ["remove", "show", "revert"]:
+            cli(project, env, "jobs", command, job, status=1)
+
+        # A deletion that stopped after the record leaves nothing to list. A
+        # failed job and one whose worker died are both removable.
+        directory.mkdir()
+        (directory / "lock").touch()
+        assert json.loads(cli(project, env, "jobs", "list").stdout) == []
+        for state in ["failed", "running", "done"]:
+            directory.mkdir(exist_ok=True)
+            record.write_text(json.dumps({**data, "state": state}))
+            cli(project, env, "jobs", "remove", job)
+            assert not directory.exists()
+    print("ok  job removal refuses live and partial work and keeps applied changes")
+
+
 def test_interrupted_worker():
     started = threading.Event()
     release = threading.Event()
@@ -351,4 +418,5 @@ if __name__ == "__main__":
     test_launch_failure()
     test_recovery()
     test_overlapping_jobs()
+    test_remove()
     test_interrupted_worker()

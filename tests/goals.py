@@ -188,6 +188,8 @@ def test_delegation():
         replies.append("foreground again")
         continued = ask(root, env, "--continue", "back to normal")
         assert continued["session_id"] == foreground["session_id"]
+        # A finished goal no longer needs its sessions.
+        cli(root, env, "sessions", "remove", result["runs"][0]["session"])
         memory = goals(root, env, "memory")
         assert not memory["saved"]
         candidate = memory["pending"][0]["id"]
@@ -295,6 +297,11 @@ def test_interrupted_worker(cancel=False):
         assert goals(root, env, "show", second["id"])["phase"] == "queued"
         recovered = goals(root, env, "show", goal["id"])
         check_pause(root, env, recovered, restart.stderr)
+        # The pause keeps the interrupted run, even once the goal is cancelled.
+        session = recovered["runs"][-1]["session"]
+        kept = cli(root, env, "sessions", "remove", session, status=1)
+        assert f"tny goals cancel {goal['id']}".encode() in kept.stderr, kept.stderr
+        assert (root / ".tny/runs" / session / "session.json").exists()
         if cancel:
             assert recovered["phase"] == "cancelled"
         else:
@@ -305,6 +312,12 @@ def test_interrupted_worker(cancel=False):
         assert (root / "deliveries").read_text() == "delivered\n"
         goals(root, env, "cancel", goal["id"])
         assert goals(root, env, "list")["reconcile"] is None
+        if cancel:
+            cli(root, env, "sessions", "remove", session)
+        else:
+            # The blocked case moved its journal away above.
+            planner = recovered["runs"][0]["session"]
+            cli(root, env, "sessions", "remove", planner)
     print("ok  killing a supervisor after a terminal effect blocks replay on restart")
 
 

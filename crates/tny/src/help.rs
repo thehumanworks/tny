@@ -65,7 +65,11 @@ fn root() -> ClapCommand {
             page("status", "Show which credentials the provider will use", &[PROVIDER]),
             page("models", "List models available from the provider", &[PROVIDER]),
             page("sessions", "List saved conversations in this workspace", &[WORKSPACE, &["json"]])
-                .mut_arg("json", |arg| arg.help("Print session IDs as a JSON array")),
+                .mut_arg("json", |arg| arg.help("Print session IDs as a JSON array"))
+                .subcommand(
+                    page("remove", "Delete a saved conversation that nothing is using", &[WORKSPACE])
+                        .arg(arg!(<ID> "Whole session ID")),
+                ),
             page("session", "Print a saved conversation as JSON", &[WORKSPACE])
                 .arg(arg!(<ID> "Session ID")),
             agents("agent"),
@@ -144,6 +148,12 @@ fn jobs() -> ClapCommand {
         page(
             "revert",
             "Restore files changed by an applied job",
+            &[WORKSPACE],
+        )
+        .arg(arg!(<ID> "Job ID")),
+        page(
+            "remove",
+            "Delete a finished job. Applied changes stay and Tiny can no longer revert them",
             &[WORKSPACE],
         )
         .arg(arg!(<ID> "Job ID")),

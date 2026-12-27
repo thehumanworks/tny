@@ -112,6 +112,11 @@ async fn start(mut args: Args) -> Result<u8> {
             ensure!(!status.starts_with("set "), "{status}");
             println!("{}", safe(&status));
         }
+        Some("sessions") if args.words.get(1).is_some_and(|w| w == "remove") => {
+            ensure!(args.words.len() == 3, "use tny sessions remove ID");
+            control::remove(&cfg, &args.words[2])?;
+            println!("removed session {}", args.words[2]);
+        }
         Some("sessions") => {
             let list = control::sessions(&cfg)?;
             if args.json {
