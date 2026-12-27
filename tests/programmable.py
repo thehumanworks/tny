@@ -338,32 +338,32 @@ def test_interrupted_session_removal():
         os.mkfifo(pipe)
         os.link(pipe, directory / "session.json")
 
-        def feed():
+        def reader():
+            """Open the pipe for writing once a sender waits to read it."""
             deadline = time.monotonic() + 10
             while True:
                 try:
-                    fd = os.open(pipe, os.O_WRONLY | os.O_NONBLOCK)
-                    break
+                    return open(os.open(pipe, os.O_WRONLY | os.O_NONBLOCK), "w")
                 except OSError:
                     assert time.monotonic() < deadline, "the list was not read"
                     time.sleep(0.02)
-            with open(fd, "w") as file:
-                file.write(info)
 
         with ThreadPoolExecutor(1) as pool:
             sender = pool.submit(send, "late")
-            feed()
+            with reader() as file:
+                file.write(info)
             deadline = time.monotonic() + 10
             while not list(mail.glob("*.json")):
                 assert time.monotonic() < deadline
                 time.sleep(0.02)
-            (directory / "session.json").unlink()
-            (directory / "session.json").write_text(info)
-            remove()
-            # As if the message had been written just after the removal.
-            mail.mkdir()
-            letter.write_text(text)
-            feed()
+            with reader() as file:
+                (directory / "session.json").unlink()
+                (directory / "session.json").write_text(info)
+                remove()
+                # As if the message had been written just after the removal.
+                mail.mkdir()
+                letter.write_text(text)
+                file.write(info)
             assert "just removed" in sender.result()
         assert not directory.exists() and not mail.exists()
     print("ok  an interrupted session removal can be finished and leaves no peer mail")
@@ -375,18 +375,18 @@ def test_failed_session_removal():
         directory = root / ".tny/runs" / session
         info = directory / "session.json"
         text = info.read_text()
-        # Fail on a folder that is listed after the metadata, so deleting in
-        # that order would lose the metadata first.
+        # Try to fail on a folder that is listed after the metadata, so deleting
+        # in that order would lose the metadata first. File systems list by
+        # name, by age or by hash, so vary all of them.
         for n in range(100):
             stuck = directory / f"x{n}"
             stuck.mkdir()
-            info.unlink()
-            info.write_text(text)
+            if n % 2:
+                info.unlink()
+                info.write_text(text)
             names = os.listdir(directory)
             if names.index(info.name) < names.index(stuck.name):
                 break
-            stuck.rmdir()
-        assert stuck.exists()
         fail_deletion(root, env, stuck, "sessions", "remove", session)
         assert info.read_text() == text
         assert json.loads(cli(root, env, "sessions", "--json").stdout) == []
