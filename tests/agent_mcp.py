@@ -443,7 +443,8 @@ def test_cancel_between_commands():
     with service(fixture) as (root, env):
         project = root / "project"
         project.mkdir()
-        (project / "file").write_text("original\n")
+        target = project / "file"
+        target.write_text("original\n")
         with server(project, env) as process:
             client = connect(process)
             queued = ask(client, prompt="edit task", background=True)
@@ -487,16 +488,17 @@ def test_cancel_between_commands():
                     while client.receive()["id"] != ping:
                         pass
                     # The apply gives up after two seconds. On a very slow machine
-                    # that can come before the cancel, which then proves nothing.
+                    # that can come before the cancel, which then proves nothing,
+                    # or just before the lock is free, so that nothing changes.
                     roles = [event["message"]["role"] for event in events("message")]
                 until(lambda: events("finish"))
-                if "tool" not in roles:
+                if "tool" not in roles and target.read_text() == "changed\n":
                     break
             assert "tool" not in roles, "no cancel reached a waiting apply"
 
             assert [event["command"] for event in events("dispatch")] == commands[:1]
             # The command in progress did finish, and the session can go on.
-            assert (project / "file").read_text() == "changed\n"
+            assert target.read_text() == "changed\n"
             session = journal.parent.name
             # The turn lets go of the session just after its last record.
             until(lambda: "resumed" in str(ask(client, prompt="x", session_id=session)))

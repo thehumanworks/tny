@@ -1,6 +1,5 @@
 """Exercise terminal delegation and detached workers with no external service."""
 
-import contextlib
 import fcntl
 import hashlib
 import json
@@ -11,6 +10,7 @@ import signal
 import subprocess
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 from programmable import (
     BIN,
@@ -625,40 +625,44 @@ def test_apply_after_wait():
         applied = record.read_bytes()
         cli(project, env, "jobs", "revert", job)
         done = record.read_bytes()
-        error = b"job busy"
+        fresh = record.with_name("fresh")
+        command = [BIN, "jobs", "apply", job]
+        options = {"cwd": project, "env": env, "capture_output": True, "timeout": 30}
         # A slow machine can use up the two seconds that an apply waits.
-        while b"job busy" in error:
+        for _ in range(20):
             target.write_text("original\n")
-            record.unlink()
-            os.mkfifo(record)
-            with (record.parent / "lock").open("a") as lock:
+            os.mkfifo(fresh)
+            fresh.rename(record)
+            with (
+                ThreadPoolExecutor(1) as pool,
+                (record.parent / "lock").open("a") as lock,
+            ):
                 fcntl.flock(lock, fcntl.LOCK_EX)
-                process = subprocess.Popen(
-                    [BIN, "jobs", "apply", job],
-                    cwd=project,
-                    env=env,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                )
+                apply = pool.submit(subprocess.run, command, check=False, **options)
                 # Every read before the lock is free gets the old state.
                 limit = None
                 while limit is None or time.monotonic() < limit:
-                    assert process.poll() is None or limit, process.stderr.read()
-                    # This fails unless the apply has the pipe open.
-                    with contextlib.suppress(OSError):
-                        pipe = os.open(record, os.O_WRONLY | os.O_NONBLOCK)
-                        limit = limit or time.monotonic() + 0.5
-                        try:
-                            os.write(pipe, done)
-                        finally:
-                            os.close(pipe)
+                    assert limit or not apply.done(), apply.result()
                     time.sleep(0.01)
+                    try:
+                        # This fails unless the apply has the pipe open.
+                        pipe = os.open(record, os.O_WRONLY | os.O_NONBLOCK)
+                    except OSError:
+                        continue
+                    # The next read gets a pipe of its own, so none sees two records.
+                    os.mkfifo(fresh)
+                    fresh.rename(record)
+                    os.write(pipe, done)
+                    os.close(pipe)
+                    limit = limit or time.monotonic() + 0.5
                 # The other apply finishes and lets go of the job.
                 target.write_text("changed\n")
-                record.unlink()
-                record.write_bytes(applied)
-            _, error = process.communicate(timeout=30)
-            assert process.returncode == 1
+                fresh.write_bytes(applied)
+                fresh.rename(record)
+                fcntl.flock(lock, fcntl.LOCK_UN)
+                error = apply.result().stderr
+            if b"job busy" not in error:
+                break
         assert b"job already in requested state" in error, error
         assert target.read_text() == "changed\n"
     print("ok  an apply that waited for another one reads the job again")
