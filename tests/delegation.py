@@ -16,6 +16,7 @@ from programmable import (
     ask,
     call,
     cli,
+    fail_deletion,
     plain_user,
     service,
 )
@@ -604,9 +605,10 @@ def test_remove_waits():
         (root / "moved").rename(directory)
 
         # A worker holds the lock for a moment after it reported its result. In
-        # that time the job can also start a new run.
+        # that time the job can also start a new run or stop partway.
         for change, held, expected in [
             ("running", True, "is running"),
+            ("applying", False, "stopped partway"),
             (None, False, ""),
         ]:
             save(data)
@@ -631,6 +633,13 @@ def test_remove_waits():
                 assert record.exists() == bool(change)
         assert not directory.exists()
 
+        # A deletion that fails is reported, and running it again finishes it.
+        directory.mkdir()
+        save(data)
+        fail_deletion(project, env, directory / "work-1", "jobs", "remove", job)
+        assert json.loads(cli(project, env, "jobs", "list").stdout) == []
+        cli(project, env, "jobs", "remove", job)
+        assert not directory.exists()
     print("ok  job removal waits for a finishing worker but not for a new run")
 
 
@@ -658,7 +667,9 @@ def test_remove_read_only():
         for path in [directory / "work-1/link", cache / "link"]:
             path.symlink_to(outside)
         sealed.chmod(0)
-        for path in [cache, outside]:
+        other = directory.parent / "other"
+        other.mkdir()
+        for path in [cache, outside, other]:
             path.chmod(0o555)
         run = subprocess.run(
             [*command, "jobs", "remove", job],
@@ -670,7 +681,8 @@ def test_remove_read_only():
         )
         assert run.returncode == 0, run.stderr
         assert not directory.exists()
-        assert outside.stat().st_mode & 0o777 == 0o555
+        for path in [outside, other]:
+            assert path.stat().st_mode & 0o777 == 0o555
         assert (outside / "file").read_text() == "kept"
     print("ok  job removal opens read-only directories and leaves linked ones alone")
 

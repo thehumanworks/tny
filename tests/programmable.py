@@ -134,6 +134,21 @@ def plain_user():
     return None
 
 
+def fail_deletion(root, env, directory, *args):
+    """Run Tiny on a tree that is too deep for its limit of open files."""
+    (directory / ("d/" * 64)).mkdir(parents=True)
+    run = subprocess.run(
+        ["sh", "-c", 'ulimit -n 40; exec "$@"', "sh", BIN, *args],
+        env=env,
+        cwd=root,
+        capture_output=True,
+        timeout=15,
+        check=False,
+    )
+    assert run.returncode == 1 and b"Too many open files" in run.stderr, run.stderr
+    assert directory.exists()
+
+
 def ask(root, env, *args):
     return json.loads(cli(root, env, "ask", "--json", *args).stdout)
 
@@ -350,6 +365,32 @@ def test_interrupted_session_removal():
             assert "just removed" in sender.result()
         assert not directory.exists() and not mail.exists()
     print("ok  an interrupted session removal can be finished and leaves no peer mail")
+
+
+def test_failed_session_removal():
+    with service(lambda h: answer(h, "ok")) as (root, env):
+        session = ask(root, env, "hello")["session_id"]
+        directory = root / ".tny/runs" / session
+        info = directory / "session.json"
+        text = info.read_text()
+        # Fail on a folder that is listed after the metadata, so deleting in
+        # that order would lose the metadata first.
+        for n in range(100):
+            stuck = directory / f"x{n}"
+            stuck.mkdir()
+            info.unlink()
+            info.write_text(text)
+            names = os.listdir(directory)
+            if names.index(info.name) < names.index(stuck.name):
+                break
+            stuck.rmdir()
+        assert stuck.exists()
+        fail_deletion(root, env, stuck, "sessions", "remove", session)
+        assert info.read_text() == text
+        assert json.loads(cli(root, env, "sessions", "--json").stdout) == []
+        cli(root, env, "sessions", "remove", session)
+        assert not directory.exists()
+    print("ok  a session removal that fails is reported and can be run again")
 
 
 def test_controller():
@@ -1172,6 +1213,7 @@ if __name__ == "__main__":
     test_continue()
     test_remove_session()
     test_interrupted_session_removal()
+    test_failed_session_removal()
     test_controller_steps()
     test_definitions()
     test_chat_usage()
