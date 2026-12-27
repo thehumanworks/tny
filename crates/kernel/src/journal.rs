@@ -198,7 +198,6 @@ fn saved(dir: &Path, workspace: &str) -> Result<Option<Info>> {
     if dir.is_dir()
         && let Some(s) = store::read(&dir.join("session.json"))?
         && let Ok(info) = serde_json::from_str::<Info>(&s)
-        && info.updated > 0
         && info.workspace == workspace
         && dir.ends_with(&info.id)
         && store::name(&info.id).is_ok()
@@ -214,8 +213,10 @@ pub fn list(root: &Path, workspace: &str) -> Result<Vec<Info>> {
     if path.exists() {
         for entry in fs::read_dir(path)? {
             let path = entry?.path();
-            // `remove` deletes the journal first.
+            // A session without a message has nothing to resume. `remove`
+            // deletes the journal first.
             if let Some(info) = saved(&path, workspace)?
+                && info.updated > 0
                 && path.join("events.jsonl").is_file()
             {
                 items.push(info);
@@ -672,6 +673,26 @@ mod tests {
         assert!(Session::resume(&root, "here", "s1").is_err());
         assert!(!root.join("runs/s1").exists());
         assert!(remove(&root, "here", "s1").is_err());
+        Ok(fs::remove_dir_all(root)?)
+    }
+
+    #[test]
+    fn a_session_without_a_message_can_be_removed_once_closed() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("tny-test-{}", id()?));
+        let starting = Session::open(&root, "here", "s1", false)?;
+        let busy = remove(&root, "here", "s1").unwrap_err();
+        assert!(busy.to_string().contains("busy"));
+        drop(starting);
+        assert!(remove(&root, "elsewhere", "s1").is_err());
+        assert!(list(&root, "here")?.is_empty());
+        // Both refusals left it whole.
+        drop(Session::resume(&root, "here", "s1")?);
+        remove(&root, "here", "s1")?;
+        assert!(!root.join("runs/s1").exists());
+        // One that has only its journal so far is not known yet.
+        let _journal = store::private(&root.join("runs/s2/events.jsonl"))?;
+        assert!(remove(&root, "here", "s2").is_err());
+        assert!(root.join("runs/s2/events.jsonl").exists());
         Ok(fs::remove_dir_all(root)?)
     }
 

@@ -254,6 +254,23 @@ def test_remove_session():
         # Nor does a session without its metadata.
         (runs / third / "session.json").unlink()
         assert listed() == []
+        # A turn that failed before its first message still named its session,
+        # and so did a goal that could not start.
+        nokey = {k: v for k, v in env.items() if k != "OPENAI_API_KEY"}
+        failed = cli(root, nokey, "ask", "--json", "hello", status=1)
+        unsent = json.loads(failed.stdout)["session_id"]
+        goal = json.loads(cli(root, nokey, "goals", "--json", "add", "G").stdout)["id"]
+        cli(root, nokey, "goals", "run")
+        shown = cli(root, nokey, "goals", "--json", "show", goal).stdout
+        planner = json.loads(shown)["runs"][0]["session"]
+        cli(root, env, "sessions", "remove", planner, status=1)
+        cli(root, env, "goals", "cancel", goal)
+        for session in [unsent, planner]:
+            cli(other, env, "sessions", "remove", session, status=1)
+            assert (runs / session / "events.jsonl").exists()
+            assert listed() == []
+            cli(root, env, "sessions", "remove", session)
+            assert not (runs / session).exists()
     print("ok  remove one saved session of this workspace, never one in use")
 
 
