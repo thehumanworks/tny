@@ -294,7 +294,7 @@ def test_interrupted_worker(cancel=False):
             goals(root, env, "cancel", goal["id"])
             session = goals(root, env, "show", goal["id"])["runs"][-1]["session"]
             kept = cli(root, env, "sessions", "remove", session, status=1)
-            assert b"tny goals run" in kept.stderr, kept.stderr
+            assert b"start it if it is not running" in kept.stderr, kept.stderr
         restart = cli(root, env, "goals", "run")
         assert goals(root, env, "list")["reconcile"] == goal["id"]
         assert goals(root, env, "show", second["id"])["phase"] == "queued"
@@ -303,13 +303,13 @@ def test_interrupted_worker(cancel=False):
         # The pause keeps the interrupted run, even once the goal is cancelled.
         session = recovered["runs"][-1]["session"]
         kept = cli(root, env, "sessions", "remove", session, status=1)
-        assert f"tny goals cancel {goal['id']}".encode() in kept.stderr, kept.stderr
+        action = b"cancel it again" if cancel else b"the user has cancelled it"
+        assert goal["id"].encode() in kept.stderr, kept.stderr
+        assert action in kept.stderr, kept.stderr
         # Cancelling is enough now, and works while a supervisor is running.
-        assert b"tny goals run" not in kept.stderr, kept.stderr
-        options = ["--cwd", root, "sessions", "remove", session]
-        kept = cli(root / ".tny", env, *options, status=1)
-        command = f"tny goals cancel {goal['id']} --cwd '{root.resolve()}'"
-        assert command.encode() in kept.stderr, kept.stderr
+        assert b"start it" not in kept.stderr, kept.stderr
+        # An agent can see this too, and it may not cancel or run goals.
+        assert b"tny goals" not in kept.stderr, kept.stderr
         assert (root / ".tny/runs" / session / "session.json").exists()
         if cancel:
             assert recovered["phase"] == "cancelled"

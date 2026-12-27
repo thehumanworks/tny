@@ -37,20 +37,22 @@ pub fn remove(cfg: &Config, id: &str) -> Result<()> {
     let dir = workspace_dir(cfg);
     let ledger = Ledger::new(dir.clone());
     if let Some((goal, phase)) = ledger.holder(id)? {
-        let at = goals::location(cfg);
+        // Agents may not cancel or run goals, so say who does.
         if phase != Phase::Cancelled {
             bail!(
-                "goal {goal} still depends on this session. Let it finish or run tny goals cancel {goal}{at}."
+                "goal {goal} still depends on this session. Remove it once the goal has finished \
+                 or the user has cancelled it."
             );
         }
         if ledger.interrupted_goal(&goal)?.is_some() {
             bail!(
-                "goal {goal} was cancelled during this session. Run tny goals cancel {goal}{at} to release it."
+                "goal {goal} was cancelled during this session. The user has to cancel it again \
+                 to release the session."
             );
         }
         bail!(
-            "goal {goal} was cancelled, but its turn has not been recorded as over. Wait for the goal \
-             supervisor, or run tny goals run{at} if none is running. Then run this command again."
+            "goal {goal} was cancelled, but its turn has not been recorded as over. The goal supervisor \
+             does that. The user has to start it if it is not running. Then run this command again."
         );
     }
     // Mail goes last. Mail without a session is left from a deletion that
