@@ -1,6 +1,6 @@
 //! `tny mcp install` registers this program as the MCP server "tiny" of another agent.
 use crate::config::Args;
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use clap::Parser;
 use std::{env, ffi::OsStr};
 use tny_ui::host::{Agent, Server};
@@ -29,12 +29,7 @@ pub fn run(args: &Args) -> Result<()> {
     for word in parts.next().unwrap_or_default() {
         served.push(word.to_str().context("expected UTF-8 options")?);
     }
-    let parsed = Args::try_parse_from([&["tny"], &served[..]].concat());
-    if !parsed.is_ok_and(|a| {
-        super::check(&a).is_ok() && !(a.http || a.ui || a.dry_run || a.continue_session)
-    }) {
-        bail!("tny mcp cannot serve these options over stdio. See tny mcp --help");
-    }
+    check(&served).context("tny mcp cannot serve these options (see tny mcp --help)")?;
     let exe = env::current_exe()?;
     let server = Server {
         name: "tiny",
@@ -64,4 +59,18 @@ pub fn run(args: &Args) -> Result<()> {
     }
     println!("To remove it, run: {removal}");
     Ok(())
+}
+
+/// Whether `tny mcp` can start with these arguments and serve over stdio.
+fn check(served: &[&str]) -> Result<()> {
+    let args = Args::try_parse_from([&["tny"], served].concat()).map_err(|error| {
+        let text = error.to_string();
+        anyhow!(text.lines().next().unwrap_or_default().to_owned())
+    })?;
+    super::check(&args)?;
+    ensure!(
+        !(args.http || args.ui || args.dry_run || args.continue_session),
+        "use options that work over stdio"
+    );
+    args.check()
 }

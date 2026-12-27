@@ -498,6 +498,14 @@ def test_arguments():
             ["--dry-run"],
             ["--help"],
             ["extra"],
+            ["--base-url", "example.com/v1"],
+            ["--base-url=https://user:key@example.com/v1"],
+            ["--context-window", "0"],
+            ["--provider", "open ai"],
+            ["--cwd", str(s.root / "missing")],
+            ["--cwd", str(BIN)],
+            ["--remote-cwd", "src"],
+            ["--remote=-oProxyCommand=x"],
         ):
             refused(*agent, "--", *options, expected="tny mcp --help")
 
