@@ -461,6 +461,7 @@ def conflicts(host, program=BIN, options=()):
         yield {**entry, "exposure": "codemode"}
     if host != "codex":
         yield {**entry, "type": "http"}
+        yield {**entry, "url": "https://example.com/mcp"}
         yield {**entry, "enabled": "no"}
         yield {**entry, "env": {"A": 5}}
         yield None
@@ -701,6 +702,8 @@ def test_arguments():
             ["--agent"],
             ["--http"],
             ["--resume", "last"],
+            ["--continue"],
+            ["--ui"],
             ["--attach", "file.png"],
             ["--dry-run"],
             ["--help"],
@@ -715,6 +718,9 @@ def test_arguments():
             ["--remote=-oProxyCommand=x"],
         ):
             refused(*agent, "--", *options, expected="tny mcp --help")
+
+        run = s.tiny("mcp", "install", "--dry-run", "--agent=claude")
+        assert run.stdout.startswith("Would register"), run.stdout
 
         page = s.tiny("mcp", "install", "--help").stdout
         for text in ("--agent", "pi|claude|codex", "--dry-run", "-- "):
