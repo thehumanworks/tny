@@ -356,8 +356,9 @@ def test_stuck_client():
         if "resume" in str(request["input"]):
             answer(h, "resumed")
         elif "sleep" in str(request["input"]) and done:
-            reached.set()
+            # The test cancels at once, which would break an unfinished reply.
             call(h, "sleep 30", "slow")
+            reached.set()
         elif done < steps:
             call(h, f"echo {done}", f"terminal_{done}")
         else:
