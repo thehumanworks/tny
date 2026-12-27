@@ -592,7 +592,7 @@ def test_expansion():
                 for dry in (True, False):
                     run = s.install(*options, dry=dry, program=program, status=int(bad))
                     if bad:
-                        assert f"{host} would expand" in run.stderr, run.stderr
+                        assert f"{host} may expand" in run.stderr, run.stderr
                         assert s.config()[1] is None and s.calls() == []
                 if not bad:
                     assert s.config()[1] == ours(host, program, options)

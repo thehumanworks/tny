@@ -150,7 +150,7 @@ impl Agent {
         Ok(servers.get(name).cloned())
     }
 
-    /// Whether the host puts something else in the place of this text when it starts a server.
+    /// Whether the host may put something else in the place of this text when it starts a server.
     fn expands(self, text: &str) -> bool {
         match self {
             Self::Pi => text == "~" || text.starts_with("~/"),
@@ -167,7 +167,7 @@ impl Agent {
         for text in [&[server.command], server.args].concat() {
             ensure!(
                 !self.expands(text),
-                "{} would expand {text:?} when it starts the server. Use text without {}",
+                "{} may expand {text:?} when it starts the server. Use text without {}",
                 self.name(),
                 if self == Self::Pi { "~" } else { "${...}" }
             );
