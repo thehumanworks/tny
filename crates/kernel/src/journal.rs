@@ -286,11 +286,42 @@ fn claim(file: &File) -> Result<()> {
     Ok(())
 }
 
+/// The unfinished metadata beside an empty journal, if there is nothing else.
+/// The session then stopped while it was being created and holds nothing.
+fn unstarted(dir: &Path) -> Result<Option<Vec<PathBuf>>> {
+    let mut staged = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name.to_string_lossy().starts_with(".stage-") {
+            staged.push(entry.path());
+        } else if name != "events.jsonl" || entry.metadata()?.len() > 0 {
+            return Ok(None);
+        }
+    }
+    Ok(Some(staged))
+}
+
 /// Delete a saved session of this workspace, named by its whole id. Running it
 /// again finishes a deletion that was interrupted.
 pub fn remove(root: &Path, workspace: &str, id: &str) -> Result<()> {
     let dir = root.join("runs").join(store::name(id).context(UNKNOWN)?);
+    let path = dir.join("events.jsonl");
     if saved(&dir, workspace)?.is_none() {
+        // Look before locking, because this can be a session of another
+        // workspace, and again after it, because this one can just be starting.
+        // The journal goes last, so a new one never loses its metadata.
+        if let Ok(file) = open_journal(&path, false)
+            && unstarted(&dir)?.is_some()
+        {
+            claim(&file)?;
+            if let Some(staged) = unstarted(&dir)? {
+                for file in staged {
+                    fs::remove_file(file)?;
+                }
+                fs::remove_file(path)?;
+            }
+        }
         // All that can be left after the metadata is the empty directory, and
         // this deletes nothing else.
         use std::io::ErrorKind::{DirectoryNotEmpty, NotADirectory, NotFound};
@@ -299,7 +330,6 @@ pub fn remove(root: &Path, workspace: &str, id: &str) -> Result<()> {
             _ => anyhow!(e).context(format!("could not delete {}", dir.display())),
         });
     }
-    let path = dir.join("events.jsonl");
     // Listing and resume need the journal, so it goes first. The metadata names
     // the workspace, so it goes last.
     if path.try_exists()? {
@@ -689,10 +719,39 @@ mod tests {
         drop(Session::resume(&root, "here", "s1")?);
         remove(&root, "here", "s1")?;
         assert!(!root.join("runs/s1").exists());
-        // One that has only its journal so far is not known yet.
-        let _journal = store::private(&root.join("runs/s2/events.jsonl"))?;
-        assert!(remove(&root, "here", "s2").is_err());
-        assert!(root.join("runs/s2/events.jsonl").exists());
+        Ok(fs::remove_dir_all(root)?)
+    }
+
+    #[test]
+    fn a_session_that_stopped_while_starting_can_be_removed() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("tny-test-{}", id()?));
+        let dir = root.join("runs/s1");
+        let path = dir.join("events.jsonl");
+        // It locks the journal before it saves the metadata.
+        let starting = store::private(&path)?;
+        fs::write(dir.join(".stage-1"), "{")?;
+        claim(&starting)?;
+        let busy = remove(&root, "here", "s1").unwrap_err();
+        assert!(busy.to_string().contains("busy"));
+        assert!(dir.join(".stage-1").exists());
+        // A journal with events or any other file is not such a leftover, so
+        // its lock does not matter.
+        for other in ["events.jsonl", "session.json", "blobs"] {
+            fs::write(dir.join(other), "{}")?;
+            let unknown = remove(&root, "here", "s1").unwrap_err();
+            assert_eq!(unknown.to_string(), UNKNOWN, "{other}");
+            assert!(path.exists() && dir.join(".stage-1").exists());
+            match other {
+                "events.jsonl" => fs::write(&path, "")?,
+                _ => fs::remove_file(dir.join(other))?,
+            }
+        }
+        starting.unlock()?;
+        remove(&root, "here", "s1")?;
+        assert!(!dir.exists());
+        // One that had not locked its journal yet cannot start any more.
+        assert!(claim(&starting).is_err());
+        assert!(remove(&root, "here", "s1").is_err());
         Ok(fs::remove_dir_all(root)?)
     }
 
