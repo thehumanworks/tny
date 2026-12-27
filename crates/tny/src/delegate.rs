@@ -368,9 +368,14 @@ pub fn jobs(cfg: &Config, args: &[&str]) -> Result<Output> {
         if root.try_exists()? {
             for entry in fs::read_dir(root)? {
                 let dir = entry?.path();
+                let record = dir.join("job.json");
+                // Skip what is not a job, one that another process is still
+                // creating, and one that it removes just now.
+                if !record.is_file() {
+                    continue;
+                }
                 match Job::inspect(&dir) {
-                    // Not a job, or removed by another process just now.
-                    Err(_) if !dir.join("job.json").is_file() => {}
+                    Err(_) if !record.is_file() => {}
                     job => list.push(job?.status()),
                 }
             }

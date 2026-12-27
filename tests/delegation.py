@@ -684,6 +684,28 @@ end""")
         cli(project, env, "jobs", "show", job, status=1)
         cli(project, env, "jobs", "remove", job)
         assert not directory.exists()
+
+        # A listing that comes before the record skips the job, also when the
+        # record appears a moment later. The pipe holds one that reads too early.
+        directory.mkdir()
+        os.mkfifo(record)
+        with subprocess.Popen(
+            [BIN, "jobs", "list"], cwd=project, env=env, stdout=subprocess.PIPE
+        ) as process:
+            while process.poll() is None:
+                try:
+                    pipe = os.open(record, os.O_WRONLY | os.O_NONBLOCK)
+                except OSError:
+                    time.sleep(0.01)
+                    continue
+                (root / "record").write_text(json.dumps(data))
+                (root / "record").rename(record)
+                os.close(pipe)
+                break
+            assert json.load(process.stdout) == []
+        assert process.returncode == 0
+        record.unlink()
+
         for state in ["failed", "running", "done"]:
             directory.mkdir(exist_ok=True)
             record.write_text(json.dumps({**data, "state": state}))
