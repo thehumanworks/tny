@@ -40,6 +40,9 @@ pub struct Args {
     /// HTTP bind port (default 8080, 0 selects an available port)
     #[arg(long, requires = "http")]
     pub port: Option<u16>,
+    /// Show what mcp install would run, without changing settings
+    #[arg(long)]
+    pub dry_run: bool,
     /// Save an agent in this project
     #[arg(long, conflicts_with = "global")]
     pub project: bool,
@@ -189,6 +192,47 @@ impl Credentials {
     }
 }
 
+fn endpoint(base: &str) -> Result<()> {
+    let parsed = url::Url::parse(base).context("set a provider base URL")?;
+    ensure!(
+        matches!(parsed.scheme(), "http" | "https")
+            && parsed.host().is_some()
+            && parsed.username().is_empty()
+            && parsed.password().is_none()
+            && parsed.query().is_none()
+            && parsed.fragment().is_none(),
+        "invalid base URL"
+    );
+    Ok(())
+}
+
+impl Args {
+    /// Refuse values that Config refuses in any project, environment and settings.json.
+    pub fn check(&self) -> Result<()> {
+        if let Some(name) = &self.provider {
+            store::name(name)?;
+        }
+        if let Some(base) = &self.base_url {
+            endpoint(base)?;
+        }
+        ensure!(
+            self.context_window != Some(0),
+            "context window must be positive"
+        );
+        let cwd = self.cwd.clone().unwrap_or_default();
+        ensure!(
+            cwd.is_relative() || cwd.is_dir(),
+            "invalid project directory"
+        );
+        tny_kernel::terminal::Workspace {
+            cwd,
+            remote: self.remote.clone(),
+            remote_cwd: self.remote_cwd.clone(),
+        }
+        .validate()
+    }
+}
+
 pub fn var(key: &str) -> Option<String> {
     env::var(key).ok().filter(|s| !s.is_empty())
 }
@@ -238,16 +282,7 @@ impl Config {
             .unwrap_or_else(|| default_base.into())
             .trim_end_matches('/')
             .to_string();
-        let parsed = url::Url::parse(&base).context("set a provider base URL")?;
-        ensure!(
-            matches!(parsed.scheme(), "http" | "https")
-                && parsed.host().is_some()
-                && parsed.username().is_empty()
-                && parsed.password().is_none()
-                && parsed.query().is_none()
-                && parsed.fragment().is_none(),
-            "invalid base URL"
-        );
+        endpoint(&base)?;
         let wire = match args
             .wire_api
             .clone()

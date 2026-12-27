@@ -36,17 +36,22 @@ Navigation == Showing => Screen.children = Children \ {"harness", "__worker"}
 Scope == path # <<>> /\ Showing =>
     LET group == path[1]
         flags == Screen.flags
-    IN /\ {"--help", "--cwd"} \subseteq flags
+        install == path = <<"mcp", "install">>
+    IN /\ "--help" \in flags
+       \* Installing takes server options only after "--", where --cwd belongs too.
+       /\ ("--cwd" \in flags <=> ~install)
+       /\ ("--dry-run" \in flags <=> install)
+       /\ (install => "--agent" \in flags)
        /\ ("--device" \in flags <=> group = "login")
        /\ ("--forget" \in flags <=> group = "logout")
        /\ ("--background" \in flags <=> group = "delegate")
-       /\ (\A f \in {"--http", "--host", "--port"} : (f \in flags <=> group = "mcp"))
+       /\ (\A f \in {"--http", "--host", "--port"} : (f \in flags <=> path = <<"mcp">>))
        /\ ("--pcm" \in flags <=> group = "voice")
        /\ ("--ui" \in flags <=> group = "ask")
        /\ ("--continue" \in flags <=> "--resume" \in flags)
        /\ (group \in {"ask", "voice"} => "--resume" \in flags)
        /\ ("--project" \in flags <=> group \in {"agent", "harness"}
                                /\ (Len(path) = 1 \/ path[2] \in {"save", "define"}))
-       /\ (group \in {"ask", "voice", "delegate", "mcp"} \/ path \in {<<"goals","run">>, <<"goals","serve">>}
+       /\ (group \in {"ask", "voice", "delegate"} \/ path \in {<<"mcp">>, <<"goals","run">>, <<"goals","serve">>}
            => {"--provider", "--model", "--permission-mode"} \subseteq flags)
 =============================================================================

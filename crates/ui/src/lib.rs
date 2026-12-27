@@ -10,6 +10,8 @@ pub mod document;
 #[cfg(feature = "terminal")]
 pub mod driver;
 mod grid;
+#[cfg(feature = "terminal")]
+pub mod host;
 mod inline;
 mod stream;
 pub mod ui;

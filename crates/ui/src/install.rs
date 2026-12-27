@@ -1,14 +1,12 @@
 //! Explicit user-level setup. No document or tool call invokes this code.
-mod host;
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use host::Agent;
-use serde_json::{Value, json};
 use std::{
-    env, fs,
+    fs,
     io::{ErrorKind, Write},
-    path::{Path, PathBuf},
+    path::Path,
 };
+use tny_ui::host::{Agent, Server, pi_dir, this_program};
 
 const HELP: &str = "Usage: tny-ui install --agent pi|claude|codex [--dry-run]
   pi       Install the inline dashboard extension and register MCP (direct)
@@ -19,81 +17,12 @@ const HELP: &str = "Usage: tny-ui install --agent pi|claude|codex [--dry-run]
   --dry-run           Show the plan without running host commands or writing files
 All registrations use the name tny and the absolute path of this executable.";
 
-impl Agent {
-    fn current(self) -> Result<Option<Value>> {
-        if self == Self::Codex {
-            // Ask Codex to parse its TOML. Never echo other servers' configuration.
-            let servers = host::codex_servers()?;
-            for server in servers {
-                let name = server["name"]
-                    .as_str()
-                    .context("unexpected Codex MCP entry")?;
-                if name == "tny" {
-                    ensure!(
-                        server["enabled"] != false,
-                        "Codex MCP server tny is disabled"
-                    );
-                    return Ok(Some(server["transport"].clone()));
-                }
-            }
-            return Ok(None);
-        }
-        let path = match self {
-            Self::Pi => pi_dir()?.join("mcp.json"),
-            Self::Claude => directory("CLAUDE_CONFIG_DIR", "")?.join(".claude.json"),
-            Self::Codex => unreachable!(),
-        };
-        let data = match fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e.into()),
-        };
-        let config: Value = serde_json::from_slice(&data)
-            .with_context(|| format!("cannot inspect {}", path.display()))?;
-        ensure!(
-            config.is_object(),
-            "invalid configuration at {}",
-            path.display()
-        );
-        let Some(servers) = config.get("mcpServers") else {
-            return Ok(None);
-        };
-        let servers = servers
-            .as_object()
-            .context("invalid mcpServers configuration")?;
-        Ok(servers.get("tny").cloned())
+// Claude Code and Codex can show eligible forms in their own prompt.
+fn arguments(agent: Agent) -> &'static [&'static str] {
+    match agent {
+        Agent::Pi => &["mcp"],
+        Agent::Claude | Agent::Codex => &["mcp", "--prompt", "auto"],
     }
-
-    fn installed(self, exe: &str) -> Result<bool> {
-        let Some(server) = self.current()? else {
-            return Ok(false);
-        };
-        ensure!(
-            server["command"] == exe
-                && server["args"] == json!(self.args())
-                && server["enabled"] != false
-                && server.get("url").is_none()
-                && (self != Self::Pi || server["exposure"] == "direct"),
-            "MCP server tny already has different settings. Inspect it with {} mcp list before changing it.",
-            self.name()
-        );
-        Ok(true)
-    }
-}
-
-fn directory(key: &str, default: &str) -> Result<PathBuf> {
-    let dir = match env::var_os(key).filter(|s| !s.is_empty()) {
-        Some(value) => PathBuf::from(value),
-        None => env::home_dir()
-            .context("cannot locate home directory")?
-            .join(default),
-    };
-    ensure!(dir.is_absolute(), "{key} must be an absolute directory");
-    Ok(dir)
-}
-
-fn pi_dir() -> Result<PathBuf> {
-    directory("PI_CODING_AGENT_DIR", ".pi/agent")
 }
 
 fn extension() -> String {
@@ -138,12 +67,7 @@ pub fn run(args: &[String]) -> Result<()> {
         match word {
             "--help" | "-h" => return Ok(crate::output(HELP)?),
             "--agent" if agent.is_none() => {
-                agent = Some(match words.next() {
-                    Some("pi") => Agent::Pi,
-                    Some("claude" | "claude-code") => Agent::Claude,
-                    Some("codex") => Agent::Codex,
-                    _ => bail!("{HELP}"),
-                })
+                agent = Some(words.next().and_then(Agent::parse).context(HELP)?)
             }
             "--dry-run" => dry = true,
             "--extension-only" if inline => mcp = false,
@@ -165,8 +89,12 @@ pub fn run(args: &[String]) -> Result<()> {
     } else {
         None
     };
-    let exe = env::current_exe()?;
-    let exe = exe.to_str().context("expected a UTF-8 executable path")?;
+    let exe = this_program()?;
+    let server = Server {
+        name: "tny",
+        command: &exe,
+        args: arguments(agent),
+    };
     if dry {
         if let Some(path) = path {
             println!("Would install Pi extension at {path:?}");
@@ -174,12 +102,12 @@ pub fn run(args: &[String]) -> Result<()> {
         if mcp {
             println!(
                 "Would register MCP server: {:?}",
-                agent.registration_command(exe)
+                agent.registration_command(&server)
             );
         }
         return Ok(());
     }
-    let add = mcp && !agent.installed(exe)?;
+    let add = mcp && !agent.installed(&server)?;
     let mut created = None;
     if let Some(path) = &path {
         let code = extension();
@@ -189,7 +117,7 @@ pub fn run(args: &[String]) -> Result<()> {
             created = Some((path, code));
         }
     }
-    if add && let Err(err) = agent.register(exe) {
+    if add && let Err(err) = agent.register(&server) {
         if let Some((path, code)) = created
             && fs::read(path).is_ok_and(|b| b == code.as_bytes())
         {
