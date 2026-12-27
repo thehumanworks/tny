@@ -11,6 +11,7 @@ use std::{
     os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::Path,
     sync::Arc,
+    time::Duration,
 };
 use tny_kernel::{
     controller,
@@ -287,6 +288,26 @@ fn settle(cfg: &Config, dir: &Path, id: &str) -> String {
     }
 }
 
+/// Take the lock of a job that can be removed. A worker reports its result just
+/// before it lets go of the lock, so wait for that, but never for a new run.
+fn claim(cfg: &Config, dir: &Path) -> Result<fs::File> {
+    let check = || match dir.join("job.json").try_exists()? {
+        true => Job::inspect(dir)?.removable(cfg, dir),
+        false => Ok(()),
+    };
+    // A live worker holds the lock, so name the state before asking for it.
+    check()?;
+    let file = store::private(&dir.join("lock"))?;
+    for _ in 0..100 {
+        if file.try_lock().is_ok() {
+            return Ok(file);
+        }
+        check()?;
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    lock(dir)
+}
+
 // A worker can leave directories that their owner may not list or change.
 // Links are skipped, so nothing outside the job changes.
 fn open_dirs(path: &Path) -> std::io::Result<()> {
@@ -305,11 +326,7 @@ fn remove(cfg: &Config, root: &Path, dir: &Path) -> Result<()> {
     // Listing skips a job without its record, so that goes first. What is left
     // of an interrupted deletion has none and can go.
     let record = dir.join("job.json");
-    if record.try_exists()? {
-        // A live worker holds the lock, so name the state before asking for it.
-        Job::inspect(dir)?.removable(cfg, dir)?;
-    }
-    let _lock = lock(dir)?;
+    let _lock = claim(cfg, dir)?;
     let _writer =
         lock(root).context("an apply or snapshot is in progress, run the command again")?;
     if record.try_exists()? {
@@ -326,12 +343,14 @@ fn remove(cfg: &Config, root: &Path, dir: &Path) -> Result<()> {
         fs::File::open(dir)?.sync_all()?;
     }
     fs::remove_dir_all(dir)
-        .or_else(|e| {
-            if e.kind() != std::io::ErrorKind::PermissionDenied {
-                return Err(e);
+        .or_else(|e| match e.kind() {
+            // Another removal that held the lock first got here too.
+            std::io::ErrorKind::NotFound => Ok(()),
+            std::io::ErrorKind::PermissionDenied => {
+                open_dirs(dir)?;
+                fs::remove_dir_all(dir)
             }
-            open_dirs(dir)?;
-            fs::remove_dir_all(dir)
+            _ => Err(e),
         })
         .with_context(|| format!("delete {}, then run the command again", dir.display()))
 }

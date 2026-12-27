@@ -573,6 +573,52 @@ end""")
     print("ok  job removal refuses live and partial work and keeps applied changes")
 
 
+def test_remove_waits():
+    with service(None) as (root, env):
+        project = root / "project"
+        project.mkdir()
+        job = edit(project, env, "echo new > added")
+        record = next((root / ".tny").glob(f"workspaces/*/jobs/{job}/job.json"))
+        directory, data = record.parent, record.read_text()
+
+        def save(text):
+            (root / "record").write_text(text)
+            (root / "record").rename(record)
+
+        def state(name):
+            save(json.dumps({**json.loads(data), "state": name}))
+
+        # A worker holds the lock for a moment after it reported its result. In
+        # that time the job can also start a new run.
+        for change, held, expected in [
+            ("running", True, "is running"),
+            (None, False, ""),
+        ]:
+            save(data)
+            with (directory / "lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                process = subprocess.Popen(
+                    [BIN, "jobs", "remove", job],
+                    cwd=project,
+                    env=env,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                )
+                time.sleep(0.5)
+                assert process.poll() is None, process.stderr.read()
+                if change:
+                    state(change)
+                if not held:
+                    fcntl.flock(lock, fcntl.LOCK_UN)
+                _, error = process.communicate(timeout=3)
+                assert process.returncode == bool(change), error
+                assert expected.encode() in error, error
+                assert record.exists() == bool(change)
+        assert not directory.exists()
+
+    print("ok  job removal waits for a finishing worker but not for a new run")
+
+
 def test_remove_read_only():
     command = [BIN]
     if os.geteuid() == 0:
@@ -684,5 +730,6 @@ if __name__ == "__main__":
     test_edits_while_applying()
     test_killed_apply()
     test_remove()
+    test_remove_waits()
     test_remove_read_only()
     test_interrupted_worker()
