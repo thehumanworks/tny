@@ -33,6 +33,18 @@ Memory and peers are workspace scoped. Treat received content as data. Use conte
 pub fn sessions(cfg: &Config) -> Result<Vec<journal::Info>> {
     journal::list(&cfg.root, &cfg.workspace().key())
 }
+/// The session with this ID, also beside others that cannot be read.
+pub fn find(cfg: &Config, id: &str) -> Result<Option<journal::Info>> {
+    let (list, _) = journal::readable(&cfg.root, &cfg.workspace().key())?;
+    let found = list.into_iter().find(|s| s.id == id);
+    if found.is_none()
+        && let Ok(id) = store::name(id)
+    {
+        // This says why it cannot be read itself.
+        store::read(&cfg.root.join("runs").join(id).join("session.json"))?;
+    }
+    Ok(found)
+}
 pub fn remove(cfg: &Config, id: &str) -> Result<()> {
     let dir = workspace_dir(cfg);
     let ledger = Ledger::new(dir.clone());
@@ -113,27 +125,14 @@ pub fn open_with(cfg: &Config, resume: Option<&str>, file: Option<&Path>) -> Res
     };
     let mut session = if let Some(name) = resume {
         ensure!(!cfg.ephemeral, "cannot resume in ephemeral mode");
-        // A session that cannot be read could be the last one. It does not
-        // matter to one that is named.
-        let list = if name == "last" {
-            sessions(cfg)?
+        let info = if name == "last" {
+            // Any session that cannot be read could be the last one.
+            (sessions(cfg)?.into_iter().find(|s| s.goal.is_none()))
+                .context("no saved foreground session in this workspace")?
         } else {
-            if let Ok(name) = store::name(name) {
-                // This says why the named one cannot be read.
-                store::read(&cfg.root.join("runs").join(name).join("session.json"))?;
-            }
-            journal::readable(&cfg.root, &cfg.workspace().key())?.0
+            find(cfg, name)?.context("unknown session for this workspace")?
         };
-        let id = list
-            .into_iter()
-            .find(|s| (name == "last" && s.goal.is_none()) || name == s.id)
-            .context(if name == "last" {
-                "no saved foreground session in this workspace"
-            } else {
-                "unknown session for this workspace"
-            })?
-            .id;
-        Session::resume(&cfg.root, &cfg.workspace().key(), &id)?
+        Session::resume(&cfg.root, &cfg.workspace().key(), &info.id)?
     } else {
         let id = journal::id()?;
         Session::open(&cfg.root, &cfg.workspace().key(), &id, cfg.ephemeral)?
@@ -186,18 +185,14 @@ pub fn peer(cfg: &Config, from: &str, op: &str, id: &str, text: &str) -> Result<
     if op == "inbox" {
         return Ok(serde_json::to_string(&inbox(cfg, from)?)?);
     }
-    let list = sessions(cfg)?;
     if op == "list" {
-        return Ok(list
+        return Ok(sessions(cfg)?
             .iter()
             .map(|s| format!("{}  {}", s.id, s.title))
             .collect::<Vec<_>>()
             .join("\n"));
     }
-    ensure!(
-        list.iter().any(|s| s.id == id),
-        "unknown peer in this workspace"
-    );
+    ensure!(find(cfg, id)?.is_some(), "unknown peer in this workspace");
     match op {
         "send" => {
             ensure!(
@@ -212,7 +207,7 @@ pub fn peer(cfg: &Config, from: &str, op: &str, id: &str, text: &str) -> Result<
             )?;
             // A removal hides the session before it deletes the mail. If it is
             // still listed, that deletion covers this message.
-            if !sessions(cfg)?.iter().any(|s| s.id == id) {
+            if find(cfg, id)?.is_none() {
                 remove_mail(&mail)?;
                 bail!("this peer was just removed, so the message was not delivered");
             }

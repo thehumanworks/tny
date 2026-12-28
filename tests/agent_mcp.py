@@ -848,6 +848,8 @@ TAILS = [
     ([FINISH], "", "idle"),
     ([FINISH, FOCUS], "", "idle"),
     ([FINISH, INSTALL], "", "idle"),
+    # A forked session starts like this.
+    ([{"event": "import", "messages": []}], "", "idle"),
     ([FINISH], '{"event":"mess', "idle"),
     ([FINISH, MESSAGE], "", "unfinished"),
     ([FINISH, LONG], "", "unfinished"),
@@ -880,7 +882,7 @@ class Saved:
             shutil.rmtree(path, ignore_errors=True)
             path.mkdir()
 
-    def session(self, name, seconds, title="a session", tail=TAILS[0]):
+    def session(self, name, seconds, title="a session", tail=TAILS[0], **more):
         """Write a session like a real one: the journal, then its metadata at once."""
         records, torn, _ = tail
         path = self.runs / name
@@ -888,7 +890,7 @@ class Saved:
         text = "".join(compact(record) + "\n" for record in [MESSAGE, *records])
         (path / "events.jsonl").write_text(text + torn)
         info = {"id": name, "title": title, "updated": int(seconds * 1_000_000)}
-        (path / ".stage-1").write_text(compact({**self.info, **info}))
+        (path / ".stage-1").write_text(compact({**self.info, **info, **more}))
         (path / ".stage-1").rename(path / "session.json")
         return path
 
@@ -1061,6 +1063,8 @@ def test_list_only_reads():
         for i, tail in enumerate(TAILS):
             saved.session(f"s{i}", 100 + i, tail=tail)
             expected[f"s{i}"] = tail[2]
+        saved.session("goal", 150, goal="g")
+        expected["goal"] = "idle"
         # A running job that lost its worker is one for tny_job to settle.
         for i, state in enumerate(JOB_STATES):
             saved.job(f"j{i}", 200 + i, state=state)
@@ -1134,6 +1138,17 @@ def test_list_unreadable():
                     # This says what is wrong with it.
                     assert job(client, item["id"])["isError"]
 
+            for name in broken:
+                shutil.rmtree(saved.jobs / name)
+                del found[name]
+
+            def reported(name, expected):
+                """MCP lists the job, and both say what is wrong with it."""
+                assert states(listing(client)["items"]) == {**found, name: "unreadable"}
+                assert expected in str(job(client, name)["content"])
+                error = cli(root / "project", env, "jobs", "list", status=1).stderr
+                assert f"{name}/job.json" in error.decode(), error
+
             # These cannot even be opened as a file.
             for i, name in enumerate(("folder", "loop")):
                 record = saved.job(name, 100 + i) / "job.json"
@@ -1142,16 +1157,11 @@ def test_list_unreadable():
                     record.mkdir()
                 else:
                     record.symlink_to(record)
-                found[name] = "unreadable"
-                assert states(listing(client)["items"]) == found
-                reason = str(job(client, name)["content"])
-                assert "job.json" in reason, reason
+                reported(name, "job.json")
+                shutil.rmtree(saved.jobs / name)
             (saved.jobs / "ring").symlink_to("ring")
+            reported("ring", "symbolic link")
             found["ring"] = "unreadable"
-            assert states(listing(client)["items"]) == found
-            assert "symbolic link" in str(job(client, "ring")["content"])
-            # The CLI does not leave out a broken job either.
-            cli(root / "project", env, "jobs", "list", status=1)
 
             # Whose session this is cannot be known, so its ID stays out.
             for name in ("lost-text", "lost-file", "lost-folder"):

@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     fs,
-    os::unix::fs::{DirBuilderExt, PermissionsExt},
+    os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt},
     path::Path,
     sync::Arc,
     time::{Duration, UNIX_EPOCH},
@@ -397,17 +397,9 @@ fn remove(cfg: &Config, root: &Path, dir: &Path) -> Result<()> {
         })
 }
 
-/// The names in the jobs folder that commands accept as an ID. Not all of them
-/// need to be jobs.
-fn ids(root: &Path) -> Result<Vec<String>> {
-    let mut ids = Vec::new();
-    if root.try_exists()? {
-        for entry in fs::read_dir(root)? {
-            let name = entry?.file_name().into_string();
-            ids.extend(name.ok().filter(|id| store::name(id).is_ok()));
-        }
-    }
-    Ok(ids)
+/// Whether a job has no record. It is then being created or deleted.
+fn gone(dir: &Path) -> bool {
+    matches!(fs::metadata(dir.join("job.json")), Err(e) if patch::missing(&e))
 }
 
 /// The jobs of this workspace as saved. Unlike `jobs list` this takes no lock
@@ -415,20 +407,29 @@ fn ids(root: &Path) -> Result<Vec<String>> {
 pub fn list(cfg: &Config) -> Result<Vec<Item>> {
     let root = control::workspace_dir(cfg).join("jobs");
     let mut list = Vec::new();
-    for id in ids(&root)? {
-        let dir = root.join(&id);
-        let record = dir.join("job.json");
-        let found = match fs::metadata(&record) {
-            // Not a job, or one that is still being created or deleted.
-            Err(e) if patch::missing(&e) => continue,
-            found => found.or_else(|_| fs::symlink_metadata(&dir)),
+    if !root.try_exists()? {
+        return Ok(list);
+    }
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let dir = entry.path();
+        // Commands accept no other name as an ID.
+        let name = entry.file_name().into_string().ok();
+        let Some(id) = name.filter(|id| store::name(id).is_ok()) else {
+            continue;
         };
-        let Ok(meta) = found else { continue };
-        let (title, state) = match meta.is_file().then(|| Job::read(&dir)) {
-            Some(Ok(job)) => (journal::title(&job.task), json!(job.state)),
-            // Deleted since the look above.
-            Some(Err(_)) if !record.is_file() => continue,
-            _ => (String::new(), json!("unreadable")),
+        let found = fs::metadata(dir.join("job.json"));
+        // Reading a pipe could wait forever.
+        if gone(&dir) || found.as_ref().is_ok_and(|m| m.file_type().is_fifo()) {
+            continue;
+        }
+        let Ok(meta) = found.or_else(|_| fs::symlink_metadata(&dir)) else {
+            continue;
+        };
+        let (title, state) = match Job::read(&dir) {
+            Ok(job) => (journal::title(&job.task), json!(job.state)),
+            Err(_) if gone(&dir) => continue,
+            Err(_) => (String::new(), json!("unreadable")),
         };
         let updated = meta.modified()?.duration_since(UNIX_EPOCH);
         list.push(Item {
@@ -447,16 +448,10 @@ pub fn jobs(cfg: &Config, args: &[&str]) -> Result<Output> {
     let root = control::workspace_dir(cfg).join("jobs");
     if matches!(args, [] | ["list"]) {
         let mut list = Vec::new();
-        for id in ids(&root)? {
-            let dir = root.join(id);
-            let record = dir.join("job.json");
-            // Skip what is not a job, one that another process is still
-            // creating, and one that it removes just now.
-            if !record.is_file() {
-                continue;
-            }
+        for item in self::list(cfg)? {
+            let dir = root.join(item.id);
             match Job::inspect(&dir) {
-                Err(_) if !record.is_file() => {}
+                Err(_) if gone(&dir) => {}
                 job => list.push(job?.status()),
             }
         }

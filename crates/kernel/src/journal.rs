@@ -249,11 +249,12 @@ pub fn unfinished(root: &Path, id: &str) -> std::io::Result<bool> {
     let journal = fs::read(root.join("runs").join(id).join("events.jsonl"))?;
     // What follows the last newline is still being written. An installed
     // controller or a changed focus says nothing about the turn.
-    let mut records = (journal.rsplit(|&b| b == b'\n').skip(1)).flat_map(serde_json::from_slice);
-    let last = records.find(|r| !matches!(r, Record::Install { .. } | Record::Focus { .. }));
+    let last = (journal.rsplit(|&b| b == b'\n').skip(1))
+        .map(serde_json::from_slice)
+        .find(|r| !matches!(r, Ok(Record::Install { .. } | Record::Focus { .. })));
     use Record::{Dispatch, Interrupt, Message};
     Ok(matches!(
-        last,
+        last.transpose()?,
         Some(Message { .. } | Dispatch { .. } | Interrupt { .. })
     ))
 }
@@ -740,6 +741,9 @@ mod tests {
             fs::write(&path, &text)?;
             assert_eq!(unfinished(&root, "s")?, expected, "{}", text.len());
         }
+        // A damaged line says nothing. The session cannot be resumed either.
+        fs::write(&path, format!("{finish}{torn}\n"))?;
+        assert!(unfinished(&root, "s").is_err());
         Ok(fs::remove_dir_all(root)?)
     }
 
