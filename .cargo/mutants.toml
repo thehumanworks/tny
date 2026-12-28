@@ -17,8 +17,6 @@ timeout_multiplier = 3
 
 # Wrong versions that behave like the real one.
 exclude_re = [
-    # Only how often a failed mail removal is tried again changes.
-    'replace && with \|\| in remove_mail',
     # Only without swaps: a deleted file is moved to the stage, which is
     # deleted next, instead of being removed at once.
     'replace match guard self\.to\.is_some\(\) with true in Edit::swap',
@@ -34,6 +32,8 @@ exclude_re = [
 
     # Wrong versions that no test here can show
     # These are not harmless.
+    # Retries for ever: needs a mail folder that rmdir keeps calling non-empty.
+    'replace && with \|\| in remove_mail$',
     # Needs a job removed between two reads.
     'replace match guard gone\(&dir\) with false in list$',
     'replace match guard gone\(&dir\) with false in jobs$',

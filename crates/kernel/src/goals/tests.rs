@@ -311,21 +311,29 @@ fn single_drain_excludes_later_goals_and_new_cycles() {
 
 #[test]
 fn an_idle_supervisor_wakes_when_a_goal_falls_due() {
-    fixture(|ledger| {
-        let mut owner = ledger.supervise().unwrap();
-        ledger.request(add("a")).unwrap();
-        ledger
-            .edit(|board, now| {
-                board.goal("a")?.due = now + 2;
-                Ok(())
-            })
-            .unwrap();
-        assert!(owner.claim().unwrap().is_none());
-        // Nothing else edits the ledger while the due time goes by. Due times
-        // are wall clock seconds, so only waiting can pass one.
-        std::thread::sleep(std::time::Duration::from_secs(3));
-        assert!(owner.claim().unwrap().is_some());
-    });
+    let mut idle = false;
+    while !idle {
+        fixture(|ledger| {
+            let mut owner = ledger.supervise().unwrap();
+            ledger.request(add("a")).unwrap();
+            let due = ledger
+                .edit(|board, now| {
+                    board.goal("a")?.due = now + 2;
+                    Ok(now + 2)
+                })
+                .unwrap();
+            idle = owner.claim().unwrap().is_none();
+            if !idle {
+                // Saving stalled until the goal was due, so set up again.
+                assert!(now().unwrap() >= due);
+                return;
+            }
+            // Nothing else edits the ledger while the due time goes by. Due
+            // times are wall clock seconds, so only waiting can pass one.
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            assert!(owner.claim().unwrap().is_some());
+        });
+    }
 }
 
 #[test]
