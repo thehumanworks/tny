@@ -930,6 +930,8 @@ impl App {
                     "tap · ctrl-g card · ctrl-c stop"
                 } else if showing {
                     "tap to draft · ctrl-g card · ctrl-c interrupt"
+                } else if agent.next_destination().is_some() {
+                    "tab route · enter send · ctrl-c clear"
                 } else if agent.account.is_some() {
                     "enter steer · ctrl-c interrupt · ctrl-t agents · /queue for later"
                 } else {
@@ -1020,20 +1022,6 @@ impl App {
         let cursor = rows.len() + dy;
         rows.extend(draft);
         rows.extend(options);
-        if !routing
-            && agent.confirm.is_none()
-            && !card.focused()
-            && agent.next_destination().is_some()
-            && !showing
-        {
-            footer = if agent.busy() {
-                "tab route · enter send · ctrl-c clear".into()
-            } else if self.screen.fullscreen {
-                "@ files · tab route · ctrl-f inline · enter send".into()
-            } else {
-                "@ files · tab route · $ skills · enter send".into()
-            };
-        }
         if footer.is_empty() {
             if !agent.reviews.ready.is_empty() && e.form.is_none() {
                 footer = "ctrl-g form · enter send".into();
@@ -1061,11 +1049,17 @@ impl App {
                 } else if !e.text.is_empty() && !live_mic {
                     // While editing, keep the hint short enough to avoid
                     // pushing the draft into scrollback on mobile resizes.
-                    if self.screen.fullscreen {
-                        "@ files · / commands · ctrl-f inline".into()
+                    let action = if agent.next_destination().is_some() {
+                        "tab route · enter send"
                     } else {
-                        "@ files · $ skills · / commands".into()
-                    }
+                        "/ commands"
+                    };
+                    let extra = if self.screen.fullscreen {
+                        "ctrl-f inline"
+                    } else {
+                        "$ skills"
+                    };
+                    format!("@ files · {action} · {extra}")
                 } else if self.screen.fullscreen {
                     format!(
                         "@ files · $ skills · / commands · ctrl-f inline · {hint} · pgup history · ctrl-t agents"
