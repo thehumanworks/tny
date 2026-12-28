@@ -115,6 +115,24 @@ fn status(run: &Run) -> String {
     format!("{mark} {}{CLEAR}", clip(&run.status, 10))
 }
 
+// Keep individual measurements intact when only values changed. Unicode
+// word boundaries keep decimal separators and attached units with the value.
+fn measurements(text: &str, other: &str) -> Option<Vec<std::ops::Range<usize>>> {
+    let mut spans = Vec::new();
+    let mut peers = other.split_word_bounds();
+    for (start, word) in text.split_word_bound_indices() {
+        let peer = peers.next()?;
+        if word == peer {
+            continue;
+        }
+        if !word.starts_with(char::is_numeric) || !peer.starts_with(char::is_numeric) {
+            return None;
+        }
+        spans.push(start..start + word.len());
+    }
+    peers.next().is_none().then_some(spans)
+}
+
 fn span(text: &str, other: &str) -> std::ops::Range<usize> {
     let common = text
         .graphemes(true)
@@ -138,11 +156,14 @@ fn pane(pair: &Pair, side: usize, width: usize) -> (Vec<String>, Option<usize>) 
     };
     let color = COLORS[side];
     let changed = pair[0] != pair[1];
-    let range = if changed {
-        span(line, pair[1 - side].as_deref().unwrap_or_default())
+    let mut ranges = if changed {
+        let other = pair[1 - side].as_deref().unwrap_or_default();
+        measurements(line, other).unwrap_or_else(|| std::iter::once(span(line, other)).collect())
     } else {
-        0..0
-    };
+        Vec::new()
+    }
+    .into_iter()
+    .peekable();
     let normal = if changed { INK } else { SOFT };
     let mut row = normal.to_owned();
     let mut used = 0;
@@ -158,7 +179,8 @@ fn pane(pair: &Pair, side: usize, width: usize) -> (Vec<String>, Option<usize>) 
             used = 0;
             highlighted = false;
         }
-        if range.contains(&i) != highlighted {
+        while ranges.next_if(|range| range.end <= i).is_some() {}
+        if ranges.peek().is_some_and(|range| range.contains(&i)) != highlighted {
             highlighted = !highlighted;
             if highlighted {
                 anchor.get_or_insert(rows.len());

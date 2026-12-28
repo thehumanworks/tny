@@ -75,6 +75,30 @@ fn long_insertions_before_repeated_lines_keep_the_last_replacement_aligned() {
 }
 
 #[test]
+fn highlight_separate_values_without_the_labels_between_them() {
+    let mut runs = Runs::default();
+    runs.record(
+        "check".into(),
+        "exit: 1",
+        "122 passed · 2 failed · 1.25s",
+        false,
+    );
+    runs.record(
+        "check".into(),
+        "exit: 0",
+        "124 passed · 0 failed · 1.28s",
+        true,
+    );
+    let frame = runs.open().unwrap().rows(99, 22).join("\n");
+    for value in ["122", "124", "2", "0", "1.25s", "1.28s"] {
+        assert!(
+            frame.contains(&format!("\x1b[7m{value}{}", tny_ui::CLEAR)),
+            "{frame:?}"
+        );
+    }
+}
+
+#[test]
 fn jump_targets_the_changed_grapheme_inside_a_wrapped_line() {
     let mut runs = Runs::default();
     for value in ["old", "new"] {
