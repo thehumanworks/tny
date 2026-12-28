@@ -68,8 +68,19 @@ pub async fn snapshot(cfg: &Config, work: &Path) -> Result<String> {
     let reader = snapshot_lock(&crate::control::workspace_dir(cfg).join("jobs"))?;
     run(&mut stage).await?;
     drop(reader);
-    let tree = run(git(work).arg("write-tree")).await?;
+    let tree = write_tree(work).await?;
     run(git(work).args(["checkout-index", "-a"])).await?;
+    commit(work).await?;
+    Ok(tree)
+}
+
+async fn write_tree(work: &Path) -> Result<String> {
+    Ok(String::from_utf8(run(git(work).arg("write-tree")).await?)?
+        .trim()
+        .to_owned())
+}
+
+async fn commit(work: &Path) -> Result<()> {
     // Give the worker a clean baseline for git status and git diff.
     run(git(work).args([
         "-c",
@@ -97,7 +108,76 @@ pub async fn snapshot(cfg: &Config, work: &Path) -> Result<String> {
             "link outside job workspace: {path}"
         );
     }
-    Ok(String::from_utf8(tree)?.trim().to_owned())
+    Ok(())
+}
+
+// Each probe and worker gets a clean index and working directory. Use the
+// private snapshot as an object store, never the user's Git database.
+pub(super) async fn fork(repo: &Path, tree: &str, dest: &Path) -> Result<()> {
+    run(git(repo)
+        .args(["clone", "-q", "--shared", "--no-checkout", "--", "."])
+        .arg(dest))
+    .await?;
+    run(git(dest).args(["read-tree", "--reset", "-u", tree])).await?;
+    commit(dest).await
+}
+
+// Capture only worktree bytes. In particular, disregard a worker's HEAD,
+// index, local Git configuration, and any commits made while editing.
+pub(super) async fn freeze(repo: &Path, parent: &str, candidate: &Path) -> Result<String> {
+    run(git(repo).args(["read-tree", parent])).await?;
+    // Test runs can leave interpreter caches even in projects without a
+    // .gitignore. Ignore new bytecode before measuring the proposal, while
+    // keeping changes to any files already present in the parent index.
+    fs::create_dir_all(repo.join(".git/info"))?;
+    fs::write(repo.join(".git/info/exclude"), "**/__pycache__/*.pyc\n")?;
+    run(git(repo)
+        .current_dir(candidate)
+        .arg("--git-dir")
+        .arg(repo.join(".git"))
+        .arg("--work-tree")
+        .arg(candidate)
+        .args(["add", "-A", "--", "."]))
+    .await?;
+    write_tree(repo).await
+}
+
+// Test a counterfactual after a regression: keep the new work on other paths
+// but restore every path that contributed to the best tree. Operate entirely
+// on the host's private index, including for deletions and mode changes.
+pub(super) async fn recombine(
+    repo: &Path,
+    base: &str,
+    best: &str,
+    proposal: &str,
+) -> Result<Option<String>> {
+    let paths = run(git(repo).args([
+        "diff",
+        "--name-only",
+        "--no-renames",
+        "-z",
+        base,
+        best,
+        "--",
+    ]))
+    .await?;
+    if paths.is_empty() {
+        return Ok(None);
+    }
+    let list = repo.join(".git/restore-paths");
+    fs::write(&list, paths)?;
+    run(git(repo).args(["read-tree", proposal])).await?;
+    run(git(repo).args([
+        "--literal-pathspecs",
+        "reset",
+        "-q",
+        "--pathspec-from-file=.git/restore-paths",
+        "--pathspec-file-nul",
+        best,
+    ]))
+    .await?;
+    let tree = write_tree(repo).await?;
+    Ok((tree != best && tree != proposal).then_some(tree))
 }
 
 // Keep both versions of each changed file. A patch alone cannot recover a
@@ -156,14 +236,26 @@ async fn version(
 
 pub async fn publish(cwd: &Path, work: &Path, tree: &str, dir: &Path) -> Result<bool> {
     run(git(work).args(["add", "-A"])).await?;
+    let candidate = write_tree(work).await?;
+    publish_tree(cwd, work, tree, &candidate, dir).await
+}
+
+pub(super) async fn publish_tree(
+    cwd: &Path,
+    work: &Path,
+    tree: &str,
+    candidate: &str,
+    dir: &Path,
+) -> Result<bool> {
     let raw = run(git(work).args([
         "diff",
-        "--cached",
         "--no-renames",
         "--raw",
         "--no-abbrev",
         "-z",
         tree,
+        candidate,
+        "--",
     ]))
     .await?;
     let mut changes = Vec::new();
@@ -177,7 +269,10 @@ pub async fn publish(cwd: &Path, work: &Path, tree: &str, dir: &Path) -> Result<
         let [old, new, base, updated, _] = fields.as_slice() else {
             anyhow::bail!("invalid git diff header")
         };
-        let permissions = if *old == "000000" {
+        let permissions = if *old == "000000" && !work.join(&path).try_exists()? {
+            // A verified proposal lives in the object store only.
+            0o600
+        } else if *old == "000000" {
             fs::symlink_metadata(work.join(&path))?.permissions().mode() & 0o777
         } else {
             fs::symlink_metadata(cwd.join(&path))?.permissions().mode() & 0o777
@@ -190,7 +285,6 @@ pub async fn publish(cwd: &Path, work: &Path, tree: &str, dir: &Path) -> Result<
     }
     let bytes = run(git(work).args([
         "diff",
-        "--cached",
         "--binary",
         "--no-renames",
         "--no-ext-diff",
@@ -198,6 +292,8 @@ pub async fn publish(cwd: &Path, work: &Path, tree: &str, dir: &Path) -> Result<
         "--src-prefix=a/",
         "--dst-prefix=b/",
         tree,
+        candidate,
+        "--",
     ]))
     .await?;
     store::publish(&dir.join("changes.patch"), bytes)?;

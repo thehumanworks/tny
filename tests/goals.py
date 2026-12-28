@@ -527,6 +527,31 @@ def test_invalid_intervals():
     print("ok  CLI and TUI explain invalid intervals without queuing goals")
 
 
+def test_goal_objectives():
+    prefix = "Check " + "x" * 64
+    with service(None) as (root, env):
+        objectives = {}
+        for ending in ("東京", "Zürich"):
+            text = prefix + "\n\x1b[2J\t" + ending
+            goal = goals(root, env, "add", text)
+            objectives[goal["id"]] = (text, prefix + " ?[2J " + ending)
+
+        listing = cli(root, env, "goals", "list").stdout.decode().splitlines()
+        summaries = [f"{key}  queued  {prefix[:69]}…" for key in objectives]
+        assert sorted(listing) == sorted(summaries)
+        with terminal(BIN, root, env, cols=130) as t:
+            t.send("/goals list\r")
+            t.expect_all(*summaries)
+            for goal_id, (raw, safe) in objectives.items():
+                expected = f"{goal_id}  queued  {safe}"
+                shown = cli(root, env, "goals", "show", goal_id)
+                assert shown.stdout.decode() == expected + "\n"
+                t.send(f"/goals show {goal_id}\r")
+                t.expect(expected)
+                assert goals(root, env, "show", goal_id)["text"] == raw
+    print("ok  only goal details show the full sanitized objective in CLI and TUI")
+
+
 def test_queued_intervals():
     text = "Report failed imports"
     for seconds in (None, 3600, 61, 60, 31536000):
@@ -587,12 +612,12 @@ def test_routine_due():
     print("ok  sleeping routine due in CLI and TUI, raw timestamps in JSON")
 
 
-def test_previous_cycle():
+def test_previous_cycle(acknowledged=False):
     replies = iter(
         [
             '{"steps":[{"task":"report"}]}',
             '{"status":"complete","report":"ready"}',
-            '{"verdict":"pass","evidence":"release checked"}',
+            '{"verdict":"pass","evidence":"release checked","idea":"tag release"}',
             "invalid plan",
         ]
     )
@@ -602,19 +627,49 @@ def test_previous_cycle():
         answer(h, next(replies))
 
     with service(fixture) as (root, env):
-        goals(root, env, "every", "3600", "review releases")
+        goal_id = goals(root, env, "every", "3600", "review releases")["id"]
         cli(root, env, "goals", "run")
+        passed = goals(root, env, "show", goal_id)
+        assert passed["phase"] == "sleeping" and passed["idea"] == "tag release"
+        assert passed["due"] == passed["runs"][-1]["finished"] + 3600
+        if acknowledged:
+            with terminal(BIN, root, env, cols=110) as t:
+                t.expect_all("sleeping", "release checked", "tag release")
+
         # Advance the schedule without waiting for the next hour.
         path = next(root.glob(".tny/workspaces/*/goals-v1/ledger.json"))
         board = json.loads(path.read_text())
         board["goals"][0]["due"] = 0
         path.write_text(json.dumps(board))
         cli(root, env, "goals", "run")
+        blocked = goals(root, env, "show", goal_id)
+        assert blocked["runs"][:-1] == passed["runs"]
+        for goal in (blocked, goals(root, env, "list")["goals"][0]):
+            assert goal["phase"] == "blocked" and goal["cycle"] == 2
+            assert goal["every"] == 3600 and "invalid plan" in goal["update"]
+            assert goal["idea"] is None
+            assert goal["last_pass"] == {
+                "cycle": 1,
+                "update": "release checked",
+                "idea": "tag release",
+            }
+        previous = ("Previous cycle 1", "release checked", "tag release")
+        for args in [("list",), ("show", goal_id)]:
+            output = cli(root, env, "goals", *args).stdout.decode()
+            assert "blocked" in output and "invalid plan" in output
+            assert all(text not in output for text in previous)
+
+        if not acknowledged:
+            with terminal(BIN, root, env, cols=110) as t:
+                screen = t.expect_all("invalid plan", *previous)
+                assert all(screen.count(text) == 1 for text in previous)
+                assert screen.index("Previous cycle 1") < screen.index("tag release")
         with terminal(BIN, root, env, cols=110) as t:
-            t.expect_all("invalid plan", "Previous cycle 1", "release checked")
-        with terminal(BIN, root, env, cols=110) as t:
-            assert "release checked" not in t.expect("invalid plan")
-    print("ok  previous completion survives the next cycle and is shown once")
+            t.expect_all("blocked", "invalid plan")
+            t.send("/goals list\r")
+            screen = t.expect("3600 seconds after each pass")
+            assert all(text not in screen for text in previous)
+    print(f"ok  previous suggestion stays with its cycle (acknowledged={acknowledged})")
 
 
 def test_tui():
@@ -663,6 +718,7 @@ if __name__ == "__main__":
         test_unknown_remote()
         sys.exit(0)
     test_invalid_intervals()
+    test_goal_objectives()
     test_queued_intervals()
     test_foreground_goals()
     test_goal_steps()
@@ -674,5 +730,6 @@ if __name__ == "__main__":
     test_cancel_warning()
     test_routine_due()
     test_previous_cycle()
+    test_previous_cycle(acknowledged=True)
     test_tui()
     test_tui_reopen()

@@ -221,6 +221,43 @@ def journal(root, env):
     return [m["content"] for m in saved if m["role"] == "user"]
 
 
+def test_draft_destination():
+    model = Model()
+    with service(model) as (root, env), terminal(BIN, root, env) as t:
+        t.send("first task\r")
+        first = model.next()
+        t.send("follow up\t")
+        t.expect_all("> follow up", "Next turn", "enter queue")
+        t.size(36, 10)
+        t.send("\t")
+        t.expect_all("> follow up", "Parallel", "enter spawn")
+        t.tmux("send-keys", "Escape")
+        t.expect_all("> follow up", "tab route")
+        t.send(" later\t\r")
+        t.expect("1 queued")
+        model.quiet()
+        t.send("independent\t\t\r")
+        peer = model.next()
+        assert peer.said() == ["independent"]
+        peer.answer("peer finished")
+        first.answer("first finished")
+        second = model.next()
+        assert second.said() == ["first task", "follow up later"]
+        t.send("race\t")
+        t.expect("enter queue")
+        second.answer("done")
+        t.expect_all("Send now", "> race", "enter send")
+        model.quiet()
+        t.send("\r")
+        last = model.next()
+        assert last.said() == ["first task", "follow up later", "race"]
+        last.answer("All done")
+        t.expect_all("All done", "@ files")
+    print(
+        "ok  routing survives resize and turn completion, and parallel starts a fresh chat"
+    )
+
+
 def test_boundary(wire):
     def saved(found):
         assert found == ["inspect", "use metric units", "and be brief", "summarize"]
@@ -446,7 +483,10 @@ def test_media():
         started(root, "tape")
         t.send("/attach pic.png\r")
         t.expect("pic.png")
-        t.send("match this\r")
+        # Attached drafts can queue, but must skip the text-only parallel agent.
+        t.send("match this\t")
+        t.expect("enter queue")
+        t.send("\t\r")
         t.expect("1 steering · ctrl-c")
         t.send("/attach clip.wav\r")
         t.expect("clip.wav")
@@ -628,6 +668,7 @@ if __name__ == "__main__":
     options.add_argument("--first", type=int, default=0, help="schedules only")
     options = options.parse_args()
     if not options.first:
+        test_draft_destination()
         for name in WIRES:
             test_boundary(name)
         test_final_answer()

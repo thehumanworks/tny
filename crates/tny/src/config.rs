@@ -28,9 +28,12 @@ pub struct Args {
     // Legacy file-only option also supports extensionless paths and resumed sessions.
     #[arg(long, hide = true)]
     pub harness: Option<PathBuf>,
-    /// Run a delegate in a private workspace and return its durable job ID
+    /// Run ask or delegate in a private workspace and return a durable job ID
     #[arg(long)]
     pub background: bool,
+    /// Repeatable acceptance check for --background. Exit 0 passes, 1 fails.
+    #[arg(long = "witness", requires = "background", value_name = "SHELL")]
+    pub witnesses: Vec<String>,
     /// Serve MCP over Streamable HTTP at /mcp instead of stdio
     #[arg(long)]
     pub http: bool,

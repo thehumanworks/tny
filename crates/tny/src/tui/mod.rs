@@ -2,6 +2,7 @@ mod commands;
 mod editor;
 mod goals;
 mod history;
+mod light_table;
 mod review;
 mod screen;
 mod terminal;
@@ -16,7 +17,7 @@ use crate::{
     provider::{self, Model},
 };
 use anyhow::Result;
-use editor::{Catalog, Editor, Kind};
+use editor::{Catalog, Destination, Editor, Kind};
 use history::Entry;
 use screen::Screen;
 use std::{
@@ -58,6 +59,7 @@ struct Worker {
     unread: bool,
     failed: bool,
     backlog: VecDeque<Entry>,
+    runs: light_table::Runs,
     streaming: Stream,
     reviews: review::Reviews,
     card_stats: Option<String>,
@@ -92,6 +94,7 @@ impl Worker {
             unread: false,
             failed: false,
             backlog: VecDeque::new(),
+            runs: light_table::Runs::default(),
             streaming: Stream::default(),
             card_stats: None,
             voice: None,
@@ -142,6 +145,25 @@ impl Worker {
     fn busy(&self) -> bool {
         !self.status.is_empty()
     }
+
+    fn can_spawn_draft(&self) -> bool {
+        self.media.is_empty() && self.attached.is_none()
+    }
+
+    fn next_destination(&self) -> Option<Destination> {
+        let e = &self.editor;
+        if self.draft.is_some() || e.menu.kind != Kind::None || !e.plain_message() {
+            return None;
+        }
+        match e.destination {
+            Destination::Here if self.busy() => Some(Destination::Next),
+            Destination::Here | Destination::Next if self.can_spawn_draft() => {
+                Some(Destination::Parallel)
+            }
+            Destination::Here => None,
+            _ => Some(Destination::Here),
+        }
+    }
     /// While a turn runs, a message steers it unless it asks to be queued or
     /// needs a turn of its own.
     fn wait(&mut self, prompt: Prompt, queue: bool) {
@@ -183,7 +205,7 @@ enum Update {
 enum Event {
     Agent(Notice),
     Finish(Box<Session>, Option<String>),
-    Shell(Result<tny_kernel::terminal::Output>),
+    Shell(String, Result<tny_kernel::terminal::Output>),
     Pasted(Result<Media>),
     Voice(u64, crate::voice::Event),
 }
@@ -422,6 +444,9 @@ impl App {
             vec![]
         };
         let a = &mut self.work[self.active];
+        if !a.editor.plain_message() {
+            a.editor.destination = Destination::Here;
+        }
         a.editor.menu(Catalog {
             cfg: &a.cfg,
             assets: &self.assets,
@@ -613,7 +638,11 @@ impl App {
                 self.publish(i, State::Permission, "Approve terminal command");
             }
             Notice::Receipt { command, ok, text } => {
-                self.section(i, Section::terminal(&command, &text, ok))
+                let section = Section::terminal(&command, &text, ok);
+                if let Some((status, output)) = text.split_once('\n') {
+                    a.runs.record(command, status, output, ok);
+                }
+                self.section(i, section)
             }
             Notice::Stats(u) => {
                 // Retain visible partial text if the request was interrupted.
@@ -670,7 +699,7 @@ impl App {
                 }
                 self.start_waiting(i)?;
             }
-            Event::Shell(result) => {
+            Event::Shell(cmd, result) => {
                 let a = &mut self.work[i];
                 a.status.clear();
                 a.stop = None;
@@ -678,6 +707,8 @@ impl App {
                 match result {
                     Ok(out) => {
                         let label = format!("shell exit {}", out.code);
+                        a.runs
+                            .record(cmd, &format!("exit: {}", out.code), &out.text, out.ok);
                         let text = clean(&out.text);
                         self.work[i].attached = Some(text.clone());
                         self.line(i, text.trim_end());

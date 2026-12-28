@@ -29,6 +29,7 @@ Run `tny --continue` (or `tny -c`) to resume the foreground conversation with th
 | Delegate a persistent goal | `/goal TEXT` then `/goals start` |
 | Interact with an answer | Ctrl-G |
 | Expand or collapse a terminal result or reasoning summary | Click its header, or Ctrl-Y for the latest section |
+| Compare repeated commands in Light Table | Ctrl-L, then Space to flip between runs |
 | Copy text, code, tables or a section | Click [Copy] on its frame |
 | Paste an image or attach media | Ctrl-V, `/attach` |
 | Talk with the agent | Ctrl-R |
@@ -41,6 +42,16 @@ For [persistent goals](docs/goals.md), run `tny goals serve` in a trusted worksp
 A message you send while Tiny works joins the running turn before its next model request, after the current commands finish. If the turn ends first, the message starts the next one. Use `/queue` to keep a message for a turn of its own. Audio and video attachments always get their own turn. Ctrl-C stops the turn and discards messages that are still waiting. See [how steering works](docs/adr/0230-steering.md).
 
 You can interact with an answer while Tiny is still writing it. Tap a control to draft a reply, or press Ctrl-G, navigate with Tab or the arrows, toggle with Space and press Enter to return to the composer. Only you send the draft. Tiny keeps your selection when a control moves. If an option disappears or its reply changes, review the draft before sending.
+
+Write a message, then press **Tab** to choose where it goes. While Tiny works, Tab cycles through **Next turn**, **Parallel** and the default send action. When idle, Tab offers **Parallel** immediately. Parallel opens a fresh conversation in the same workspace and is available for plain text without attachments. Esc resets the destination and keeps the text. Enter submits. In a completion menu, Tab still fills the selection.
+
+**Light Table** opens a snapshot of repeated commands with **Ctrl-L**. A is the earliest retained run and B starts at the latest. Use ←→ to move B and Tab to switch commands. Space flips A/B in place. Enter restores facing pages at 84 columns or wider. Esc returns to your draft.
+
+Use **[** and **]** to jump between blocks of changes, ↑↓ for individual changed lines and Page Up/Down to scroll. Long unchanged stretches fold to show two lines of context on each side. Press **f** to expand or fold them. Each row of the moth represents a fifth of the full aligned preview, including folded lines. Tap a gold spot to jump to a change there.
+
+Tiny matches exact command text from agent and `!` shell results in the current conversation, in completion order. It keeps up to 64 results or 4 MiB in memory. Each preview shows up to 8,192 lines or 256 KiB of captured output with tabs expanded and control characters filtered. Larger captures show the beginning and end with a partial label. Counts cover the preview. Use Ctrl-Y to inspect the latest agent result. Close and reopen Light Table for new runs.
+
+**Ctrl-G** focuses a card. On a selectable bar chart, Space stages a choice and ↑↓ compares it with another row. Enter puts the highlighted reply in the editor. You can edit it before sending. Tiny keeps measurements and reply previews visible when space allows and prioritizes the controls on shorter screens. Press Esc to return to the conversation.
 
 Use **Ctrl-F** or `--fullscreen` on a phone. In Rex and other terminals with an alternate screen, interactive cards resize above the bottom prompt and the keyboard can follow the cursor in your draft. Sending your reply returns the card to the transcript. In tmux, keep `alternate-screen` enabled for keyboards that overlay the pane without resizing it.
 
@@ -115,6 +126,27 @@ Use `tny jobs retry ID` after a failed or interrupted attempt. Tiny reuses the s
 
 `tny jobs remove ID` deletes a finished or failed job. Tiny refuses while the job is queued or running, or while its changes are partly applied or reverted. It also keeps every applied job while another job in that workspace is partway. Removing an applied job leaves its changes in your project, and Tiny can no longer revert them.
 
+### Repair with independent checks
+
+Use `tny ask --background` for a new task or `tny delegate NAME --background` for a specialist. Add a `--witness` for the bug and another for behavior you want to preserve. For example, in a Python project with a duration parser:
+
+```sh
+tny ask --background \
+  --witness 'python3 -c "from duration import seconds; assert seconds(\"2m\") == 120"' \
+  --witness 'python3 -c "from duration import seconds; assert seconds(\"3s\") == 3"' \
+  'Fix minute parsing while keeping seconds working.'
+```
+
+Tiny runs each command twice in separate clean copies of the same Git tree. Exit 0 means pass and 1 means fail. At least one check must fail on the original tree. Inconsistent results, other exit codes and timeouts stop the attempt. Choose up to four short, repeatable checks that work without ignored files. Each run has 120 seconds. Use trusted commands with no external effects. Copies share your account, home and network. Tiny fixes the command strings at submission, but project scripts they call can change. Keep important assertions inline or outside the project. Failure output can reach the model.
+
+Each of up to three proposals starts from the best tree so far and shares the job's step budget. A proposal must preserve every pass and add a new one to advance. If it gains a pass but loses another, Tiny can try one extra combination per attempt. It restores paths changed by the earlier fix and tests the resulting tree from scratch. Only one tree passing everything twice can produce a reviewable patch.
+
+Before publishing a passing proposal, Tiny runs each check twice more on the original tree. Every exit pair must match the initial results. This catches cases where a shared cache warmed up or a service recovered during the repair. A changed result stops the attempt.
+
+Run `tny jobs proof ID` to compare the current attempt's trees in the terminal. Each numbered column tracks one check. ✓ means two passes, × means two failures and ? marks inconsistent or invalid exits. A plus sign identifies the proposal used in a combination. The last row shows whether the original results reproduced or drifted.
+
+`tny jobs show ID` reports the command list and `evidence`. Each row includes the tree, parent, exit pairs in command order, failure excerpts and decision. A combined row also identifies the rejected proposal in `recombined_from`. A passing proposal shows `confirm` during the final replay, then `accept` or `stop` with the original tree's measurements under `control`. A retry starts with fresh evidence and exposes the last attempt separately in `previous_attempt`. Review `tny jobs diff ID` before `tny jobs apply ID`. The checks cover the measured snapshot. Recheck if other files have changed since submission.
+
 ### Call Tiny from another agent
 
 Register `tny mcp` as a stdio server in your MCP client. Choose the workspace and provider when starting the server. Clients can run commands with your permissions. For example, in a client that reads `mcpServers`:
@@ -131,7 +163,8 @@ Register `tny mcp` as a stdio server in your MCP client. Choose the workspace an
 | --- | --- | --- |
 | `tny_ask` | `{"prompt":"Review the staged changes"}` | Wait for `output` and a `session_id`. Pass that ID as `session_id` to continue. |
 | `tny_ask` | `{"prompt":"Add a regression test","background":true}` | Get an `id` immediately. The job runs in a private snapshot and survives client and server exit. |
-| `tny_job` | `{"id":"JOB_ID"}` | Check `state`, `result` and `changes` from the same workspace. |
+| `tny_ask` | `{"prompt":"Repair parsing","background":true,"witnesses":["python3 test_minutes.py","python3 test_seconds.py"]}` | Run a [repair with independent checks](#repair-with-independent-checks). Read `evidence` with `tny_job`. |
+| `tny_job` | `{"id":"JOB_ID"}` | Check `state`, `result`, `changes` and any `evidence` from the same workspace. |
 | `tny_job` | `{"id":"JOB_ID","action":"diff"}` | Read the job's `patch` before applying it. |
 | `tny_job` | `{"id":"JOB_ID","action":"apply"}` | Write the changes to the workspace. `revert` undoes them and `retry` reruns a failed job. |
 

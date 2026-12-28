@@ -29,7 +29,7 @@ use rmcp::{
 use serde::{Deserialize, Deserializer, Serialize, de::IntoDeserializer};
 use serde_json::json;
 use std::sync::Arc;
-use tny_kernel::{controller, store};
+use tny_kernel::store;
 use tokio::{net::TcpListener, sync::mpsc};
 
 #[derive(Clone)]
@@ -47,6 +47,11 @@ struct Ask {
     /// Requires a saved local workspace in auto permission mode.
     #[serde(default)]
     background: bool,
+    /// With background=true, pin up to four repeatable local shell checks. Each runs twice
+    /// in fresh copies before and after repairs. Exit 0 passes, 1 fails. At least one must
+    /// fail initially. Only a single tree passing all checks can publish changes.
+    #[serde(default)]
+    witnesses: Vec<String>,
     /// Saved agent name for a new turn or job, not a file path.
     agent: Option<String>,
     /// Resume a foreground turn with an explicit saved session ID, not "last" or a job ID.
@@ -60,8 +65,9 @@ struct Ask {
 struct Job {
     /// Job ID returned by tny_ask with background=true.
     id: String,
-    /// show returns status. diff returns the patch. apply writes it to the workspace and revert
-    /// undoes that. retry reruns a failed job. Review the diff before you apply.
+    /// show returns status and witness evidence. diff returns the patch. apply writes it to the
+    /// workspace and revert undoes that. retry reruns a failed job with the same witnesses.
+    /// Review the diff before you apply.
     #[serde(default, deserialize_with = "action")]
     action: Action,
 }
@@ -109,7 +115,7 @@ impl Server {
         self.ask(ask, context).await.map_err(|e| format!("{e:#}"))
     }
 
-    /// Check a background job's state, result and whether it produced changes, or act on it. Review the patch with action=diff before action=apply.
+    /// Check a background job's state, result, witness evidence and whether it produced changes, or act on it. Review the patch with action=diff before action=apply.
     #[tool]
     async fn tny_job(&self, Parameters(job): Parameters<Job>) -> Result<CallToolResult, String> {
         self.job(job).await.map_err(|e| format!("{e:#}"))
@@ -172,11 +178,17 @@ impl Server {
             cfg.agent = Some(name);
         }
         if ask.background {
-            let source =
-                control::initial(&cfg, None)?.unwrap_or_else(|| controller::DEFAULT.to_owned());
-            let name = cfg.agent.as_deref().unwrap_or("default");
-            return job_result(delegate::submit(&cfg, name, source, ask.prompt)?);
+            return job_result(delegate::background(
+                &cfg,
+                control::initial(&cfg, None)?,
+                ask.prompt,
+                ask.witnesses,
+            )?);
         }
+        ensure!(
+            ask.witnesses.is_empty(),
+            "witnesses require background=true"
+        );
 
         let mut session = control::open(&cfg, ask.session_id.as_deref())?;
         // Over HTTP a notification would turn the JSON response into an event stream.

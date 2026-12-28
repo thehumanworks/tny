@@ -1,5 +1,5 @@
 //! Host-owned controls. Only the host can act on a pointer event in a painted frame.
-use crate::{CLEAR, FAINT, INK, LILAC, MINT, ROSE, SKY, cells, clip, wrap};
+use crate::{BOLD, CLEAR, FAINT, INK, LILAC, MINT, PANEL, ROSE, SKY, cells, clip, wrap};
 use std::sync::Arc;
 
 /// Coordinates are zero-based cells. The payload is independent of wrapping and styling.
@@ -20,7 +20,10 @@ impl CopyButton {
     pub(crate) fn footer(width: usize, row: usize, text: &str) -> (String, Self) {
         let column = width.saturating_sub(Self::LABEL.len() + 1).max(1);
         let rule = "─".repeat(column - 1);
-        let line = format!("{FAINT}╰{rule}{SKY}{}{FAINT}╯{CLEAR}", Self::LABEL);
+        let line = format!(
+            "{FAINT}╰{rule}{PANEL}{SKY}{}{CLEAR}{FAINT}╯{CLEAR}",
+            Self::LABEL
+        );
         (
             line,
             Self {
@@ -76,7 +79,7 @@ impl Section {
         let title = clip(&self.title, column.saturating_sub(4));
         let rule = "─".repeat(column.saturating_sub(cells(&title) + 4));
         let line = format!(
-            "{FAINT}╭{}{} {title} {FAINT}{rule}{SKY}{label}{FAINT}╮{CLEAR}",
+            "{FAINT}╭{}{BOLD}{}{CLEAR} {INK}{title} {FAINT}{rule}{PANEL}{SKY}{label}{CLEAR}{FAINT}╮{CLEAR}",
             self.color, arrow
         );
         (

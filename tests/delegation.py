@@ -1150,16 +1150,20 @@ def test_remove_read_only():
     print("ok  job removal opens read-only directories and leaves linked ones alone")
 
 
-def test_interrupted_worker():
+def test_interrupted_worker(witnessed=False):
     started = threading.Event()
     release = threading.Event()
 
     def fixture(h):
-        h.body()
+        request = h.body()
         if not release.is_set():
             started.set()
             release.wait(15)
             h.close_connection = True
+        elif witnessed and not any(
+            i.get("type") == "function_call_output" for i in request["input"]
+        ):
+            call(h, "touch recovered")
         else:
             answer(h, "recovered")
 
@@ -1181,6 +1185,7 @@ def test_interrupted_worker():
                     "source": source,
                     "task": "check",
                     "attempt": 2,
+                    **({"witnesses": ["test -e recovered"]} if witnessed else {}),
                     "state": "queued",
                     "result": "",
                     "changes": False,
@@ -1203,6 +1208,11 @@ def test_interrupted_worker():
         cli(root, env, "jobs", "retry", job)
         done = wait(root, env, job)
         assert done["attempt"] == 3 and done["result"] == "recovered", done
+        if witnessed:
+            assert [r["verdict"] for r in failed["evidence"]] == ["baseline"]
+            assert done["previous_attempt"]["evidence"] == failed["evidence"]
+            assert [r["verdict"] for r in done["evidence"]] == ["baseline", "accept"]
+            assert not (directory / "work-2").exists()
     print("ok  stale attempt rejected and killed worker retryable after restart")
 
 

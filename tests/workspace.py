@@ -364,7 +364,7 @@ def test_skills():
         with terminal(BIN, ws, env) as t:
             t.send("!printf ONLY-IN-OUTPUT\r")
             t.expect("shell output attached")
-            t.send("first $pai")
+            t.send("first\t $pai")
             t.expect("paint description")
             t.send("\tand $glob\t")
             t.expect("> first $paint and $global")
@@ -450,6 +450,13 @@ def test_files():
             t.send("\x1b")
             t.expect("@ files")
             assert "normal.cpp" not in t.screen() and not srv.requests
+            t.send("\x03check\t @normal.c")
+            t.expect("enter insert")
+            t.send("\r")
+            t.expect_all("> check src/normal.c", "enter spawn")
+            t.send("\x1b[200~ safely\x1b[201~\t")
+            view = t.expect("> check src/normal.c  safely")
+            assert "enter spawn" not in view and not srv.requests
     print(
         "ok  ranked file completion beyond 6000 files, ignores, UTF-8 editing and resize"
     )
@@ -856,9 +863,9 @@ def test_scrollback():
         # Check actual scrollback, not only a log of bytes written to the PTY.
         history = t.tmux("capture-pane", "-p", "-S", "-").splitlines()
         for line in (
-            "> first exchange",
+            "▞▚ first exchange",
             "FINISHED-1",
-            "> second exchange",
+            "▞▚ second exchange",
             "FINISHED-2",
         ):
             assert history.count(line) == 1, history

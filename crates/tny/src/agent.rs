@@ -96,6 +96,8 @@ pub struct Report {
     pub error: Option<String>,
     #[serde(skip)]
     pub unresolved: bool,
+    #[serde(skip)]
+    pub steps: usize,
 }
 
 struct Runner<'a> {
@@ -109,6 +111,7 @@ struct Runner<'a> {
     tools: Vec<Value>,
     // A dropped batch may leave a remote command running even without a receipt.
     outstanding: usize,
+    steps: usize,
     context: ContextState,
 }
 
@@ -132,6 +135,7 @@ pub async fn turn(
         context,
         tools: vec![],
         outstanding: 0,
+        steps: 0,
     };
     let mut result = tokio::select! {
         biased;
@@ -162,6 +166,7 @@ pub async fn turn(
         error,
         tool_calls: runner.tools,
         unresolved: runner.outstanding != 0,
+        steps: runner.steps,
     }
 }
 
@@ -235,7 +240,6 @@ impl Runner<'_> {
         let cfg = self.cfg;
         let mut reply = Reply::default();
         let mut event_index = 0;
-        let mut steps = 0;
         let mut kind = "start";
         let mut outputs = Vec::new();
         let mut last_batch = 0;
@@ -303,15 +307,15 @@ impl Runner<'_> {
                 Decision::Run { .. } => reply.calls.is_empty(),
                 Decision::Answer(_) => false,
             };
-            if starts_step && cfg.max_steps > 0 {
-                if steps == cfg.max_steps {
+            if starts_step {
+                if cfg.max_steps > 0 && self.steps == cfg.max_steps {
                     if kind == "reply" {
                         (self.notify)(Notice::Message(reply.text.clone()));
                         self.record(reply)?;
                     }
                     bail!("step limit reached");
                 }
-                steps += 1;
+                self.steps += 1;
             }
             match action {
                 Decision::Answer(answer) => {

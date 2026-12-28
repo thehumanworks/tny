@@ -354,10 +354,17 @@ pub fn remove(root: &Path, workspace: &str, id: &str) -> Result<()> {
 pub struct Dispatch(String);
 impl Dispatch {
     pub async fn shell(self, workspace: &crate::terminal::Workspace) -> crate::terminal::Output {
-        workspace
-            .run(&self.0, 1 << 20, std::time::Duration::from_secs(1800))
+        self.shell_with_limits(workspace, 1 << 20, std::time::Duration::from_secs(1800))
             .await
             .unwrap_or_else(crate::terminal::Output::failure)
+    }
+    pub async fn shell_with_limits(
+        self,
+        workspace: &crate::terminal::Workspace,
+        limit: usize,
+        timeout: std::time::Duration,
+    ) -> Result<crate::terminal::Output> {
+        workspace.run(&self.0, limit, timeout).await
     }
     pub fn control<T>(self, f: impl FnOnce(&str) -> T) -> T {
         f(&self.0)

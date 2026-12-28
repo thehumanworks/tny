@@ -16,7 +16,7 @@ Finished == IF remaining = <<>> THEN TRUE ELSE Help \/ Token = "--"
 Next ==
     IF Finished THEN UNCHANGED vars
     ELSE /\ UNCHANGED probe
-         /\ IF Token \in {"--cwd", "--model", "--provider"}
+         /\ IF Token \in {"--cwd", "--model", "--provider", "--witness"}
                THEN /\ remaining' = Tail(Tail(remaining))
                     /\ UNCHANGED path
                ELSE /\ remaining' = Tail(remaining)
@@ -39,7 +39,7 @@ Scope == path # <<>> /\ Showing =>
     IN /\ {"--help", "--cwd"} \subseteq flags
        /\ ("--device" \in flags <=> group = "login")
        /\ ("--forget" \in flags <=> group = "logout")
-       /\ ("--background" \in flags <=> group = "delegate")
+       /\ (\A f \in {"--background", "--witness"} : (f \in flags <=> group \in {"ask","delegate"}))
        /\ (\A f \in {"--http", "--host", "--port"} : (f \in flags <=> group = "mcp"))
        /\ ("--pcm" \in flags <=> group = "voice")
        /\ ("--ui" \in flags <=> group = "ask")

@@ -83,7 +83,9 @@ def phone(rex, env):
         # Blank rows only follow the input box. tmux checks the cursor row.
         assert screen[rule + 1].startswith(" > "), screen
         assert screen[rule + 2].startswith(" @ files"), screen
-        assert screen[rule - 2].strip() == "test  ·  local", screen
+        assert (
+            screen[rule - 2].strip() == "local" and "test  ·  default" in screen[rule]
+        ), screen
         assert not screen[rule - 1].strip(), screen
         assert top < rule and sum("▞▚" in row for row in everything) == 1, everything
         assert all(not row.strip() for row in screen[rule + 3 :]), screen
