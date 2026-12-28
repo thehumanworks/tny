@@ -4,7 +4,7 @@ use anyhow::{Result, bail, ensure};
 use serde_json::{Value as V, json};
 use tny_kernel::journal::{Media, Message};
 
-fn part(wire: Wire, media: &Media, video: Option<&String>) -> Result<V> {
+pub(super) fn part(wire: Wire, media: &Media, video: Option<&String>) -> Result<V> {
     let Media { name, mime, data } = media;
     let url = || format!("data:{mime};base64,{data}");
     Ok(match (wire, mime.split('/').next().unwrap_or("")) {

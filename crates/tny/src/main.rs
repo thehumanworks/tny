@@ -82,7 +82,7 @@ async fn start(mut args: Args) -> Result<u8> {
             let result = tokio::select! {
                 biased;
                 _ = tokio::signal::ctrl_c() => return Ok(130),
-                result = delegate::command(&cfg, &words, &notify) => result?,
+                result = delegate::command(&cfg, &words, &notify, &cfg.set) => result?,
             };
             println!("{}", safe(&result.text));
             return Ok(u8::from(result.launch_failed));

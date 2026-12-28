@@ -2,9 +2,10 @@
 use crate::{
     Args, Config,
     agent::{self, Notice, Notify, Prompt},
-    control, delegate,
+    config::Options,
+    control, delegate, media, provider,
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use axum::{
     Router,
     extract::Request,
@@ -13,12 +14,14 @@ use axum::{
     response::Response,
 };
 use rmcp::{
-    RoleServer, ServiceExt,
+    RoleServer, ServerHandler, ServiceExt,
     handler::server::wrapper::Parameters,
-    model::{CallToolResult, ProgressNotificationParam},
+    model::{
+        CallToolResult, Implementation, ProgressNotificationParam, ServerCapabilities, ServerConfig,
+    },
     schemars,
     service::RequestContext,
-    tool, tool_router,
+    tool, tool_handler, tool_router,
     transport::{
         stdio_pipes,
         streamable_http_server::{
@@ -29,7 +32,7 @@ use rmcp::{
 use serde::{Deserialize, Deserializer, Serialize, de::IntoDeserializer};
 use serde_json::json;
 use std::sync::Arc;
-use tny_kernel::{controller, store};
+use tny_kernel::{controller, journal::Media, store};
 use tokio::{net::TcpListener, sync::mpsc};
 
 #[derive(Clone)]
@@ -53,6 +56,30 @@ struct Ask {
     /// Omit agent. Leave background unset or false. Omit session_id to start fresh.
     /// In ephemeral mode, session_id is null in the result and you cannot resume a session.
     session_id: Option<String>,
+    #[serde(flatten)]
+    options: Options,
+    /// ask denies every command, because nobody can confirm over MCP. auto needs a server in auto mode. Applies to this call or job only. Pass it again on resume.
+    #[serde(default, deserialize_with = "mode")]
+    permission_mode: Option<Mode>,
+    /// true does not save this call, so it cannot take session_id or background. false keeps the server's --ephemeral. Applies to this call only.
+    ephemeral: Option<bool>,
+    /// Image, audio or video files in the workspace, for a foreground call to a local server in auto mode. Applies to this call only. A resumed session keeps them, so pass only new files.
+    attach: Option<Vec<String>>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "lowercase")]
+#[schemars(inline)]
+enum Mode {
+    Ask,
+    Auto,
+}
+
+/// Like `action`, for a value that can also be null.
+fn mode<'de, D: Deserializer<'de>>(value: D) -> Result<Option<Mode>, D::Error> {
+    Option::<String>::deserialize(value)?
+        .map(|word| Mode::deserialize(word.into_deserializer()))
+        .transpose()
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -95,10 +122,10 @@ impl Action {
     }
 }
 
-#[tool_router(server_handler)]
+#[tool_router]
 impl Server {
     /// Ask Tiny to work in the server workspace. Can execute commands and edit files.
-    /// Foreground turns return output and session_id. In ephemeral mode, session_id is null and you cannot resume a session.
+    /// Foreground turns return output, session_id, model, effort and usage. In ephemeral mode, session_id is null and you cannot resume a session.
     /// Background jobs return a job ID and require a saved local workspace in auto permission mode.
     #[tool]
     async fn tny_ask(
@@ -114,6 +141,45 @@ impl Server {
     async fn tny_job(&self, Parameters(job): Parameters<Job>) -> Result<CallToolResult, String> {
         self.job(job).await.map_err(|e| format!("{e:#}"))
     }
+}
+
+#[tool_handler]
+impl ServerHandler for Server {
+    // Written out to tell callers whose models they can choose from.
+    fn get_info(&self) -> ServerConfig {
+        let Config {
+            provider, model, ..
+        } = &*self.cfg;
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::new("tny", env!("CARGO_PKG_VERSION")))
+            .with_instructions(format!(
+                "tny_ask uses the {provider} provider and, unless a call sets another, \
+                 the model {model}."
+            ))
+    }
+}
+
+/// The files of a call, which must be where a command of its turn could read them.
+fn attachments(cfg: &Config, paths: &[String]) -> Result<Vec<Media>> {
+    let mut list = Vec::new();
+    for path in paths {
+        let named = cfg.cwd.join(path);
+        let real = named
+            .canonicalize()
+            .with_context(|| format!("attach {path:?}"))?;
+        ensure!(
+            real.starts_with(&cfg.cwd),
+            "attach {path:?} is outside the workspace {}",
+            cfg.cwd.display()
+        );
+        // Opening a named pipe would wait for a writer.
+        ensure!(real.is_file(), "attach {path:?}: expected a regular file");
+        // The given name decides the media type, as on the command line.
+        let item = media::read(&named)?;
+        provider::carries(cfg.wire, &item)?;
+        list.push(item);
+    }
+    Ok(list)
 }
 
 fn job_result(output: delegate::Output) -> Result<CallToolResult> {
@@ -144,7 +210,8 @@ impl Server {
         let cfg = self.cfg.clone();
         // Job actions read, write and sync files. Keep them off the async workers.
         tokio::task::spawn_blocking(move || {
-            let output = delegate::jobs(&cfg, &[action.word(), &id])?;
+            let flags = Options::default();
+            let output = delegate::jobs(&cfg, &[action.word(), &id], &flags)?;
             if matches!(action, Action::Diff) {
                 let result = json!({"id":id, "patch":output.text});
                 return Ok(CallToolResult::structured(result));
@@ -165,7 +232,46 @@ impl Server {
                 "use an explicit session_id without background or agent"
             );
         }
-        let mut cfg = (*self.cfg).clone();
+        let mut cfg = self.cfg.with(&ask.options)?;
+        let Options { model, effort, .. } = &ask.options;
+        if let Some(model) = model {
+            ensure!(
+                !model.is_empty() && !model.contains(|c: char| c.is_whitespace() || c.is_control()),
+                "model must be one nonblank ID without spaces"
+            );
+        }
+        // Only what a call changes is judged, never the server's own settings.
+        if (model.is_some() || effort.is_some())
+            && let Some(effort) = &cfg.effort
+        {
+            let offered = provider::efforts(&cfg, &[]);
+            ensure!(
+                offered.contains(&effort.as_str()),
+                "effort {effort:?} is not offered for model {}. Choose one of {}",
+                cfg.model,
+                offered.join(", ")
+            );
+        }
+        match ask.permission_mode {
+            Some(Mode::Ask) => cfg.confirm = true,
+            Some(Mode::Auto) => ensure!(
+                !cfg.confirm,
+                "permission_mode must be ask, as the server runs with --permission-mode ask"
+            ),
+            None => {}
+        }
+        cfg.ephemeral |= ask.ephemeral == Some(true);
+        let paths = ask.attach.unwrap_or_default();
+        let mut attached = vec![];
+        if !paths.is_empty() {
+            ensure!(!ask.background, "background jobs cannot attach files");
+            // The server's mode, so that no answer tells which files exist.
+            ensure!(
+                !self.cfg.confirm && cfg.remote.is_none(),
+                "attach needs a local workspace and a server in auto permission mode"
+            );
+            attached = attachments(&cfg, &paths)?;
+        }
         if let Some(name) = ask.agent {
             // Only the operator can select a controller file via --agent.
             store::name(&name)?;
@@ -198,11 +304,12 @@ impl Server {
         // The turn owns the session and the sender. Its end releases the session and
         // closes the queue, even if the client has stopped reading. It runs as its own
         // task because built-in commands never yield to a forwarder sharing theirs.
+        let (model, effort) = (cfg.model.clone(), cfg.effort.clone());
         let turn = tokio::spawn(async move {
             Box::pin(agent::turn(
                 &cfg,
                 &mut session,
-                Prompt::new(&cfg, ask.prompt, vec![]),
+                Prompt::new(&cfg, ask.prompt, attached),
                 &agent::Inputs::default(),
                 &notify,
                 context.ct.cancelled(),
@@ -223,7 +330,10 @@ impl Server {
         };
         let (report, ()) = tokio::join!(turn, forward);
         let report = report?;
-        let mut result = json!({"session_id":report.session_id, "output":report.output});
+        let mut result = json!({
+            "session_id":report.session_id, "output":report.output,
+            "model":model, "effort":effort, "usage":report.usage
+        });
         if let Some(error) = report.error {
             result["error"] = json!(error);
             return Ok(CallToolResult::structured_error(result));
@@ -232,12 +342,13 @@ impl Server {
     }
 }
 
-pub async fn serve(cfg: Config, args: &Args) -> Result<()> {
+pub async fn serve(mut cfg: Config, args: &Args) -> Result<()> {
     ensure!(args.words == ["mcp"], "use tny mcp [--http]");
     ensure!(
         args.resume.is_none() && args.harness.is_none() && args.attach.is_empty(),
         "use tny mcp --help for supported options"
     );
+    cfg.limit_calls();
     let server = Server {
         cfg: Arc::new(cfg),
         http: args.http,

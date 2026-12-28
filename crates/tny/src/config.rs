@@ -2,6 +2,8 @@ use crate::auth::{Auth, OPENAI, Registration};
 use anyhow::{Context, Result, bail, ensure};
 use clap::Parser;
 use reqwest::Client;
+use rmcp::schemars;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     env,
@@ -84,9 +86,9 @@ pub struct Args {
     /// Stream native UI JSON lines for a literal piped prompt. Commands are denied.
     #[arg(long, conflicts_with_all = ["json", "attach"])]
     pub ui: bool,
-    /// Limit steps per turn (model requests or independent Lua batches). Zero means unlimited.
-    #[arg(long, default_value_t = 0)]
-    pub max_steps: usize,
+    /// Limit steps per turn (model requests or independent Lua batches). Zero, the default, means unlimited.
+    #[arg(long)]
+    pub max_steps: Option<usize>,
     /// Let goal planners see up to six recent foreground session titles
     #[arg(long)]
     pub goal_activity: bool,
@@ -119,6 +121,32 @@ pub struct Args {
     pub voice_model: Option<String>,
     #[arg(value_name = "COMMAND")]
     pub words: Vec<String>,
+}
+
+/// Settings that one MCP call or one job can choose for itself. Each means what
+/// the flag of its name means.
+#[derive(Clone, Default, Deserialize, Serialize, schemars::JsonSchema)]
+pub struct Options {
+    /// Model ID of the server's provider. An unknown ID goes to the provider. Applies to this call or job only. Pass it again on resume.
+    pub model: Option<String>,
+    /// Reasoning effort, such as low or high. default means the provider's default. A refusal lists the levels of the model. Applies to this call or job only. Pass it again on resume.
+    pub effort: Option<String>,
+    /// Step limit of the turn, at most the server's --max-steps. 0 means unlimited, if the server is. Applies to this call or job only. Pass it again on resume.
+    pub max_steps: Option<usize>,
+    /// Context budget in tokens, at most the window that the server's operator set, if any. Applies to this call or job only. Pass it again on resume.
+    pub context_window: Option<usize>,
+}
+
+impl Options {
+    /// Each setting of these, or else of `other`.
+    pub fn or(&self, other: &Self) -> Self {
+        Self {
+            model: self.model.clone().or_else(|| other.model.clone()),
+            effort: self.effort.clone().or_else(|| other.effort.clone()),
+            max_steps: self.max_steps.or(other.max_steps),
+            context_window: self.context_window.or(other.context_window),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Eq, PartialEq, Debug)]
@@ -172,6 +200,12 @@ pub struct Config {
     pub max_steps: usize,
     pub confirm: bool,
     pub window: usize,
+    /// False while the window is the built-in default.
+    window_chosen: bool,
+    /// Settings chosen by flags or for one call, which a job keeps.
+    pub set: Options,
+    /// The most that a call or a job may choose here. Unset means no limit.
+    pub limits: Options,
     pub remote: Option<String>,
     pub remote_cwd: Option<String>,
 }
@@ -266,8 +300,9 @@ impl Config {
         let window = args
             .context_window
             .or_else(|| setting("context_window")?.parse().ok())
-            .or_else(|| profile["context_window"].as_u64().map(|n| n as usize))
-            .unwrap_or(258000);
+            .or_else(|| profile["context_window"].as_u64().map(|n| n as usize));
+        let window_chosen = window.is_some();
+        let window = window.unwrap_or(258000);
         ensure!(window > 0, "context window must be positive");
         Ok(Self {
             goal_activity: args.goal_activity,
@@ -305,12 +340,62 @@ impl Config {
             http,
             provider,
             window,
+            window_chosen,
+            set: Options {
+                model: args.model.clone(),
+                effort: args.effort.clone(),
+                max_steps: args.max_steps,
+                context_window: args.context_window,
+            },
+            limits: Options::default(),
             ephemeral: args.ephemeral,
-            max_steps: args.max_steps,
+            max_steps: args.max_steps.unwrap_or(0),
             confirm: args.permission_mode.as_deref() == Some("ask"),
             remote: args.remote.clone(),
             remote_cwd: args.remote_cwd.clone(),
         })
+    }
+    /// Keep calls within what was set so far, and leave what was set to them as
+    /// defaults rather than choices of their own.
+    pub fn limit_calls(&mut self) {
+        self.limits.max_steps = (self.max_steps > 0).then_some(self.max_steps);
+        self.limits.context_window = self.window_chosen.then_some(self.window);
+        self.set = Options::default();
+    }
+    /// This configuration with the settings of one call or job.
+    pub fn with(&self, options: &Options) -> Result<Self> {
+        let mut cfg = self.clone();
+        cfg.set = options.or(&self.set);
+        // Pins too, or goals added during the turn would not keep them.
+        if let Some(model) = &options.model {
+            cfg.model.clone_from(model);
+            cfg.pins.model = Some(model.clone());
+        }
+        if let Some(effort) = &options.effort {
+            cfg.effort = Some(effort.clone()).filter(|s| s != "default");
+            cfg.pins.effort = Some(effort.clone());
+        }
+        if let Some(steps) = options.max_steps {
+            if let Some(limit) = self.limits.max_steps {
+                ensure!(
+                    (1..=limit).contains(&steps),
+                    "max_steps must be from 1 to {limit}, the server's --max-steps"
+                );
+            }
+            cfg.max_steps = steps;
+        }
+        if let Some(window) = options.context_window {
+            ensure!(window > 0, "context window must be positive");
+            if let Some(limit) = self.limits.context_window {
+                ensure!(
+                    window <= limit,
+                    "context_window must be at most {limit}, the server's setting"
+                );
+            }
+            cfg.window = window;
+            cfg.window_chosen = true;
+        }
+        Ok(cfg)
     }
     pub fn provider_args(&self) -> Vec<String> {
         let wire = match self.wire {
@@ -372,5 +457,48 @@ impl Config {
             return self.auth.status();
         }
         Ok(format!("set {}", self.key_name))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(flags: &str) -> Config {
+        let args = Args::parse_from(flags.split(' '));
+        let mut cfg = Config::new(&args, env::temp_dir().join("tny-no-home")).unwrap();
+        cfg.limit_calls();
+        cfg
+    }
+
+    #[test]
+    fn a_call_stays_within_the_limits_of_the_server() {
+        let steps = |max_steps| Options {
+            max_steps: Some(max_steps),
+            ..Options::default()
+        };
+        let window = |context_window| Options {
+            context_window: Some(context_window),
+            ..Options::default()
+        };
+
+        let limited = config("tny --max-steps 3 --context-window 9000");
+        for allowed in [steps(1), steps(3), window(1), window(9000)] {
+            assert!(limited.with(&allowed).is_ok());
+        }
+        for refused in [steps(0), steps(4), window(0), window(9001)] {
+            assert!(limited.with(&refused).is_err());
+        }
+        let cfg = limited.with(&steps(2)).unwrap();
+        assert_eq!((cfg.max_steps, cfg.window), (2, 9000));
+        assert_eq!(cfg.set.max_steps, Some(2));
+        assert_eq!(cfg.set.context_window, None);
+
+        // Neither no step limit nor the built-in window limits a call.
+        let open = config("tny --max-steps 0");
+        assert!(open.with(&steps(0)).is_ok());
+        assert!(open.with(&steps(1000)).is_ok());
+        assert!(open.with(&window(1_000_000)).is_ok());
+        assert!(open.with(&window(0)).is_err());
     }
 }

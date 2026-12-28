@@ -1,6 +1,6 @@
 use crate::{
     agent::{self, Notice, Notify, Prompt},
-    config::Config,
+    config::{Config, Options},
     control, definitions, host,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -95,7 +95,13 @@ impl Output {
     }
 }
 
-pub async fn command(cfg: &Config, args: &[String], notify: &Notify) -> Result<Output> {
+/// `flags` are those of a `tny` command line, which a retry puts first.
+pub async fn command(
+    cfg: &Config,
+    args: &[String],
+    notify: &Notify,
+    flags: &Options,
+) -> Result<Output> {
     ensure!(
         !cfg.delegated && !cfg.goal_worker,
         "workers cannot delegate"
@@ -122,7 +128,7 @@ pub async fn command(cfg: &Config, args: &[String], notify: &Notify) -> Result<O
         // This can wait for a lock or copy large files, so other tasks move to
         // another thread. A cancelled turn still ends after the command, not
         // during it, which spawn_blocking would not guarantee.
-        ["jobs", rest @ ..] => tokio::task::block_in_place(|| jobs(cfg, rest)),
+        ["jobs", rest @ ..] => tokio::task::block_in_place(|| jobs(cfg, rest, flags)),
         _ => bail!("use delegate NAME [--background] TEXT or jobs list"),
     }
 }
@@ -139,6 +145,7 @@ pub fn submit(cfg: &Config, name: &str, source: String, task: String) -> Result<
         state: State::Queued,
         result: String::new(),
         changes: false,
+        options: cfg.set.clone(),
     };
     let dir = control::workspace_dir(cfg).join("jobs").join(&job.id);
     fs::create_dir_all(dir.parent().unwrap())?;
@@ -183,6 +190,8 @@ struct Job {
     state: State,
     result: String,
     changes: bool,
+    #[serde(default)]
+    options: Options,
 }
 
 fn lock(dir: &Path) -> Result<fs::File> {
@@ -390,7 +399,7 @@ fn remove(cfg: &Config, root: &Path, dir: &Path) -> Result<()> {
         })
 }
 
-pub fn jobs(cfg: &Config, args: &[&str]) -> Result<Output> {
+pub fn jobs(cfg: &Config, args: &[&str], flags: &Options) -> Result<Output> {
     ensure!(!cfg.ephemeral, "jobs disabled in ephemeral mode");
     let root = control::workspace_dir(cfg).join("jobs");
     if matches!(args, [] | ["list"]) {
@@ -465,8 +474,11 @@ pub fn jobs(cfg: &Config, args: &[&str]) -> Result<Output> {
                 matches!(job.state, State::Failed | State::Queued | State::Running),
                 "job already succeeded"
             );
+            let cfg = cfg
+                .with(&flags.or(&job.options))
+                .with_context(|| format!("job {id} has settings that are not allowed here"))?;
             let _ = fs::remove_dir_all(dir.join(format!("work-{}", job.attempt)));
-            return job.launch(cfg, &dir);
+            return job.launch(&cfg, &dir);
         }
         "apply" | "revert" => {
             let _writer = lock(&root)?;

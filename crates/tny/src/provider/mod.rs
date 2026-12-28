@@ -327,6 +327,38 @@ impl Request<'_> {
     }
 }
 
+/// The efforts of the selected model, from its listing if the provider gives one.
+pub fn efforts<'a>(cfg: &Config, models: &'a [Model]) -> Vec<&'a str> {
+    let mut values = vec!["default"];
+    if let Some(m) = models
+        .iter()
+        .find(|m| m.id == cfg.model && !m.efforts.is_empty())
+    {
+        values.extend(
+            m.efforts
+                .iter()
+                .map(String::as_str)
+                .filter(|&v| v != "default"),
+        );
+    } else if cfg.wire == Wire::Messages
+        || cfg
+            .model
+            .strip_prefix("openai/")
+            .unwrap_or(&cfg.model)
+            .starts_with("gpt-6.3-astra")
+    {
+        values.extend(["low", "medium", "high", "xhigh", "max"]);
+    } else {
+        values.extend(["none", "minimal", "low", "medium", "high", "xhigh", "max"]);
+    }
+    values
+}
+
+/// Whether a request on this wire can carry the attachment.
+pub fn carries(wire: Wire, media: &Media) -> Result<()> {
+    encode::part(wire, media, None).map(drop)
+}
+
 #[derive(Clone, Debug)]
 pub struct Model {
     pub id: String,

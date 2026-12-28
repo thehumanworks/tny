@@ -1,7 +1,4 @@
-use super::{
-    App, Event, Key, Kind, Update, Worker,
-    editor::{COMMANDS, efforts},
-};
+use super::{App, Event, Key, Kind, Update, Worker, editor::COMMANDS};
 use crate::rex::State;
 use crate::{
     agent::Prompt,
@@ -9,6 +6,7 @@ use crate::{
     control, definitions,
     input::Mode,
     media,
+    provider::efforts,
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{path::Path, time::Duration};
@@ -570,11 +568,13 @@ impl App {
                 ensure!(!args.contains(char::is_whitespace), "use one model id");
                 self.current().cfg.model = args.into();
                 self.current().cfg.pins.model = Some(args.into());
+                self.current().cfg.set.model = Some(args.into());
                 if let Some(e) = &self.cfg().effort
                     && !efforts(self.cfg(), &self.models).contains(&e.as_str())
                 {
                     self.current().cfg.effort = None;
                     self.current().cfg.pins.effort = None;
+                    self.current().cfg.set.effort = None;
                 }
                 self.label();
                 self.resume_record();
@@ -586,6 +586,7 @@ impl App {
                 );
                 self.current().cfg.effort = (args != "default").then(|| args.to_string());
                 self.current().cfg.pins.effort = Some(args.to_string());
+                self.current().cfg.set.effort = Some(args.to_string());
                 self.label();
                 self.resume_record();
             }

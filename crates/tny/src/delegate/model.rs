@@ -181,7 +181,7 @@ fn job_transitions() {
             for id in ["1", "2"] {
                 for (command, reverse) in [("apply", "FALSE"), ("revert", "TRUE")] {
                     fixture.load(files, states);
-                    let accepted = jobs(&fixture.cfg, &[command, id]).is_ok();
+                    let accepted = jobs(&fixture.cfg, &[command, id], &Default::default()).is_ok();
                     let to = fixture.record();
                     for owner in [1, 2] {
                         let kept = !accepted || id != owner.to_string();
@@ -387,7 +387,7 @@ fn a_failed_read_is_not_a_conflict() {
     let blob = fixture.job(1).join("blobs/0");
     fs::remove_file(&blob).unwrap();
     fs::create_dir(&blob).unwrap();
-    let Err(error) = jobs(&fixture.cfg, &["apply", "2"]) else {
+    let Err(error) = jobs(&fixture.cfg, &["apply", "2"], &Default::default()) else {
         panic!("the first job can no longer be finished");
     };
     assert!(
@@ -396,7 +396,7 @@ fn a_failed_read_is_not_a_conflict() {
     );
     assert_eq!(fixture.record(), tuple(start.0, start.1));
     // Nor is the file in the way, so nothing says to replace it.
-    let Err(error) = jobs(&fixture.cfg, &["remove", "1"]) else {
+    let Err(error) = jobs(&fixture.cfg, &["remove", "1"], &Default::default()) else {
         panic!("removed a job that stopped partway");
     };
     let text = format!("{error:#}");
@@ -415,9 +415,9 @@ fn a_record_that_cannot_be_read_is_not_gone() {
         fixture.load(start.0, [start.1[0], state]);
         fs::rename(&record, &away).unwrap();
         std::os::unix::fs::symlink(&record, &record).unwrap();
-        let refused = jobs(&fixture.cfg, &[action, "2"]);
+        let refused = jobs(&fixture.cfg, &[action, "2"], &Default::default());
         // A list only informs, so it goes on without that job.
-        let list = jobs(&fixture.cfg, &["list"]).unwrap();
+        let list = jobs(&fixture.cfg, &["list"], &Default::default()).unwrap();
         assert!(list.text.contains(r#""id":"2""#), "{}", list.text);
         fs::remove_file(&record).unwrap();
         fs::rename(&away, &record).unwrap();
@@ -430,5 +430,5 @@ fn a_record_that_cannot_be_read_is_not_gone() {
     // A job that is still being created or deleted has no record.
     fixture.load(start.0, start.1);
     fs::remove_file(&record).unwrap();
-    assert!(jobs(&fixture.cfg, &["apply", "2"]).is_ok());
+    assert!(jobs(&fixture.cfg, &["apply", "2"], &Default::default()).is_ok());
 }
