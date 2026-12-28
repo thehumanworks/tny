@@ -122,7 +122,7 @@ Background jobs require Git, a local workspace, saved state and auto permissions
 
 `tny delegate NAME --background TASK` and `tny jobs retry ID` print one JSON status to stdout and exit 1 if the worker cannot start. Exit 0 means the worker launched, not that the task succeeded. Neither command waits for completion. `tny jobs show ID` exits 0 when it reads the job, even if the job failed.
 
-Use `tny jobs retry ID` after a failed or interrupted attempt. Tiny reuses the submitted task and controller with a fresh copy of the workspace. Workers run with your account’s permissions. Check for external effects first. Reverting only covers the job’s applied project files.
+Use `tny jobs retry ID` after a failed or interrupted attempt. Tiny reuses the submitted task and controller with a fresh copy of the workspace. It also keeps any witnesses, and the model, effort, step limit and context window that the job started with unless the retry command sets them. A job does not keep its provider, so pass those flags again. Workers run with your account’s permissions. Check for external effects first. Reverting only covers the job’s applied project files.
 
 `tny jobs remove ID` deletes a finished or failed job. Tiny refuses while the job is queued or running, or while its changes are partly applied or reverted. It also keeps every applied job while another job in that workspace is partway. Removing an applied job leaves its changes in your project, and Tiny can no longer revert them.
 
@@ -149,7 +149,19 @@ Run `tny jobs proof ID` to compare the current attempt's trees in the terminal. 
 
 ### Call Tiny from another agent
 
-Register `tny mcp` as a stdio server in your MCP client. Choose the workspace and provider when starting the server. Clients can run commands with your permissions. For example, in a client that reads `mcpServers`:
+For Claude Code, Codex or Pi, run one command:
+
+```sh
+tny mcp install --agent claude   # or codex, or pi
+```
+
+Then restart that agent. It gets a user-level stdio server named `tiny`, which works in the agent's current project. Clients can run commands with your permissions. Put `tny mcp` options after `--`, such as `-- --permission-mode ask`. Add `--dry-run` before `--` to see the command without changing any settings. For Codex, this still asks Codex for its server list, and Codex may then update its own working files and contact its servers.
+
+To remove the server, run `claude mcp remove --scope user tiny`, `codex mcp remove tiny` or `pi mcp remove tiny`.
+
+The entry holds the path of the `tny` that you ran, so install Tiny at a stable path first. Codex passes only a few environment variables to the server, such as `HOME` and `PATH`, and not `OPENAI_API_KEY`. Sign in to ChatGPT in Tiny with `tny login`, or add `env_vars = ["OPENAI_API_KEY"]` to the `tiny` entry in Codex's `config.toml`.
+
+For other clients, register `tny mcp` as a stdio server yourself. Choose the workspace and provider when starting the server. For example, in a client that reads `mcpServers`:
 
 ```json
 {
@@ -161,14 +173,31 @@ Register `tny mcp` as a stdio server in your MCP client. Choose the workspace an
 
 | MCP tool | Example arguments | Result |
 | --- | --- | --- |
-| `tny_ask` | `{"prompt":"Review the staged changes"}` | Wait for `output` and a `session_id`. Pass that ID as `session_id` to continue. |
+| `tny_ask` | `{"prompt":"Review the staged changes"}` | Wait for `output`, a `session_id`, the `model`, the `effort` (null for the provider's default) and `usage`, as in `tny ask --json`. Pass that ID as `session_id` to continue. |
 | `tny_ask` | `{"prompt":"Add a regression test","background":true}` | Get an `id` immediately. The job runs in a private snapshot and survives client and server exit. |
 | `tny_ask` | `{"prompt":"Repair parsing","background":true,"witnesses":["python3 test_minutes.py","python3 test_seconds.py"]}` | Run a [repair with independent checks](#repair-with-independent-checks). Read `evidence` with `tny_job`. |
 | `tny_job` | `{"id":"JOB_ID"}` | Check `state`, `result`, `changes` and any `evidence` from the same workspace. |
 | `tny_job` | `{"id":"JOB_ID","action":"diff"}` | Read the job's `patch` before applying it. |
 | `tny_job` | `{"id":"JOB_ID","action":"apply"}` | Write the changes to the workspace. `revert` undoes them and `retry` reruns a failed job. |
+| `tny_list` | `{}` | Find earlier sessions and jobs of the workspace, newest first. Pass `next_offset` as `offset` for older ones. |
+
+`tny_list` only reads. A session is `unfinished` while a turn runs or after one was cut off, and otherwise `idle`. A job whose worker died stays `running` until `tny jobs list` or `tny_job` looks at it.
 
 A foreground `tny_ask` can take many steps. Over stdio, a client that sends a `progressToken` gets a progress notification naming each command as it starts, including those of a foreground `tny delegate`. A client that falls thousands of commands behind misses some. HTTP replies stay plain JSON, so a `progressToken` has no effect there.
+
+A `tny_ask` call can also set these options, which mean the same as the flags of `tny ask`. The server's flags are the defaults, and its instructions name the provider and default model. If none is set, every call must pass `model`, also on resume.
+
+| Option | What a call may choose |
+| --- | --- |
+| `model` | A model ID of the server's provider, which refuses one that it does not know. |
+| `effort` | A level of the model, or `default` for the provider's own. Tiny refuses a wrong one where it knows the model's levels, and otherwise the provider does. |
+| `max_steps` | At most the server's `--max-steps`. `0` means unlimited, if the server is. |
+| `context_window` | At most the window that you set by flag, environment or settings file, if any. |
+| `permission_mode` | `ask` denies every command, because nobody can confirm over MCP. `auto` needs a server in auto mode. |
+| `ephemeral` | `true` saves nothing, so the call cannot resume a session. `false` changes nothing. |
+| `attach` | Paths of images, audio or video inside the workspace, up to 72 MiB in total. Needs a foreground call and a local server in auto mode. |
+
+Options apply to one call, so pass them again on resume. A background job keeps its witnesses, model, effort, step limit and context window on every retry, which a server with lower limits refuses. A call cannot change the provider, its URL or wire API, the workspace or the remote host. A refused call saves, starts and sends nothing.
 
 New turns and jobs use Tiny's default controller or the server's `--agent`. Pass an `agent` name to choose a saved specialist. The [background job requirements](#delegate-a-task) apply. With `--permission-mode ask`, Tiny denies commands that need confirmation and refuses `apply`, `revert` and `retry`. Use `--ephemeral` for foreground calls without saved sessions.
 
@@ -199,6 +228,8 @@ nix develop -c make quality
 nix develop .#rex -c make test-rex
 nix develop -c make valgrind   # Linux
 ```
+
+After changing job, session or goal code, run `nix develop -c make mutants SINCE=main` to check that a test notices each small wrong change to your lines. Without `SINCE` it checks all of that code, which takes hours.
 
 ## Tiny releases
 

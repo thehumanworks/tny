@@ -57,6 +57,11 @@ def basic(ui):
         install("--agent", "pi", "--extension-only", success=False)
         assert path.read_text() == "personal extension"
         path.unlink()
+        # The entry holds the path that the user ran, not the file that it leads to.
+        link = home / "linked"
+        link.symlink_to(ui)
+        plan = invoke(home, env, link, "install", "--agent", "codex", "--dry-run")
+        assert f'"{link}"' in plan, plan
         mcp = home / ".pi/agent/mcp.json"
         for data in ["bad json", '{"mcpServers":{"tny":{"command":"different"}}}']:
             mcp.write_text(data)

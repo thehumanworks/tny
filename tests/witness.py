@@ -280,6 +280,38 @@ def test_mcp_and_retry():
         assert not directory.exists() and (root / "repaired").exists()
 
 
+def test_options():
+    """A call's step limit covers all proposals together, on a retry too."""
+    seen = []
+
+    def fixture(h):
+        request = h.body()
+        seen.append(request["model"])
+        answer(h, "nothing to do")
+
+    with service(fixture) as (root, env):
+        with server(root, env) as process:
+            call = {"model": "gpt-5.5", "max_steps": 2, "context_window": 9000}
+            check = "test -e repaired"
+            client = connect(process)
+            result = mcp_ask(
+                client, prompt="repair", background=True, witnesses=[check], **call
+            )
+            job = result["structuredContent"]["id"]
+            failed = wait(root, env, job)
+            assert failed["result"] == "step limit reached", failed
+            assert seen == ["gpt-5.5"] * 2
+            mcp_job(client, job, action="retry")
+            again = wait(root, env, job)
+            assert again["attempt"] == 2 and again["result"] == "step limit reached"
+            assert again["witnesses"] == [check] and seen == ["gpt-5.5"] * 4
+        # The retry command can set another limit. The witnesses stay.
+        cli(root, env, "jobs", "retry", job, "--max-steps", "0")
+        last = wait(root, env, job)
+        assert "in 3 proposals" in last["result"], last
+        assert last["witnesses"] == [check] and seen == ["gpt-5.5"] * 7
+
+
 def test_busy_while_checking():
     with service(None) as (root, env):
         started, release = root / "started", root / "release"
@@ -346,6 +378,7 @@ if __name__ == "__main__":
     test_false_repair_from_shared_state()
     test_interrupted_worker(witnessed=True)
     test_mcp_and_retry()
+    test_options()
     test_busy_while_checking()
     test_internal_and_budget()
     print(

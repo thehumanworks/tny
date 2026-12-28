@@ -1,0 +1,46 @@
+# `make mutants`: job, session and goal code.
+examine_globs = [
+    "crates/kernel/src/{goals,journal,store,waiting}.rs",
+    "crates/kernel/src/goals/*.rs",
+    "crates/tny/src/{control,delegate,goals}.rs",
+    "crates/tny/src/{delegate,goals}/*.rs",
+    "crates/tny/src/tui/goals.rs",
+]
+# Includes the Python tests, see crates/tny/tests/python.rs.
+additional_cargo_test_args = ["--", "--include-ignored"]
+# The end-to-end tests live in tny and also cover the kernel. `test_workspace`
+# would not include them in the unmutated run when only kernel code changed,
+# leaving them unchecked and the time limit far too short.
+additional_cargo_args = ["--locked", "--workspace"]
+# A broken version that hangs costs this many times the unmutated run.
+timeout_multiplier = 3
+
+# Wrong versions that behave like the real one.
+exclude_re = [
+    # Only without swaps: a deleted file is moved to the stage, which is
+    # deleted next, instead of being removed at once.
+    'replace match guard self\.to\.is_some\(\) with true in Edit::swap',
+    # Its one caller passes an interrupted goal, which is blocked or cancelled
+    # and whose last run holds its update. These guards never apply to it.
+    'replace \|\| with && in interrupted_session',
+    # At exactly the limit there is nothing to cut.
+    'replace > with >= in transcript',
+    # The first message is never a tool result.
+    'replace > with >= in Session::select',
+    # The idle check then reads the ledger more often, or a second later.
+    ':47: replace > with (==|>=) in Supervisor::claim',
+
+    # Wrong versions that no test here can show
+    # These are not harmless.
+    # Retries for ever: needs a mail folder that rmdir keeps calling non-empty.
+    'replace && with \|\| in remove_mail$',
+    # Needs a job removed between two reads.
+    'replace match guard gone\(&dir\) with false in list$',
+    'replace match guard gone\(&dir\) with false in jobs$',
+    # Needs a file system that cannot swap names.
+    'replace match guard self\.to\.is_some\(\) with false in Edit::swap$',
+    # Whether a directory reached the disk only shows after a power cut.
+    'replace Edit::sync -> Result<\(\)> with Ok\(\(\)\)$',
+    # Needs a directory that fails to open or sync for another reason.
+    'replace match guard matches!\(e\.kind\(\), NotFound \| PermissionDenied\) with true in Edit::sync$',
+]

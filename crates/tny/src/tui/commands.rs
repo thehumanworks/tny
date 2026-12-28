@@ -1,7 +1,4 @@
-use super::{
-    App, Destination, Event, Key, Kind, Update, Worker,
-    editor::{COMMANDS, efforts},
-};
+use super::{App, Destination, Event, Key, Kind, Update, Worker, editor::COMMANDS};
 use crate::rex::State;
 use crate::{
     agent::Prompt,
@@ -9,6 +6,7 @@ use crate::{
     control, definitions,
     input::Mode,
     media,
+    provider::efforts,
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{path::Path, time::Duration};
@@ -700,18 +698,18 @@ impl App {
                     !self.current().busy(),
                     "agent busy · /new to work in parallel"
                 );
-                let list = control::sessions(self.cfg())?;
-                if args == "last"
-                    && let Some(idx) = self.work.iter().rposition(|w| {
+                let info = if args == "last" {
+                    let list = control::sessions(self.cfg())?;
+                    if let Some(idx) = self.work.iter().rposition(|w| {
                         w.busy() && w.id.len() == 16 && !list.iter().any(|s| s.id == w.id)
-                    })
-                {
-                    return self.switch(idx);
+                    }) {
+                        return self.switch(idx);
+                    }
+                    list.into_iter().find(|s| s.goal.is_none())
+                } else {
+                    control::find(self.cfg(), args)?
                 }
-                let info = list
-                    .iter()
-                    .find(|s| s.id == args || (args == "last" && s.goal.is_none()))
-                    .context("unknown session")?;
+                .context("unknown session")?;
                 if let Some(idx) = self.work.iter().position(|w| w.id == info.id) {
                     self.switch(idx)?;
                 } else {
@@ -754,7 +752,10 @@ impl App {
                 let answer = control::peer(self.cfg(), &self.work[i].id, &cmd[1..], id, text)?;
                 self.screen.print(format!(" {SKY}{}", clean(&answer)));
             }
-            "/attach" => self.attach(i, media::read(Path::new(args.trim_matches(['\'', '"'])))?)?,
+            "/attach" => {
+                let path = Path::new(args.trim_matches(['\'', '"']));
+                self.attach(i, media::read(self.cfg().wire, path, None)?)?;
+            }
             "/view" => self.focus_card()?,
             "/voice" => self.voice()?,
             "/agent" | "/harness" if args == "list" => {

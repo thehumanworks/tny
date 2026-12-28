@@ -1,4 +1,4 @@
-mod encode;
+pub mod encode;
 mod stream;
 
 use crate::{
@@ -300,7 +300,19 @@ impl Request<'_> {
             start.elapsed(),
             result.as_ref().map_or(&V::Null, |r| &r.usage),
         );
-        let mut reply = result?;
+        // A provider can quote the key in its refusal, without the space around it.
+        // The Anthropic SDK marks where it cut a long text, maybe inside the key.
+        let key = token.trim();
+        let mut reply = result.map_err(|e| {
+            let mut text = format!("{e:#}");
+            if !key.is_empty() {
+                text = text.replace(key, "[key]");
+            }
+            for part in (8..key.len()).rev().filter_map(|n| key.get(..n)) {
+                text = text.replace(&format!("{part}… ["), "[key]… [");
+            }
+            anyhow::anyhow!(text)
+        })?;
         if self.uploads.hosted() {
             #[derive(serde::Deserialize)]
             struct Video {
@@ -325,6 +337,34 @@ impl Request<'_> {
         }
         Ok(reply)
     }
+}
+
+/// The efforts of the selected model, from its listing if the provider gives one.
+/// The list that starts with none is a guess for models that Tiny does not know.
+pub fn efforts<'a>(cfg: &Config, models: &'a [Model]) -> Vec<&'a str> {
+    let mut values = vec!["default"];
+    if let Some(m) = models
+        .iter()
+        .find(|m| m.id == cfg.model && !m.efforts.is_empty())
+    {
+        values.extend(
+            m.efforts
+                .iter()
+                .map(String::as_str)
+                .filter(|&v| v != "default"),
+        );
+    } else if cfg.wire == Wire::Messages
+        || cfg
+            .model
+            .strip_prefix("openai/")
+            .unwrap_or(&cfg.model)
+            .starts_with("gpt-6.3-astra")
+    {
+        values.extend(["low", "medium", "high", "xhigh", "max"]);
+    } else {
+        values.extend(["none", "minimal", "low", "medium", "high", "xhigh", "max"]);
+    }
+    values
 }
 
 #[derive(Clone, Debug)]
