@@ -86,8 +86,12 @@ fn recurring_goal_wakes_once_and_leaves_resume_guidance_behind() {
             .unwrap();
         assert!(!finish(&mut owner, PLAN).guidance.is_empty());
         finish(&mut owner, WORK);
-        let goal = finish(&mut owner, PASS);
+        let goal = finish(
+            &mut owner,
+            r#"{"verdict":"pass","evidence":"checked","idea":"publish notes"}"#,
+        );
         assert_eq!(goal.phase, Phase::Sleeping);
+        assert_eq!(goal.idea.as_deref(), Some("publish notes"));
         assert!(owner.claim().unwrap().is_none());
         ledger
             .edit(|board, now| {
@@ -95,11 +99,19 @@ fn recurring_goal_wakes_once_and_leaves_resume_guidance_behind() {
                 Ok(())
             })
             .unwrap();
-        let next = finish(&mut owner, PLAN);
+        let job = owner.claim().unwrap().unwrap();
+        let next = job.goal();
         assert_eq!(next.cycle, goal.cycle + 1);
         assert!(next.guidance.is_empty());
+        assert!(next.idea.is_none());
+        assert_eq!(next.update, goal.update);
+        job.finish(Ok(PLAN.into()), None).unwrap();
         finish(&mut owner, WORK);
-        finish(&mut owner, PASS);
+        let fresh = finish(
+            &mut owner,
+            r#"{"verdict":"pass","evidence":"checked again","idea":"update docs"}"#,
+        );
+        assert_eq!(fresh.idea.as_deref(), Some("update docs"));
         assert!(owner.claim().unwrap().is_none());
     });
 }
