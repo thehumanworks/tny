@@ -301,10 +301,12 @@ pub(super) async fn publish_tree(
     Ok(!changes.is_empty())
 }
 
-// A save replaces the file or touches its times.
-fn stamp(meta: &fs::Metadata) -> [i64; 5] {
+// An append or chmod can share the previous write's filesystem timestamp.
+fn stamp(meta: &fs::Metadata) -> [i64; 7] {
     [
         meta.ino().cast_signed(),
+        meta.len().cast_signed(),
+        i64::from(meta.mode()),
         meta.mtime(),
         meta.mtime_nsec(),
         meta.ctime(),
