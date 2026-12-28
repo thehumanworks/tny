@@ -416,9 +416,12 @@ fn a_record_that_cannot_be_read_is_not_gone() {
         fs::rename(&record, &away).unwrap();
         std::os::unix::fs::symlink(&record, &record).unwrap();
         let refused = jobs(&fixture.cfg, &[action, "2"]);
-        // A list only informs, so it goes on without that job.
+        // A list only informs, so it goes on and shows that job as unreadable.
         let list = jobs(&fixture.cfg, &["list"]).unwrap();
-        assert!(list.text.contains(r#""id":"2""#), "{}", list.text);
+        let mut list: Vec<Value> = serde_json::from_str(&list.text).unwrap();
+        list.sort_by_key(|job| job["id"].to_string());
+        assert_eq!(list[0], json!({"id":"1","state":"unreadable"}));
+        assert_eq!((&list[1]["id"], list.len()), (&json!("2"), 2));
         fs::remove_file(&record).unwrap();
         fs::rename(&away, &record).unwrap();
         let Err(error) = refused else {

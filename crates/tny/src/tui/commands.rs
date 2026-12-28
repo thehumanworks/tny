@@ -651,18 +651,18 @@ impl App {
                     !self.current().busy(),
                     "agent busy · /new to work in parallel"
                 );
-                let list = control::sessions(self.cfg())?;
-                if args == "last"
-                    && let Some(idx) = self.work.iter().rposition(|w| {
+                let info = if args == "last" {
+                    let list = control::sessions(self.cfg())?;
+                    if let Some(idx) = self.work.iter().rposition(|w| {
                         w.busy() && w.id.len() == 16 && !list.iter().any(|s| s.id == w.id)
-                    })
-                {
-                    return self.switch(idx);
+                    }) {
+                        return self.switch(idx);
+                    }
+                    list.into_iter().find(|s| s.goal.is_none())
+                } else {
+                    control::find(self.cfg(), args)?
                 }
-                let info = list
-                    .iter()
-                    .find(|s| s.id == args || (args == "last" && s.goal.is_none()))
-                    .context("unknown session")?;
+                .context("unknown session")?;
                 if let Some(idx) = self.work.iter().position(|w| w.id == info.id) {
                     self.switch(idx)?;
                 } else {

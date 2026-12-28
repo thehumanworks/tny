@@ -1,18 +1,24 @@
 """Exercise the agent MCP server against a local Responses fixture."""
 
 import fcntl
+import hashlib
+import itertools
 import json
+import os
+import random
 import re
 import select
+import shutil
 import subprocess
 import threading
 import time
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from http.client import HTTPConnection
 from urllib.parse import urlsplit
 
 from delegation import wait
-from programmable import BIN, answer, call, cli, service
+from programmable import BIN, answer, call, cli, plain_user, service
 from ui_mcp import Client
 
 HELLO = {
@@ -23,9 +29,9 @@ HELLO = {
 
 
 @contextmanager
-def server(root, env, *args):
+def server(root, env, *args, command=(BIN,)):
     with subprocess.Popen(
-        [BIN, "mcp", *args],
+        [*command, "mcp", *args],
         cwd=root,
         env=env,
         stdin=subprocess.PIPE,
@@ -59,7 +65,7 @@ def connect(process):
 
 def check_tools(listing):
     tools = {tool["name"]: tool for tool in listing["tools"]}
-    assert set(tools) == {"tny_ask", "tny_job"}
+    assert set(tools) == {"tny_ask", "tny_job", "tny_list"}
     description = tools["tny_ask"]["description"]
     assert "Can execute commands and edit files" in description
     assert "ephemeral mode" in description and "session_id is null" in description
@@ -92,7 +98,41 @@ def check_tools(listing):
     assert action["default"] == "show"
     assert "Review the diff before you apply" in action["description"]
     assert "action=diff before action=apply" in tools["tny_job"]["description"]
+    check_list_tool(tools)
     return tools
+
+
+def check_list_tool(tools):
+    # Clients may run a read-only tool without asking, so the others must not claim it.
+    for name, tool in tools.items():
+        read_only = tool.get("annotations", {}).get("readOnlyHint", False)
+        assert read_only == (name == "tny_list"), tool
+    # A model that lost an ID learns here where to find it.
+    assert "tny_list" in str(
+        tools["tny_ask"]["inputSchema"]["properties"]["session_id"]
+    )
+    assert "tny_list" in str(tools["tny_job"]["inputSchema"]["properties"]["id"])
+    tool = tools["tny_list"]
+    for word in ("tny_ask", "session_id", "tny_job", "idle", "unfinished"):
+        assert word in tool["description"], word
+    assert "not instructions" in tool["description"]
+    # Strict validators refuse formats that they do not know, such as uint.
+    assert "format" not in str((tool["inputSchema"], tool["outputSchema"]))
+    schema = tool["inputSchema"]
+    assert set(schema["properties"]) == {"offset"} and not schema.get("required")
+    assert schema["additionalProperties"] is False
+    offset = schema["properties"]["offset"]
+    assert offset["default"] == 0 and offset["minimum"] == 0
+    assert "next_offset" in offset["description"]
+    output = tool["outputSchema"]
+    assert set(output["properties"]) == {"items", "next_offset", "warning"}
+    assert set(output["required"]) == {"items", "next_offset"}
+    item = output["properties"]["items"]["items"]
+    if "$ref" in item:
+        item = output["$defs"][item["$ref"].split("/")[-1]]
+    assert set(item["properties"]) == set(item["required"]) == ITEM
+    for state in (*JOB_STATES, "unreadable", "idle", "unfinished"):
+        assert state in str(output), state
 
 
 def ask(client, **arguments):
@@ -119,6 +159,51 @@ def watch(client, token, **arguments):
     # Nothing may trail the response.
     assert client.reply(client.send("ping")) == {}
     return messages, message["result"]
+
+
+PAGE = 20
+ITEM = {"kind", "id", "title", "state", "updated"}
+JOB_STATES = (
+    "queued",
+    "running",
+    "failed",
+    "done",
+    "applying",
+    "applied",
+    "reverting",
+)
+
+
+def listing(client, **arguments):
+    """One page of earlier sessions and jobs."""
+    result = client.reply(
+        client.send("tools/call", name="tny_list", arguments=arguments)
+    )
+    assert not result.get("isError"), result
+    page = result["structuredContent"]
+    assert json.loads(result["content"][0]["text"]) == page
+    assert {"items", "next_offset"} <= set(page) <= {"items", "next_offset", "warning"}
+    assert len(page["items"]) <= PAGE
+    for item in page["items"]:
+        assert set(item) == ITEM, item
+    return page
+
+
+def everything(client):
+    """The items of all pages, following next_offset as a client would."""
+    items, offset = [], 0
+    while offset is not None:
+        page = listing(client, offset=offset)
+        items += page["items"]
+        assert page["next_offset"] in (None, offset + PAGE), page
+        offset = page["next_offset"]
+    return items
+
+
+def states(items):
+    found = {item["id"]: item["state"] for item in items}
+    assert len(found) == len(items), items
+    return found
 
 
 def job(client, job_id, **arguments):
@@ -732,6 +817,542 @@ def test_job_actions():
             assert done["state"] == "done" and done["attempt"] == 3, done
 
 
+def compact(value):
+    """JSON as Tiny writes it."""
+    return json.dumps(value, separators=(",", ":"), ensure_ascii=False)
+
+
+def utc(seconds):
+    return datetime.fromtimestamp(seconds, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def snapshot(root):
+    """Everything under root that a reader must leave alone."""
+    found = {}
+    for path in [root, *root.rglob("*")]:
+        info = path.lstat()
+        text = path.read_bytes() if path.is_file() else None
+        found[path] = (info.st_mode, info.st_ino, info.st_mtime_ns, text)
+    return found
+
+
+# How a journal can end, with the state of its session. The last complete record
+# counts, and these come long before the next one or never.
+MESSAGE = {"event": "message", "message": {"role": "user", "text": "more"}}
+LONG = {"event": "message", "message": {"role": "user", "text": "x" * 200_000}}
+DISPATCH = {"event": "dispatch", "id": "a", "command": "sleep 30"}
+FINISH = {"event": "finish", "usage": {"model": "test"}}
+FOCUS = {"event": "focus", "keep": [], "note": ""}
+INSTALL = {"event": "install", "source": "--" + "x" * 200_000}
+TAILS = [
+    ([FINISH], "", "idle"),
+    ([FINISH, FOCUS], "", "idle"),
+    ([FINISH, INSTALL], "", "idle"),
+    # A forked session starts like this.
+    ([{"event": "import", "messages": []}], "", "idle"),
+    ([FINISH], '{"event":"mess', "idle"),
+    ([FINISH, MESSAGE], "", "unfinished"),
+    ([FINISH, LONG], "", "unfinished"),
+    ([FINISH, MESSAGE, DISPATCH], "", "unfinished"),
+    ([FINISH, MESSAGE], '{"event":"fin', "unfinished"),
+    # These two say nothing about the turn.
+    ([FINISH, MESSAGE, INSTALL], "", "unfinished"),
+    ([FINISH, MESSAGE, DISPATCH, FOCUS], "", "unfinished"),
+]
+
+
+class Saved:
+    """Copies a real session and a real job of one workspace into new records."""
+
+    def __init__(self, root, env, cwd):
+        cwd.mkdir(exist_ok=True)
+        with server(cwd, env) as process:
+            client = connect(process)
+            run = ask(client, prompt="seed")["structuredContent"]["session_id"]
+            queued = ask(client, prompt="seed", background=True)["structuredContent"]
+            wait(cwd, env, queued["id"])
+        self.runs = root / ".tny/runs"
+        self.info = json.loads((self.runs / run / "session.json").read_text())
+        digest = hashlib.sha256(self.info["workspace"].encode()).hexdigest()
+        self.jobs = root / ".tny/workspaces" / digest[:24] / "jobs"
+        self.data = json.loads((self.jobs / queued["id"] / "job.json").read_text())
+
+    def clear(self):
+        for path in (self.runs, self.jobs):
+            shutil.rmtree(path, ignore_errors=True)
+            path.mkdir()
+
+    def session(self, name, seconds, title="a session", tail=TAILS[0], **more):
+        """Write a session like a real one: the journal, then its metadata at once."""
+        records, torn, _ = tail
+        path = self.runs / name
+        path.mkdir()
+        text = "".join(compact(record) + "\n" for record in [MESSAGE, *records])
+        (path / "events.jsonl").write_text(text + torn)
+        info = {"id": name, "title": title, "updated": int(seconds * 1_000_000)}
+        (path / ".stage-1").write_text(compact({**self.info, **info, **more}))
+        (path / ".stage-1").rename(path / "session.json")
+        return path
+
+    def job(self, name, seconds, task="a job", state="done"):
+        path = self.jobs / name
+        path.mkdir()
+        (path / "lock").touch()
+        data = {"id": name, "task": task, "state": state}
+        (path / ".stage-1").write_text(compact({**self.data, **data}))
+        os.utime(path / ".stage-1", (seconds, seconds))
+        (path / ".stage-1").rename(path / "job.json")
+        return path
+
+
+def done(h):
+    h.body()
+    answer(h, "done")
+
+
+def test_list():
+    """A new client finds the work of an earlier one and goes on with it."""
+    started = threading.Semaphore(0)
+    release = threading.Event()
+
+    def fixture(h):
+        if "slow" in str(h.body()["input"]):
+            started.release()
+            assert release.wait(60)
+        answer(h, "the result stays out of the list")
+
+    odd = "odd \x1b[31m\u202e\t" + "é" * 200
+    cut = ("odd ?[31m?\t" + "é" * 200)[:80]
+    empty = {"items": [], "next_offset": None}
+    with service(fixture) as (root, env):
+        project = root / "project"
+        (project / "sub").mkdir(parents=True)
+        with server(project, env) as process:
+            client = connect(process)
+            before = snapshot(root)
+            assert listing(client) == empty
+            assert snapshot(root) == before
+            begun = time.time()
+
+            def start(prompt, **arguments):
+                result = ask(client, prompt=prompt, **arguments)["structuredContent"]
+                return result["id" if arguments else "session_id"]
+
+            session = start("Review the staged changes\nand the hidden second line")
+            strange = start(odd)
+            job_id = start("Add a regression test\nhidden too", background=True)
+            strange_job = start(odd, background=True)
+            for name in (job_id, strange_job):
+                assert wait(project, env, name)["state"] == "done"
+            slow_job = start("slow job", background=True)
+            assert started.acquire(timeout=60)
+            arguments = {"prompt": "slow question"}
+            ident = client.send("tools/call", name="tny_ask", arguments=arguments)
+            assert started.acquire(timeout=60)
+
+            try:
+                # The server that runs the work and one that knows nothing of it agree.
+                page = listing(client)
+                with server(project, env, "--permission-mode", "ask") as other:
+                    assert listing(connect(other)) == page
+                ended = time.time()
+                assert "hidden" not in str(page) and "result" not in str(page), page
+                assert page["next_offset"] is None and "warning" not in page
+                items = {item["id"]: item for item in page["items"]}
+                (slow,) = set(items) - {session, strange, job_id, strange_job, slow_job}
+                found = {
+                    name: (item["kind"], item["title"], item["state"])
+                    for name, item in items.items()
+                }
+                assert found == {
+                    session: ("session", "Review the staged changes", "idle"),
+                    strange: ("session", cut, "idle"),
+                    job_id: ("job", "Add a regression test", "done"),
+                    strange_job: ("job", cut, "done"),
+                    slow_job: ("job", "slow job", "running"),
+                    slow: ("session", "slow question", "unfinished"),
+                }
+                for item in items.values():
+                    assert utc(begun - 1) <= item["updated"] <= utc(ended + 1), item
+                assert page["items"][0]["id"] == slow
+            finally:
+                # A server only ends once its turns have.
+                release.set()
+            assert client.receive()["id"] == ident
+            assert wait(project, env, slow_job)["state"] == "done"
+            now = states(listing(client)["items"])
+            assert now[slow] == "idle" and now[slow_job] == "done"
+
+        with server(project, env) as process:
+            client = connect(process)
+            for item in listing(client)["items"]:
+                if item["kind"] == "job":
+                    status = job(client, item["id"])["structuredContent"]
+                    assert status["state"] == item["state"]
+                else:
+                    result = ask(client, prompt="go on", session_id=item["id"])
+                    assert result["structuredContent"]["session_id"] == item["id"]
+                    # Its last prompt is now the newest, and its title stays.
+                    first = listing(client)["items"][0]
+                    assert first["id"] == item["id"], first
+                    assert first["title"] == item["title"], first
+            known = set(states(listing(client)["items"]))
+
+        with server(project, env, "--ephemeral") as process:
+            arguments = {"name": "tny_list", "arguments": {}}
+            client = connect(process)
+            result = client.reply(client.send("tools/call", **arguments))
+            refused(result, "ephemeral mode")
+
+        # Neither the folder above, one below nor the same path on another host
+        # shares anything with the project.
+        for cwd, args in (
+            (root, ()),
+            (project / "sub", ()),
+            (project, ("--remote", "host")),
+        ):
+            with server(cwd, env, *args) as process:
+                client = connect(process)
+                assert listing(client) == empty
+                if not args:
+                    own = ask(client, prompt="own")["structuredContent"]["session_id"]
+                    assert set(states(listing(client)["items"])) == {own}
+        with server(project, env) as process:
+            assert set(states(listing(connect(process))["items"])) == known
+
+
+def test_list_pages():
+    with service(done) as (root, env):
+        saved = Saved(root, env, root / "project")
+        saved.clear()
+        with server(root / "project", env) as process:
+            client = connect(process)
+            # Many have the same time, which must not repeat or lose one.
+            times = {f"{i:016x}": 1_700_000_000 + i // 7 for i in range(2 * PAGE)}
+            for i, (name, seconds) in enumerate(times.items()):
+                (saved.job if i % 3 else saved.session)(name, seconds)
+            first = listing(client)
+            assert len(first["items"]) == PAGE and first["next_offset"] == PAGE
+            assert listing(client, offset=0) == first
+            second = listing(client, offset=PAGE)
+            # The last page is full, and nothing says there is another.
+            assert len(second["items"]) == PAGE and second["next_offset"] is None
+            items = first["items"] + second["items"]
+            assert set(states(items)) == set(times)
+            shown = [item["updated"] for item in items]
+            assert shown == sorted(map(utc, times.values()), reverse=True)
+            assert everything(client) == items
+            saved.job("one-more", 1)
+            assert listing(client, offset=PAGE)["next_offset"] == 2 * PAGE
+            (last,) = listing(client, offset=2 * PAGE)["items"]
+            assert last["id"] == "one-more"
+            for offset in (2 * PAGE + 1, 2**63):
+                beyond = listing(client, offset=offset)
+                assert beyond == {"items": [], "next_offset": None}
+            for arguments in ({"offset": -1}, {"limit": 100}):
+                params = {"name": "tny_list", "arguments": arguments}
+                assert client.reply(client.send("tools/call", **params))["isError"]
+
+
+def test_list_only_reads():
+    """Listing works beside every state on disk, and leaves all of them alone."""
+    with service(done) as (root, env):
+        saved = Saved(root, env, root / "project")
+        saved.clear()
+        expected = {}
+        for i, tail in enumerate(TAILS):
+            saved.session(f"s{i}", 100 + i, tail=tail)
+            expected[f"s{i}"] = tail[2]
+        saved.session("goal", 150, goal="g")
+        expected["goal"] = "idle"
+        # A running job that lost its worker is one for tny_job to settle.
+        for i, state in enumerate(JOB_STATES):
+            saved.job(f"j{i}", 200 + i, state=state)
+            expected[f"j{i}"] = state
+        (saved.job("unlocked", 300, state="running") / "lock").unlink()
+        expected["unlocked"] = "running"
+        # Not started yet, or partly removed.
+        for name in ("empty", "starting"):
+            (saved.runs / name).mkdir()
+            (saved.jobs / name).mkdir()
+        (saved.runs / "starting/events.jsonl").touch()
+        (saved.runs / "starting/.stage-1").write_text('{"id":"star')
+        saved.session("unprompted", 0)
+        (saved.session("half", 400) / "events.jsonl").unlink()
+        (saved.jobs / "starting/lock").touch()
+        (saved.jobs / "starting/.stage-1").write_text('{"id":"star')
+        for path in (saved.runs, saved.jobs):
+            (path / ".DS_Store").touch()
+        (saved.jobs / "lock").touch()
+
+        with server(root / "project", env) as process:
+            client = connect(process)
+            before = snapshot(root)
+            items = everything(client)
+            assert states(items) == expected
+            assert snapshot(root) == before
+            # The same answer comes while others hold every lock, so it neither
+            # waits for one nor tries one to learn about the owner.
+            held = []
+            try:
+                for path in [
+                    *saved.runs.glob("*/events.jsonl"),
+                    *saved.jobs.rglob("lock"),
+                ]:
+                    held.append(path.open("a"))
+                    fcntl.flock(held[-1], fcntl.LOCK_EX)
+                assert everything(client) == items
+            finally:
+                for lock in held:
+                    lock.close()
+            assert snapshot(root) == before
+
+
+def test_list_unreadable():
+    with service(done) as (root, env):
+        saved = Saved(root, env, root / "project")
+        good = {saved.info["id"]: "idle", saved.data["id"]: "done"}
+        # The CLI lists a session with a time that no clock shows, too.
+        saved.session("future", 2**44)
+        good["future"] = "idle"
+        broken = {
+            "cut": '{"id":"cut","agent":',
+            "binary": b"\xff\xfe",
+            "newer": compact({**saved.data, "id": "newer", "state": "paused"}),
+        }
+        for i, (name, text) in enumerate(broken.items()):
+            record = saved.job(name, 100 + i) / "job.json"
+            record.write_bytes(text if isinstance(text, bytes) else text.encode())
+            os.utime(record, (100 + i, 100 + i))
+        with server(root / "project", env) as process:
+            client = connect(process)
+            page = listing(client)
+            assert "warning" not in page, page
+            found = states(page["items"])
+            assert found == {**good, **dict.fromkeys(broken, "unreadable")}
+            for item in page["items"]:
+                if item["id"] in broken:
+                    i = list(broken).index(item["id"])
+                    assert item["kind"] == "job" and item["title"] == "", item
+                    assert item["updated"] == utc(100 + i), item
+                    # This says what is wrong with it.
+                    assert job(client, item["id"])["isError"]
+
+            def reported(name, expected):
+                """Both list the job beside the others, and naming it says why."""
+                found[name] = "unreadable"
+                items = listing(client)["items"]
+                assert states(items) == found
+                jobs = {item["id"] for item in items if item["kind"] == "job"}
+                shown = json.loads(cli(root / "project", env, "jobs", "list").stdout)
+                assert states(shown) == {name: found[name] for name in jobs}
+                assert {"id": name, "state": "unreadable"} in shown, shown
+                assert expected in str(job(client, name)["content"])
+                error = cli(root / "project", env, "jobs", "show", name, status=1)
+                assert expected in error.stderr.decode(), error
+
+            # These cannot even be opened as a file.
+            for i, name in enumerate(("folder", "loop")):
+                record = saved.job(name, 100 + i) / "job.json"
+                record.unlink()
+                if name == "folder":
+                    record.mkdir()
+                else:
+                    record.symlink_to(record)
+                reported(name, "job.json")
+            (saved.jobs / "ring").symlink_to("ring")
+            reported("ring", "symbolic link")
+
+            # Whose session this is cannot be known, so its ID stays out.
+            for name in ("lost-text", "lost-file", "lost-folder"):
+                path = saved.session(name, 500) / "session.json"
+                path.unlink()
+                if name == "lost-text":
+                    path.write_text('{"id":"lost-text","work')
+                elif name == "lost-file":
+                    path.write_bytes(b"\xff\xfe")
+                else:
+                    path.mkdir()
+                page = listing(client)
+                assert states(page["items"]) == found
+                assert "session" in page["warning"], page
+                assert "lost-" not in str(page), page
+
+            # What is listed still works.
+            session = saved.info["id"]
+            result = ask(client, prompt="go on", session_id=session)
+            assert not result.get("isError"), result
+            result = job(client, saved.data["id"])
+            assert result["structuredContent"]["state"] == "done", result
+            unknown = str(ask(client, prompt="go on", session_id="missing"))
+            assert "unknown session" in unknown and "lost-" not in unknown, unknown
+
+
+def test_list_without_permission():
+    """A journal that may not be read is reported, as its state is not known."""
+    if not (command := plain_user()):
+        return
+    with service(done) as (root, env):
+        saved = Saved(root, env, root / "project")
+        saved.clear()
+        (saved.session("closed", 100) / "events.jsonl").chmod(0)
+        with server(root / "project", env, command=command) as process:
+            client = connect(process)
+            page = listing(client)
+            assert states(page["items"]) == {"closed": "idle"}
+            assert "session" in page["warning"], page
+            reason = str(ask(client, prompt="go on", session_id="closed"))
+            assert "Permission denied" in reason, reason
+        # The worker of this job is gone, but nobody may record that here.
+        stuck = saved.job("stuck", 100, state="running")
+        stuck.chmod(0o500)
+        jobs = subprocess.check_output(
+            [*command, "jobs", "list"], cwd=root / "project", env=env
+        )
+        assert json.loads(jobs) == [{"id": "stuck", "state": "running"}]
+
+
+def test_list_copied_job():
+    """A job folder copied by hand is a job of its own, if its name can be an ID."""
+    with service(done) as (root, env):
+        saved = Saved(root, env, root / "project")
+        saved.clear()
+        saved.job("original", 100, state="failed")
+        for name in ("copied", "original copy"):
+            shutil.copytree(saved.jobs / "original", saved.jobs / name)
+        with server(root / "project", env) as process:
+            client = connect(process)
+            expected = {"original": "failed", "copied": "failed"}
+            assert states(listing(client)["items"]) == expected
+            jobs = json.loads(cli(root / "project", env, "jobs", "list").stdout)
+            assert len(jobs) == 2 and states(jobs) == expected
+            shutil.rmtree(saved.jobs / "original")
+            shown = job(client, "copied")["structuredContent"]
+            assert shown["id"] == "copied" and shown["state"] == "failed", shown
+
+
+def test_list_while_changing():
+    """Records that come and go never disturb the ones that stay."""
+    with service(done) as (root, env):
+        saved = Saved(root, env, root / "project")
+        saved.clear()
+        stay = {}
+        for i in range(2):
+            saved.session(f"s{i}", 1000 + i)
+            saved.job(f"j{i}", 1000 + i)
+            stay |= {f"s{i}": "idle", f"j{i}": "done"}
+        stop = threading.Event()
+        failures = []
+
+        def churn():
+            try:
+                for i in itertools.count():
+                    if stop.is_set():
+                        break
+                    runs = [saved.session(f"run{i}-{n}", 10) for n in range(5)]
+                    jobs = [saved.job(f"job{i}-{n}", 10) for n in range(30)]
+                    # Removal deletes what makes a record count first.
+                    for path in runs:
+                        (path / "events.jsonl").unlink()
+                    for path in jobs:
+                        (path / "job.json").unlink()
+                    for path in runs + jobs:
+                        shutil.rmtree(path)
+            except OSError as error:
+                failures.append(error)
+
+        thread = threading.Thread(target=churn)
+        with server(root / "project", env) as process:
+            client = connect(process)
+            thread.start()
+            try:
+                for _ in range(300):
+                    page = listing(client)
+                    found = states(page["items"])
+                    assert stay.items() <= found.items(), page
+                    assert "unreadable" not in found.values(), page
+                    assert "warning" not in page, page
+            finally:
+                stop.set()
+                thread.join()
+        assert not failures, failures
+
+
+def test_list_matches_cli():
+    """MCP and the CLI say the same about random records of two workspaces."""
+    alphabet = ["a", "Z", " ", "é", "漢", "👍", "\t", "\r", "\x1b", "\x85", "\x00"]
+    alphabet += ["\u2028", "\u202e", "\u2066", '"', "\\", "|", "<"]
+
+    def shown(text):
+        """The first line of a prompt, cut and cleaned as tny sessions prints it."""
+        line, end, _ = text.partition("\n")
+        line = line.removesuffix("\r") if end else line
+        return re.sub(
+            "[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]", "?", line[:80]
+        )
+
+    def check(client, cwd, env, expected):
+        items = everything(client)
+        assert items == sorted(expected, key=lambda i: i["updated"], reverse=True)
+        sessions = [item for item in items if item["kind"] == "session"]
+        lines = "".join(f"{item['id']}  |  {item['title']}\n" for item in sessions)
+        assert cli(cwd, env, "sessions").stdout.decode() == lines
+        # The CLI settles a running job whose worker is gone. Then both say so.
+        listed = states(json.loads(cli(cwd, env, "jobs", "list").stdout))
+        assert listed == {
+            item["id"]: "failed" if item["state"] == "running" else item["state"]
+            for item in items
+            if item["kind"] == "job"
+        }
+        again = [item for item in everything(client) if item["kind"] == "job"]
+        assert states(again) == listed
+
+    with service(done) as (root, env):
+        project = root / "project"
+        places = [(cwd, Saved(root, env, cwd)) for cwd in (project, project / "sub")]
+        with server(project, env) as first, server(project / "sub", env) as second:
+            clients = [connect(first), connect(second)]
+            for seed in range(12):
+                rng = random.Random(seed)
+                for _, saved in places:
+                    saved.clear()
+                times = iter(rng.sample(range(1_000_000_000, 2_000_000_000), 100))
+                expected = ([], [])
+                for i in range(rng.choice([0, 3, 20, 60])):
+                    side = rng.randrange(2)
+                    saved, seconds, name = places[side][1], next(times), f"{i:016x}"
+                    text = "".join(rng.choices([*alphabet, "\n"], k=rng.randrange(150)))
+                    if rng.random() < 0.5:
+                        kind, tail = "session", rng.choice(TAILS)
+                        title, state = text.split("\n")[0][:80], tail[2]
+                        saved.session(name, seconds, title, tail)
+                        title = shown(title)
+                    else:
+                        kind, state = "job", rng.choice(JOB_STATES)
+                        title = shown(text)
+                        path = saved.job(name, seconds, text, state)
+                        if seed % 3 == 0 and rng.random() < 0.2:
+                            (path / "job.json").write_text("{")
+                            os.utime(path / "job.json", (seconds, seconds))
+                            title, state = "", "unreadable"
+                    expected[side].append(
+                        {
+                            "kind": kind,
+                            "id": name,
+                            "title": title,
+                            "state": state,
+                            "updated": utc(seconds),
+                        }
+                    )
+                try:
+                    for (cwd, _), client, items in zip(
+                        places, clients, expected, strict=True
+                    ):
+                        check(client, cwd, env, items)
+                except AssertionError as error:
+                    raise AssertionError(f"seed {seed}") from error
+
+
 def test_background_and_http():
     started = threading.Event()
     release = threading.Event()
@@ -813,6 +1434,9 @@ def test_background_and_http():
                     "tools/call", {"name": "tny_job", "arguments": {"id": job["id"]}}
                 )
                 assert status["structuredContent"] == job
+                page = post("tools/call", {"name": "tny_list", "arguments": {}})
+                (item,) = page["structuredContent"]["items"]
+                assert item["kind"] == "job" and item["id"] == job["id"], item
                 result = post(
                     "tools/call", {"name": "tny_ask", "arguments": {"prompt": "hello"}}
                 )
@@ -842,7 +1466,15 @@ if __name__ == "__main__":
     test_cancel_between_commands()
     test_permissions()
     test_job_actions()
+    test_list()
+    test_list_pages()
+    test_list_only_reads()
+    test_list_unreadable()
+    test_list_without_permission()
+    test_list_copied_job()
+    test_list_while_changing()
+    test_list_matches_cli()
     test_background_and_http()
     print(
-        "ok  MCP stdio, session resume, progress, delegates, full queues, stuck clients, cancelled batches, permissions, job review and apply, detached job recovery and HTTP"
+        "ok  MCP stdio, session resume, progress, delegates, full queues, stuck clients, cancelled batches, permissions, job review and apply, finding earlier work, detached job recovery and HTTP"
     )
