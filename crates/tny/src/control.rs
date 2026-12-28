@@ -220,7 +220,19 @@ impl ContextState {
         match group {
             "delegate" | "jobs" => {
                 ensure!(!s.is_goal(), "goal workers cannot delegate");
-                Ok(delegate::command(cfg, &words[1..], notify).await?.text)
+                let mut args = Vec::new();
+                let mut witnesses = Vec::new();
+                let mut parts = words.into_iter().skip(1);
+                while let Some(part) = parts.next() {
+                    if part == "--witness" {
+                        witnesses.push(parts.next().context("missing witness command")?);
+                    } else if let Some(check) = part.strip_prefix("--witness=") {
+                        witnesses.push(check.to_owned());
+                    } else {
+                        args.push(part);
+                    }
+                }
+                Ok(delegate::command(cfg, &args, notify, witnesses).await?.text)
             }
             "agent" | "harness" => match op {
                 "show" if words.len() == 4 => definitions::load(cfg, key),

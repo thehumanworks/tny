@@ -66,7 +66,9 @@ def check_tools(listing):
     schema = tools["tny_ask"]["inputSchema"]
     assert schema["required"] == ["prompt"]
     props = schema["properties"]
-    assert set(props) == {"prompt", "background", "agent", "session_id"}
+    assert set(props) == {"prompt", "background", "agent", "session_id", "witnesses"}
+    assert "background=true" in props["witnesses"]["description"]
+    assert props["witnesses"]["default"] == []
     assert props["background"]["default"] is False
     prompt = props["prompt"]["description"]
     assert "nonblank" in prompt and "at most 4 MiB in UTF-8 bytes" in prompt

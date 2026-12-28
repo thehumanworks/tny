@@ -119,6 +119,7 @@ verify-steer:
 	sh tests/formal/steer.sh
 verify-jobs:
 	sh tests/formal/jobs.sh
+	sh tests/formal/witness.sh
 verify-cache: debug
 	sh tests/formal/cache.sh $(dir $(BIN))
 verify-verus:
@@ -140,6 +141,7 @@ test: debug
 	node tests/signin.mjs $(dir $(BIN))
 	python3 tests/programmable.py $(BIN)
 	python3 -B tests/delegation.py $(BIN)
+	python3 -B tests/witness.py $(BIN)
 	python3 -B tests/agent_mcp.py $(BIN)
 	python3 -B tests/goals.py $(BIN)
 	python3 tests/kitty.py $(BIN)

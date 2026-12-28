@@ -31,10 +31,21 @@ integration test probes the lock during the worker's actual Git command.
 | `verify-panel` | [Panel](Panel.tla) checks drag capture and one submission. [Live](Live.tla) checks focus and selections across streaming revisions. |
 | `verify-screen` | [Screen](Screen.tla) checks resizing, prompt visibility and preservation of scrollback. |
 | `verify-cache` | [Cache](Cache.tla) checks request routing, replay, usage accounting and displayed percentages. |
+| `verify-jobs` | [Jobs](Jobs.tla) checks interrupted apply and revert. [Witness](Witness.tla) checks repair selection, recombination, interruption and retry. |
 
 Use TLA+ for interleavings and state transitions. Keep the independent
 contract in the model and export observations from the production path.
 Pair bounded checks with regression tests for the concrete failure.
+
+### Repair selection
+
+The host fixes the acceptance commands before the worker sees a task. Give each tree a set of checks that passed twice. Improvement is strict set inclusion. A count alone can hide a regression. The union of two sets can describe a tree that never existed. Tiny can combine files, then measures the combination as a new candidate. This addresses two failure modes in the research on [test overfitting](https://arxiv.org/abs/2511.16858) and [regression test selection](https://dl.acm.org/doi/10.1145/3808148) by letting a caller supply independent reproductions and guards.
+
+The [Rust selector](../../crates/tny/src/delegate/witness.rs) exports decisions for all pairs of three-check pass sets, fresh and repeated trees, and representative unstable and invalid exit pairs. The [runner](witness.sh) checks a baseline, three worker proposals, one optional combination and one retry. Under weak fairness each attempt settles. Four negative controls must fail by name. They pool unrelated passes, trade away a pass, trust an untested combination or carry old evidence across retry.
+
+The model abstracts checkout, process execution and storage. It assumes completed measurements describe one immutable tree. [Integration tests](../witness.py) exercise fresh copies, changed results on the same tree, misleading worker answers, a killed worker, retries, step limits and the bytes and executable bits applied and reverted. The assurance depends on the chosen checks and a cooperative local environment. Two runs can expose some instability and cannot establish determinism.
+
+### Verus
 
 The optional `make verify-verus` checks nine Rust helpers directly. The
 panel model bounds the slider to its two endpoints. The source contracts
