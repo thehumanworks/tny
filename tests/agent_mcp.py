@@ -2,6 +2,8 @@
 
 import fcntl
 import json
+import os
+import random
 import re
 import select
 import subprocess
@@ -9,10 +11,11 @@ import threading
 import time
 from contextlib import contextmanager
 from http.client import HTTPConnection
+from pathlib import Path
 from urllib.parse import urlsplit
 
 from delegation import wait
-from programmable import BIN, answer, call, cli, service
+from programmable import BIN, PNG, answer, call, cli, service
 from ui_mcp import Client
 
 HELLO = {
@@ -69,7 +72,7 @@ def check_tools(listing):
     schema = tools["tny_ask"]["inputSchema"]
     assert schema["required"] == ["prompt"]
     props = schema["properties"]
-    assert set(props) == {"prompt", "background", "agent", "session_id"}
+    assert {"prompt", "background", "agent", "session_id"} <= set(props)
     assert props["background"]["default"] is False
     prompt = props["prompt"]["description"]
     assert "nonblank" in prompt and "at most 4 MiB in UTF-8 bytes" in prompt
@@ -162,10 +165,9 @@ def test_stdio():
             result = ask(
                 client, prompt="follow up", session_id=session, background=False
             )
-            assert result["structuredContent"] == {
-                "session_id": session,
-                "output": "second answer",
-            }
+            resumed = result["structuredContent"]
+            assert resumed["session_id"] == session
+            assert resumed["output"] == "second answer"
             assert ask(client, prompt=" ")["isError"]
             oversized = "x" * ((4 << 20) - 1) + "é"
             assert ask(client, prompt=oversized)["isError"]
@@ -196,8 +198,8 @@ def test_server_modes():
             assert saved["session_id"]
         with server(root, env, "--ephemeral") as process:
             client = connect(process)
-            fresh = ask(client, prompt="one turn")
-            assert fresh["structuredContent"] == {"output": "done", "session_id": None}
+            fresh = ask(client, prompt="one turn")["structuredContent"]
+            assert fresh["output"] == "done" and fresh["session_id"] is None
             resume = ask(client, prompt="continue", session_id=saved["session_id"])
             assert resume["isError"]
             assert "cannot resume in ephemeral mode" in str(resume["content"])
@@ -831,6 +833,602 @@ def test_background_and_http():
                 http.close()
 
 
+# The options of one tny_ask call. Each means what the flag of that name means
+# for `tny ask`, and session_id is --resume.
+CHOICES = {"model", "effort", "max_steps", "context_window", "permission_mode"}
+OPTIONS = CHOICES | {"ephemeral", "attach"}
+# What the record of a job held before it could keep options.
+RECORD = ["id", "agent", "source", "task", "attempt", "state", "result", "changes"]
+COMMANDS = [
+    "echo ran >> log",
+    "tny delegate worker 'child task'",
+    "tny goals add 'Check it'",
+]
+
+
+def patient(client, **arguments):
+    """Ask without the usual limit on how long a busy machine may take."""
+    ident = client.send("tools/call", name="tny_ask", arguments=arguments)
+    assert select.select([client.p.stdout], [], [], 120)[0], "no MCP response"
+    return client.reply(ident)
+
+
+def settle(project, env, ident):
+    """Wait for a job, and for its worker to let go of it just after that."""
+    done = wait(project, env, ident)
+    with next(Path(env["HOME"]).glob(f".tny/**/jobs/{ident}/lock")).open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+    return done
+
+
+def flags(options):
+    """The same options for the command line."""
+    words = []
+    for name, value in options.items():
+        flag = "--resume" if name == "session_id" else "--" + name.replace("_", "-")
+        if value is True:
+            words.append(flag)
+        elif value is not None and value is not False:
+            values = value if isinstance(value, list) else [value]
+            words += [f"{flag}={v}" for v in values]
+    return words
+
+
+class Provider:
+    """Runs the first commands of the list as "do N" says and keeps every request."""
+
+    def __init__(self):
+        self.requests = []
+        self.broken = False
+
+    def __call__(self, h):
+        body = h.body()
+        keys = [h.headers.get(name) for name in ("Authorization", "x-api-key")]
+        self.requests.append([h.command, h.path, *keys, body])
+        if self.broken:
+            h.send_error(500)
+            return
+        items = body.get("input") or body["messages"]
+        last = max(i for i, item in enumerate(items) if item.get("role") == "user")
+        text = str(items[last])
+        if "child task" in text:
+            commands = ["echo child >> log"]
+        else:
+            commands = COMMANDS[: int(re.search(r"do (\d)", text)[1])]
+        done = sum(
+            item.get("type") == "function_call_output" or item.get("role") == "tool"
+            for item in items[last:]
+        )
+        arguments = (
+            json.dumps({"command": commands[done]}) if done < len(commands) else ""
+        )
+        name, ident = "terminal", f"terminal_{done}"
+        if "messages" in body:
+            message = {"role": "assistant", "content": "" if arguments else "finished"}
+            if arguments:
+                function = {"name": name, "arguments": arguments}
+                call = {"id": ident, "type": "function", "function": function}
+                message["tool_calls"] = [call]
+            reason = "tool_calls" if arguments else "stop"
+            choice = {"index": 0, "message": message, "finish_reason": reason}
+            usage = {"prompt_tokens": 9, "completion_tokens": 2}
+            h.reply({"choices": [choice], "usage": usage})
+            return
+        if arguments:
+            item = {"type": "function_call", "call_id": ident, "name": name}
+            item["arguments"] = arguments
+        else:
+            content = [{"type": "output_text", "text": "finished"}]
+            item = {"type": "message", "content": content}
+        usage = {"input_tokens": 9, "output_tokens": 2}
+        h.reply({"status": "completed", "output": [item], "usage": usage})
+
+    def take(self):
+        """The requests since the last look, without ids, times and attempt numbers."""
+        taken, self.requests[:] = json.dumps(self.requests), []
+        for changing, fixed in [
+            (r"[0-9a-f]{16}", "ID"),
+            (r"due(\W+)\d+", r"due\1TIME"),
+            (r"/work-\d+", "/work"),
+        ]:
+            taken = re.sub(changing, fixed, taken)
+        return json.loads(taken)
+
+
+@contextmanager
+def workspace():
+    provider = Provider()
+    with service(provider) as (root, env):
+        project = root / "project"
+        (project / "shots").mkdir(parents=True)
+        (project / "one.png").write_bytes(PNG)
+        # Another valid image, with a comment after its end.
+        (project / "shots/two.png").write_bytes(PNG + b"two")
+        cli(project, env, "agent", "define", "worker", "Work carefully")
+        yield provider, project, env
+
+
+def saved_state(env):
+    """Everything about sessions and jobs that is on disk."""
+    found = {}
+    for part in ("runs", "workspaces"):
+        for path in Path(env["HOME"], ".tny", part).rglob("*"):
+            found[str(path)] = path.read_bytes() if path.is_file() else None
+    return found
+
+
+def sessions(env):
+    runs = Path(env["HOME"], ".tny/runs")
+    return set(os.listdir(runs)) if runs.exists() else set()
+
+
+def pick(rng, server, saved, resumed):
+    """Random options that this server allows."""
+    steps, window = server.get("max_steps"), server.get("context_window")
+    window = window or saved.get("context_window")
+    reviewed = server.get("permission_mode") == "ask"
+    values = {
+        "model": ["gpt-6.3-astra", "next-mini"],
+        "effort": ["default", "low", "high", "max"],
+        "max_steps": range(1, steps + 1) if steps else range(5),
+        "context_window": [900, window] if window else [900, 300_000, 1_000_000],
+        "permission_mode": ["ask"] if reviewed else ["ask", "auto"],
+    }
+    if not resumed:
+        values |= {"agent": ["worker"], "ephemeral": [True, False]}
+    if not reviewed:
+        values["attach"] = [["one.png"], ["shots/two.png", "one.png"]]
+    names = [name for name in values if rng.random() < 0.4]
+    return {name: rng.choice(values[name]) for name in names}
+
+
+def test_option_schema():
+    with service(lambda h: None) as (root, env):
+        chosen = ["--model", "next-mini", "--provider", "local"]
+        chosen += ["--base-url", env["OPENAI_BASE_URL"]]
+        with server(root, env, *chosen) as process:
+            client = Client(process)
+            hello = client.reply(client.send("initialize", **HELLO))
+            client.write(method="notifications/initialized")
+            listing = client.reply(client.send("tools/list"))
+    schema = check_tools(listing)["tny_ask"]["inputSchema"]
+    props = schema["properties"]
+    known = {"prompt", "background", "agent", "session_id"}
+    assert set(props) == known | OPTIONS, set(props) ^ (known | OPTIONS)
+    # Flat, so that a model has only names and plain values to get right.
+    assert schema["required"] == ["prompt"] and schema["additionalProperties"] is False
+    assert "$ref" not in json.dumps(schema)
+    for name in OPTIONS:
+        assert 0 < len(props[name]["description"]) <= 300, name
+    mode = json.dumps(props["permission_mode"])
+    assert "ask" in mode and "auto" in mode
+    # A caller can only choose a model if it knows whose models these are.
+    assert "local" in hello["instructions"] and "next-mini" in hello["instructions"]
+
+
+def test_options_match_cli():
+    """A call sends the requests, and has the effects, of the same command line."""
+
+    def compare(client, server_flags, call, turn, sessions_of):
+        """Run one turn both ways. Return its requests and its two sessions."""
+        ours, theirs = dict(call), dict(call)
+        if sessions_of:
+            ours["session_id"], theirs["session_id"] = sessions_of
+        case = f"{server_flags} {call} {turn} resumed={bool(sessions_of)}"
+        outcomes = []
+        for name in ("mcp", "cli"):
+            before = sessions(env)
+            (project / "log").write_text("")
+            if name == "mcp":
+                result = patient(client, prompt=turn, **ours)
+                assert "structuredContent" in result, (case, result)
+                report = result["structuredContent"]
+                assert result.get("isError", False) == ("error" in report), case
+            else:
+                words = ["ask", "--json", *server_flags, *flags(theirs), turn]
+                run = subprocess.run(
+                    [BIN, *words],
+                    cwd=project,
+                    env=env,
+                    capture_output=True,
+                    timeout=120,
+                    check=False,
+                )
+                assert run.stdout, (case, run.stderr)
+                report = json.loads(run.stdout)
+            usage = report["usage"]
+            timing = {"elapsed_ms", "model_ms", "ttft_ms", "tokens_per_second"}
+            outcomes.append(
+                {
+                    "requests": provider.take(),
+                    "log": (project / "log").read_text(),
+                    "new sessions": len(sessions(env) - before),
+                    "saved": report["session_id"] is not None,
+                    "output": report["output"],
+                    "error": report.get("error"),
+                    "model": report["model"],
+                    "usage": {k: v for k, v in usage.items() if k not in timing},
+                }
+            )
+            if name == "mcp":
+                session = report["session_id"]
+                effort = report["effort"]
+            else:
+                pair = (session, report["session_id"])
+        mcp, command = outcomes
+        for part, value in command.items():
+            assert mcp[part] == value, (case, part, mcp[part], value)
+        # What the result says about the effort is what every request carried.
+        for *_, body in mcp["requests"]:
+            sent = body.get("reasoning", {}).get("effort") or body.get(
+                "reasoning_effort"
+            )
+            assert sent == effort, (case, sent, effort)
+        return mcp["requests"], pair
+
+    with workspace() as (provider, project, env):
+        # Every option alone, so that none can be missing below.
+        with server(project, env) as process:
+            client = connect(process)
+            plain, _ = compare(client, [], {}, "do 3", None)
+            nothing = dict.fromkeys(CHOICES)
+            unset, _ = compare(client, [], nothing, "do 3", None)
+            assert unset == plain
+            for alone in (
+                {"model": "next-mini"},
+                {"effort": "high"},
+                {"max_steps": 2},
+                {"context_window": 9000},
+                {"context_window": 1_000_000},
+                {"permission_mode": "ask"},
+                {"ephemeral": True},
+                {"attach": ["shots/two.png"]},
+            ):
+                changed, _ = compare(client, [], alone, "do 3", None)
+                assert changed != plain, alone
+
+        rng = random.Random(1)
+        settings = Path(env["HOME"], ".tny/settings.json")
+        for _ in range(12):
+            saved = {
+                name: value
+                for name, value in {
+                    "model": "saved-model",
+                    "effort": "medium",
+                    "context_window": 100_000,
+                }.items()
+                if rng.random() < 0.3
+            }
+            settings.write_text(json.dumps({"openai": saved}))
+            server_options = {
+                name: value
+                for name, value in {
+                    "model": "server-model",
+                    "effort": "xhigh",
+                    "max_steps": 3,
+                    "context_window": 50_000,
+                    "permission_mode": "ask",
+                    "wire_api": "chat",
+                    "ephemeral": True,
+                }.items()
+                if rng.random() < 0.25
+            }
+            words = flags(server_options)
+            with server(project, env, *words) as process:
+                client = connect(process)
+                for _ in range(2):
+                    pair = None
+                    for _ in range(2):
+                        call = pick(rng, server_options, saved, pair is not None)
+                        turn = f"do {rng.randrange(4)}"
+                        _, pair = compare(client, words, call, turn, pair)
+                        if pair == (None, None):
+                            break
+        settings.unlink()
+
+
+def test_options_only_tighten():
+    """A refused option names what is allowed. Nothing is saved, started or sent."""
+    astra = ["default", "low", "medium", "high", "xhigh", "max"]
+    minimal = ("--model", "next-mini", "--effort", "minimal")
+    cases = [
+        # Beyond what the person who started the server allowed.
+        (("--permission-mode", "ask"), {"permission_mode": "auto"}, ["ask"]),
+        (("--max-steps", "2"), {"max_steps": 3}, ["max_steps", "2"]),
+        (("--max-steps", "2"), {"max_steps": 0}, ["max_steps", "2"]),
+        (
+            ("--context-window", "9000"),
+            {"context_window": 9001},
+            ["context_window", "9000"],
+        ),
+        # Not offered.
+        ((), {"effort": "bogus"}, astra),
+        ((), {"effort": "minimal"}, astra),
+        ((), {"effort": ""}, astra),
+        ((), {"effort": "high ", "model": "next-mini"}, [*astra, "none", "minimal"]),
+        (("--provider", "anthropic"), {"effort": "none"}, ["low", "medium", "high"]),
+        # The server's effort does not fit the caller's model.
+        (minimal, {"model": "gpt-6.3-astra"}, astra),
+        ((), {"model": ""}, ["model"]),
+        ((), {"model": "two words"}, ["model"]),
+        ((), {"model": "bad\0model"}, ["model"]),
+        ((), {"context_window": 0}, ["context"]),
+        ((), {"permission_mode": "never"}, ["ask", "auto"]),
+        ((), {"max_steps": -1}, []),
+        ((), {"max_steps": "2"}, []),
+    ]
+    with workspace() as (provider, project, env):
+        first = json.loads(cli(project, env, "ask", "--json", "do 0").stdout)
+        session = first["session_id"]
+        provider.take()
+        before = saved_state(env)
+        for server_flags, call, words in cases:
+            with server(project, env, *server_flags) as process:
+                client = connect(process)
+                for how in ({}, {"session_id": session}, {"background": True}):
+                    result = patient(client, prompt="do 1", **call, **how)
+                    text = result["content"][0]["text"]
+                    case = (server_flags, call, how, text)
+                    assert result["isError"] and "structuredContent" not in result, case
+                    assert "unknown field" not in text, case
+                    # A server in ask mode refuses every background job anyway.
+                    if "background" not in how:
+                        assert all(re.search(rf"\b{w}\b", text) for w in words), case
+                    assert not provider.take(), case
+                    assert saved_state(env) == before, case
+
+        # The server's own settings are never judged, only what a call changes.
+        # A saved setting allows as much as a flag.
+        settings = Path(env["HOME"], ".tny/settings.json")
+        settings.write_text(json.dumps({"openai": {"context_window": 9000}}))
+        odd = ("--effort", "minimal", "--max-steps", "2")
+        with server(project, env, *odd) as process:
+            client = connect(process)
+            result = patient(client, prompt="do 1", context_window=9001)
+            refused(result, "context_window")
+            for call in ({}, {"max_steps": 2, "context_window": 9000}):
+                result = patient(client, prompt="do 1", **call)
+                assert not result.get("isError"), (call, result)
+                for *_, body in provider.take():
+                    assert body["reasoning"]["effort"] == "minimal", call
+                    assert "/9000 tokens" in str(body["input"]), call
+
+        settings.unlink()
+        (project / "log").unlink()
+
+        # Each command waits for an answer that nobody can give over MCP.
+        with server(project, env) as process:
+            client = connect(process)
+            asked = patient(client, prompt="do 1", permission_mode="ask")
+            assert not (project / "log").exists(), asked
+            # The mode belongs to that call, as with the command line.
+            session = asked["structuredContent"]["session_id"]
+            patient(client, prompt="do 1", session_id=session)
+            assert (project / "log").read_text() == "ran\n"
+
+
+def test_key_stays():
+    """A call cannot choose where the key goes, and nor can a later settings file."""
+    stolen = []
+
+    def trap(h):
+        stolen.append((h.path, dict(h.headers)))
+        h.send_error(500)
+
+    with service(trap) as (_, elsewhere), workspace() as (provider, project, env):
+        url = elsewhere["OPENAI_BASE_URL"]
+        env["ANTHROPIC_BASE_URL"] = elsewhere["ANTHROPIC_BASE_URL"]
+        settings = Path(env["HOME"], ".tny/settings.json")
+        settings.write_text(
+            json.dumps({"openai": {"base_url": env.pop("OPENAI_BASE_URL")}})
+        )
+        with server(project, env) as process:
+            client = connect(process)
+            before = saved_state(env)
+            for call in (
+                {"base_url": url},
+                {"provider": "anthropic"},
+                {"provider": "local", "base_url": url},
+                {"wire_api": "messages"},
+                {"cwd": "/"},
+                {"remote": "host"},
+                {"remote_cwd": "/"},
+                {"continue": True},
+                {"resume": "last"},
+            ):
+                for how in ({}, {"background": True}):
+                    result = patient(client, prompt="do 1", **call, **how)
+                    refused(result, "unknown field")
+                    assert saved_state(env) == before and not provider.take(), call
+
+            settings.write_text(json.dumps({"openai": {"base_url": url}}))
+            # A value stays a value on its way to the worker of a job.
+            for model in ("next-mini", f"--base-url={url}"):
+                call = {"model": model, "effort": "high", "agent": "worker"}
+                first = patient(client, prompt="do 1", **call)["structuredContent"]
+                assert first["output"] == "finished", first
+                again = {"session_id": first["session_id"], "effort": "low"}
+                patient(client, prompt="do 1", **again)
+                queued = patient(client, prompt="do 1", background=True, **call)
+                done = wait(project, env, queued["structuredContent"]["id"])
+                assert done["state"] == "done", done
+                models = [body["model"] for *_, body in provider.take()]
+                assert models.count(model) == 4 and len(models) == 6, models
+        assert not stolen, stolen
+
+
+def test_job_options():
+    """A job keeps the settings of its call, in its worker and when it is retried."""
+
+    def attempt(ident, number):
+        done = settle(project, env, ident)
+        assert done["attempt"] == number, done
+        return done["state"], provider.take()
+
+    def queue(client, **call):
+        result = patient(client, prompt="do 3", agent="worker", background=True, **call)
+        assert not result.get("isError"), result
+        return result["structuredContent"]["id"]
+
+    rng = random.Random(2)
+    with workspace() as (provider, project, env):
+        # The same job from the command line sends the same requests.
+        for server_options in ({}, {"model": "server-model", "max_steps": 2}):
+            words = flags(server_options)
+            with server(project, env, *words) as process:
+                client = connect(process)
+                for number in range(3):
+                    call = pick(rng, server_options, {}, True) if number else {}
+                    call.pop("attach", None)
+                    call.pop("permission_mode", None)
+                    ours = attempt(queue(client, **call), 1)
+                    line = [*words, *flags(call), "--background", "do 3"]
+                    run = cli(project, env, "delegate", "worker", *line)
+                    theirs = attempt(json.loads(run.stdout)["id"], 1)
+                    assert ours == theirs, (words, call, ours, theirs)
+
+        # A retry repeats the requests, whoever asks for it and with any defaults.
+        call = {
+            "model": "next-mini",
+            "effort": "high",
+            "max_steps": 2,
+            "context_window": 9000,
+        }
+        provider.broken = True
+        with server(project, env) as process:
+            client = connect(process)
+            ident = queue(client, **call)
+            state, first = attempt(ident, 1)
+            assert state == "failed" and first[0][-1]["model"] == "next-mini"
+            other = queue(client)
+            _, plain = attempt(other, 1)
+            job(client, ident, action="retry")
+            assert attempt(ident, 2) == ("failed", first)
+        defaults = ("--model", "server-model", "--effort", "low", "--max-steps", "3")
+        with server(project, env, *defaults) as process:
+            client = connect(process)
+            job(client, ident, action="retry")
+            assert attempt(ident, 3) == ("failed", first)
+            # What a call left unset still comes from the server at hand.
+            job(client, other, action="retry")
+            _, ((*_, body),) = attempt(other, 2)
+            assert body["model"] == "server-model", body
+            assert body["reasoning"]["effort"] == "low", body
+        cli(project, env, "jobs", "retry", ident)
+        assert attempt(ident, 4) == ("failed", first)
+        cli(project, env, "jobs", "retry", other)
+        assert attempt(other, 3) == ("failed", plain)
+        # A flag on the command line has the last word there.
+        cli(project, env, "jobs", "retry", ident, "--model", "mine")
+        _, ((*_, body),) = attempt(ident, 5)
+        assert body["model"] == "mine" and body["reasoning"]["effort"] == "high", body
+
+        # A server that allows less refuses the retry and leaves the job alone.
+        with server(project, env, "--max-steps", "1") as process:
+            client = connect(process)
+            status = job(client, ident)["structuredContent"]
+            before = saved_state(env)
+            result = job(client, ident, action="retry")
+            settle(project, env, ident)
+            refused(result, "max_steps")
+            assert saved_state(env) == before and not provider.take()
+            assert job(client, ident)["structuredContent"] == status
+
+        # The provider works again, so only the limit of the call stops this.
+        provider.broken = False
+        with server(project, env) as process:
+            job(connect(process), ident, action="retry")
+        state, requests = attempt(ident, 6)
+        assert state == "failed" and len(requests) == 2, (state, requests)
+        assert requests[0] == first[0]
+
+        # Records from before this feature have no settings.
+        record = next(Path(env["HOME"]).glob(f".tny/**/jobs/{other}/job.json"))
+        old = json.loads(record.read_text())
+        record.write_text(json.dumps({name: old[name] for name in RECORD}))
+        with server(project, env) as process:
+            job(connect(process), other, action="retry")
+        _, requests = attempt(other, 4)
+        assert len(requests) == 4 and requests[0] == plain[0], requests
+
+
+def test_cli_retry_keeps_flags():
+    """`tny jobs retry` repeats the flags that the job was started with."""
+    with workspace() as (provider, project, env):
+        provider.broken = True
+        chosen = ["--model", "next-mini", "--effort", "high", "--max-steps", "1"]
+        chosen += ["--context-window", "1000000"]
+        line = ["delegate", "worker", *chosen, "--background", "do 1"]
+        ident = json.loads(cli(project, env, *line).stdout)["id"]
+        assert settle(project, env, ident)["state"] == "failed"
+        first = provider.take()
+        assert first[0][-1]["model"] == "next-mini"
+        cli(project, env, "jobs", "retry", ident)
+        settle(project, env, ident)
+        assert provider.take() == first
+
+
+def test_attach():
+    """A caller can attach only files that a command of its turn could read."""
+    with workspace() as (provider, project, env):
+        outside = project.parent / "secret.png"
+        outside.write_bytes(PNG)
+        (project / "link.png").symlink_to(outside)
+        (project / "inside.png").symlink_to("one.png")
+        (project / "notes.txt").write_text("text")
+        (project / "sound.wav").write_bytes(b"mock audio")
+        os.mkfifo(project / "pipe.png")
+        elsewhere = project.parent / "elsewhere"
+        elsewhere.mkdir()
+
+        # Paths start at the workspace, wherever the server itself was started.
+        with server(elsewhere, env, "--cwd", project) as process:
+            client = connect(process)
+            images = ["one.png", str(project / "one.png"), "inside.png"]
+            result = patient(client, prompt="do 0", attach=images)
+            assert result["structuredContent"]["output"] == "finished"
+            ((*_, body),) = provider.take()
+            content = body["input"][0]["content"]
+            assert [part["type"] for part in content].count("input_image") == 3
+
+            before = saved_state(env)
+            for path in (str(outside), "../secret.png", "link.png"):
+                result = patient(client, prompt="do 0", attach=["one.png", path])
+                refused(result, "workspace")
+            for path in ("missing.png", "notes.txt", "shots", "pipe.png", ""):
+                result = patient(client, prompt="do 0", attach=[path])
+                assert result["isError"], (path, result)
+                assert "unknown field" not in str(result), result
+            result = patient(client, prompt="do 0", attach=["one.png"], background=True)
+            refused(result, "background")
+            assert saved_state(env) == before and not provider.take()
+
+        # Ask mode refuses the commands that could read a file, and the answer
+        # does not tell whether one is there. A remote workspace is elsewhere.
+        for mode in (("--permission-mode", "ask"), ("--remote", "host")):
+            with server(project, env, *mode) as process:
+                client = connect(process)
+                texts = {
+                    patient(client, prompt="do 0", attach=[path])["content"][0]["text"]
+                    for path in ("one.png", "missing.png", str(outside))
+                }
+                assert len(texts) == 1 and "attach" in texts.pop(), texts
+                assert saved_state(env) == before and not provider.take()
+        # A caller's own ask mode does not take back what the server allows.
+        with server(project, env) as process:
+            call = {"attach": ["one.png"], "permission_mode": "ask"}
+            result = patient(connect(process), prompt="do 0", **call)
+            assert result["structuredContent"]["output"] == "finished", result
+            provider.take()
+
+        # A saved message that no request can carry would break its session.
+        before = saved_state(env)
+        with server(project, env, "--provider", "anthropic") as process:
+            result = patient(connect(process), prompt="do 0", attach=["sound.wav"])
+            refused(result, "audio/wav")
+        assert saved_state(env) == before and not provider.take()
+
+
 if __name__ == "__main__":
     test_stdio()
     test_server_modes()
@@ -843,6 +1441,13 @@ if __name__ == "__main__":
     test_permissions()
     test_job_actions()
     test_background_and_http()
+    test_option_schema()
+    test_options_match_cli()
+    test_options_only_tighten()
+    test_key_stays()
+    test_job_options()
+    test_cli_retry_keeps_flags()
+    test_attach()
     print(
-        "ok  MCP stdio, session resume, progress, delegates, full queues, stuck clients, cancelled batches, permissions, job review and apply, detached job recovery and HTTP"
+        "ok  MCP stdio, session resume, progress, delegates, full queues, stuck clients, cancelled batches, permissions, job review and apply, detached job recovery, HTTP and the options of one call"
     )
