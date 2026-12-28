@@ -107,10 +107,10 @@ pub fn command(cfg: &Config, words: &[&str]) -> Result<Command> {
 }
 
 pub fn summary(goal: &Value) -> String {
-    summary_at(goal, OffsetDateTime::now_utc().unix_timestamp())
+    summary_at(goal, OffsetDateTime::now_utc().unix_timestamp(), false)
 }
 
-fn summary_at(goal: &Value, now: i64) -> String {
+fn summary_at(goal: &Value, now: i64, detail: bool) -> String {
     let id = goal["id"].as_str().unwrap_or_default();
     let phase = goal["phase"].as_str().unwrap_or_default();
     let count = goal["steps"]
@@ -121,7 +121,8 @@ fn summary_at(goal: &Value, now: i64) -> String {
     } else {
         String::new()
     };
-    let text = clip(goal["text"].as_str().unwrap_or_default(), 70);
+    let text = goal["text"].as_str().unwrap_or_default();
+    let text = if detail { single(text) } else { clip(text, 70) };
     let mut line = format!("{id}  {phase}{progress}  {text}");
     if phase == "sleeping"
         && goal["every"].as_u64().is_some()
@@ -144,8 +145,8 @@ fn summary_at(goal: &Value, now: i64) -> String {
     line
 }
 
-fn requested_summary(goal: &Value) -> String {
-    let mut line = summary(goal);
+fn requested_summary(goal: &Value, detail: bool) -> String {
+    let mut line = summary_at(goal, OffsetDateTime::now_utc().unix_timestamp(), detail);
     if !matches!(goal["phase"].as_str(), Some("done" | "cancelled"))
         && let Some(seconds) = goal["every"].as_u64()
     {
@@ -186,14 +187,17 @@ fn display_result(
         if list.is_empty() {
             return Ok("No goals in this workspace".into());
         }
-        let mut lines = list.iter().map(requested_summary).collect::<Vec<_>>();
+        let mut lines = list
+            .iter()
+            .map(|goal| requested_summary(goal, false))
+            .collect::<Vec<_>>();
         if let Some(id) = result["reconcile"].as_str() {
             lines.insert(0, recovery(id));
         }
         return Ok(lines.join("\n"));
     }
     if result["phase"].is_string() {
-        let mut output = requested_summary(result);
+        let mut output = requested_summary(result, detail);
         let warning = cancellation_warning(result);
         if let Some(message) = &warning {
             output.push_str(&format!("\n  {message}"));
@@ -371,6 +375,17 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn notices_and_action_replies_clip_long_objectives() {
+        let goal = json!({"id":"g", "phase":"done", "text":"a".repeat(71)});
+        let expected = format!("g  done  {}…", "a".repeat(69));
+        assert_eq!(summary(&goal), expected);
+        assert_eq!(
+            display_result(&goal, false, |_| unreachable!()).unwrap(),
+            expected
+        );
+    }
+
+    #[test]
     fn only_details_show_usage_for_each_retained_run() {
         let goal = json!({
             "id":"g", "phase":"done", "text":"greet", "repairs":1,
@@ -447,9 +462,9 @@ mod tests {
         let due = pass + 8 * 3600;
         let goal = json!({"phase":"sleeping", "every":28800, "due":due});
         let expected = "due  2026-01-01 17:10:00 UTC";
-        assert!(summary_at(&goal, pass).ends_with(expected));
-        assert!(summary_at(&goal, due).ends_with(expected));
-        assert!(summary_at(&goal, due + 60).ends_with(&format!("{expected} (overdue)")));
+        assert!(summary_at(&goal, pass, false).ends_with(expected));
+        assert!(summary_at(&goal, due, false).ends_with(expected));
+        assert!(summary_at(&goal, due + 60, false).ends_with(&format!("{expected} (overdue)")));
     }
 
     #[test]
@@ -466,7 +481,7 @@ mod tests {
             "cancelled",
         ] {
             let goal = json!({"phase":phase, "every":3600, "due":100});
-            assert!(!summary_at(&goal, 200).contains("due"));
+            assert!(!summary_at(&goal, 200, false).contains("due"));
         }
         for goal in [
             json!({"phase":"sleeping", "due":100}),
@@ -474,7 +489,7 @@ mod tests {
             json!({"phase":"sleeping", "every":3600, "due":0}),
             json!({"phase":"sleeping", "every":3600, "due":i64::MAX}),
         ] {
-            assert!(!summary_at(&goal, 200).contains("due"));
+            assert!(!summary_at(&goal, 200, false).contains("due"));
         }
     }
 }
