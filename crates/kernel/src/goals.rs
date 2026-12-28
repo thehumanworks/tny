@@ -197,6 +197,7 @@ impl Goal {
             Queued | Sleeping => {
                 if self.phase == Sleeping {
                     self.guidance.clear();
+                    self.idea = None;
                 }
                 self.cycle += 1;
                 self.plan.clear();

@@ -209,12 +209,14 @@ impl App {
         }
     }
     pub(super) fn intro(&mut self) {
+        use ui::{BOLD, CLEAR, LILAC, MINT, SKY};
+
         let cfg = self.cfg();
-        let model = ui::single(&cfg.model);
+        let provider = ui::single(&cfg.provider);
         let status = cfg
             .status()
             .unwrap_or_else(|_| "account unavailable".into());
-        let location = cfg.workspace().label();
+        let location = ui::single(&cfg.workspace().label());
         let w = self.screen.dims.0;
         if !self.term.graphics {
             self.screen.controls.push_str(kitty::QUERY);
@@ -222,22 +224,53 @@ impl App {
         if !self.term.rex {
             self.screen.controls.push_str(rex::QUERY);
         }
-        self.screen.print(format!(
-            "\n {mint}▞{sky}▚  {bold}tny{clear} {soft}{}  {faint}╱  {soft}{}",
-            env!("CARGO_PKG_VERSION"),
-            ui::clip(&location, w.saturating_sub(23)),
-            mint = ui::MINT,
-            sky = ui::SKY,
-            bold = ui::BOLD,
-            soft = ui::SOFT,
-            clear = ui::CLEAR,
-            faint = ui::FAINT
-        ));
-        self.screen.print(format!(
-            "     {model}  ·  {}{}\n",
-            ui::SOFT,
-            ui::single(&status)
-        ));
+        let version = env!("CARGO_PKG_VERSION");
+        let status = ui::single(&status);
+        let account = if provider == status {
+            status
+        } else {
+            format!("{provider}  ·  {status}")
+        };
+        // The masthead is committed to scrollback. Keep the same four rows
+        // when a phone keyboard opens or a terminal switches to inline mode.
+        let wide = w >= 54;
+        let room = if wide { w - 12 } else { w - 2 };
+        // Prefer the longest complete path suffix containing the checkout.
+        let mut path = location.as_str();
+        while ui::cells(path) + usize::from(path != location) > room {
+            let Some((_, next)) = path.trim_start_matches('/').split_once('/') else {
+                break;
+            };
+            path = &path[path.len() - next.len() - 1..];
+        }
+        let path = if path == location {
+            ui::clip(path, room)
+        } else {
+            format!("…{}", ui::clip(path, room - 1))
+        };
+        let path = if let Some((parent, name)) = path.rsplit_once('/') {
+            format!("{parent}/{BOLD}{name}{CLEAR}")
+        } else {
+            format!("{BOLD}{path}{CLEAR}")
+        };
+        // This text reaches scrollback before the OSC 11 reply. Inherit
+        // the terminal foreground so it's readable on either background.
+        let brand = format!("{BOLD}tny{CLEAR}  {version}");
+        let account = ui::clip(&account, room);
+        let intro = if wide {
+            [
+                format!("   {MINT}▄██▄{CLEAR}    {brand}"),
+                format!("  {MINT}██▀{SKY}▀██{CLEAR}   {path}"),
+                format!("  {SKY}▀██{LILAC}██▀{CLEAR}   {account}"),
+            ]
+        } else {
+            [
+                format!(" {MINT}▞{SKY}▚{CLEAR}  {brand}"),
+                format!(" {path}"),
+                format!(" {account}"),
+            ]
+        };
+        self.screen.print(format!("{}\n", intro.join("\n")));
         if let Some(remote) = &self.cfg().remote {
             self.screen.print(format!(
                 " remote {}  ·  {}",

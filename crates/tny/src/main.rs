@@ -53,6 +53,19 @@ async fn start(mut args: Args) -> Result<u8> {
     }
     ensure!(!args.dry_run, "--dry-run works only with tny mcp install");
     ensure!(!args.http || args.words == ["mcp"], "use tny mcp --http");
+    if args.background {
+        ensure!(
+            matches!(
+                args.words.first().map(String::as_str),
+                Some("ask" | "delegate")
+            ),
+            "use --background with ask or delegate"
+        );
+        ensure!(
+            !args.ui && !args.continue_session && args.resume.is_none() && args.attach.is_empty(),
+            "background jobs require a fresh text task"
+        );
+    }
     if args.continue_session {
         args.resume = Some("last".into());
     }
@@ -88,7 +101,7 @@ async fn start(mut args: Args) -> Result<u8> {
             let result = tokio::select! {
                 biased;
                 _ = tokio::signal::ctrl_c() => return Ok(130),
-                result = delegate::command(&cfg, &words, &notify) => result?,
+                result = delegate::command(&cfg, &words, &notify, args.witnesses) => result?,
             };
             println!("{}", safe(&result.text));
             return Ok(u8::from(result.launch_failed));
@@ -214,6 +227,12 @@ async fn start(mut args: Args) -> Result<u8> {
                 !text.trim().is_empty() || !args.attach.is_empty(),
                 "no prompt"
             );
+            if args.background {
+                let source = control::initial(&cfg, args.harness.as_deref())?;
+                let result = delegate::background(&cfg, source, text, args.witnesses)?;
+                println!("{}", safe(&result.text));
+                return Ok(u8::from(result.launch_failed));
+            }
             let media = args
                 .attach
                 .iter()

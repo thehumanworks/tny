@@ -12,7 +12,7 @@ GROUPS = {
     "harness": AGENTS,
     "goals": "add every list show cancel resume serve run api memory keep forget eval",
     "mcp": "install",
-    "jobs": "list show retry diff apply revert remove",
+    "jobs": "list show retry proof diff apply revert remove",
     "sessions": "remove",
     "rex": "install",
 }
@@ -24,6 +24,8 @@ def cases(paths):
         yield ["--cwd", "jobs", *path, "-h"]
     yield ["--help", "login"]
     yield ["ask", "jobs", "show", "--help"]
+    yield ["ask", "--background", "--witness", "jobs", "--witness", "false", "--help"]
+    yield ["delegate", "worker", "--background", "--witness", "ask", "-h"]
     yield ["goals", "--model", "show", "every", "60", "work", "--help"]
     yield ["jobs", "--provider", "openai", "apply", "ID", "--help"]
     yield ["agent", "--project", "define", "reviewer", "--help"]

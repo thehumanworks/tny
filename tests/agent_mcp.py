@@ -77,7 +77,9 @@ def check_tools(listing):
     schema = tools["tny_ask"]["inputSchema"]
     assert schema["required"] == ["prompt"]
     props = schema["properties"]
-    assert {"prompt", "background", "agent", "session_id"} <= set(props)
+    assert {"prompt", "background", "agent", "session_id", "witnesses"} <= set(props)
+    assert "background=true" in props["witnesses"]["description"]
+    assert props["witnesses"]["default"] == []
     assert props["background"]["default"] is False
     prompt = props["prompt"]["description"]
     assert "nonblank" in prompt and "at most 4 MiB in UTF-8 bytes" in prompt
@@ -1616,7 +1618,7 @@ def test_option_schema():
             listing = client.reply(client.send("tools/list"))
     schema = check_tools(listing)["tny_ask"]["inputSchema"]
     props = schema["properties"]
-    known = {"prompt", "background", "agent", "session_id"}
+    known = {"prompt", "background", "agent", "session_id", "witnesses"}
     assert set(props) == known | OPTIONS, set(props) ^ (known | OPTIONS)
     # Flat, so that a model has only names and plain values to get right.
     assert schema["required"] == ["prompt"] and schema["additionalProperties"] is False
@@ -1783,6 +1785,7 @@ def test_options_only_tighten():
         ((), {"max_steps": -1}, ["max_steps", "whole numbers from 1"]),
         ((), {"max_steps": "2"}, ["max_steps", "whole numbers from 1"]),
         ((), {"context_window": 1.5}, ["context_window", "whole numbers from 1"]),
+        ((), {"witnesses": [" "]}, ["witnesses", "background"]),
     ]
     with workspace() as (provider, project, env):
         first = json.loads(cli(project, env, "ask", "--json", "do 0").stdout)

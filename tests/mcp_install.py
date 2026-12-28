@@ -939,6 +939,8 @@ def test_arguments():
             ["--ui"],
             ["--attach", "file.png"],
             ["--dry-run"],
+            ["--background"],
+            ["--background", "--witness", "true"],
             ["--help"],
             ["extra"],
             ["--base-url", "example.com/v1"],

@@ -67,7 +67,7 @@ fn check(served: &[&str]) -> Result<()> {
     })?;
     super::check(&args)?;
     ensure!(
-        !(args.http || args.ui || args.dry_run || args.continue_session),
+        !(args.http || args.ui || args.dry_run || args.continue_session || args.background),
         "use options that work over stdio"
     );
     args.check()

@@ -19,6 +19,9 @@ tny goals cancel ID
 tny goals resume ID 'I checked the interrupted run. The branch already exists. Continue there.'
 ```
 
+Use `tny goals show ID` or `/goals show ID` in the TUI to read the full
+objective. Lists and notifications shorten it to 70 columns.
+
 In a saved chat with auto permissions, you can also say “Keep checking the
 release checklist every hour and report new blockers.” Tiny is instructed
 to check for existing goals and queue work that needs background execution,
@@ -79,8 +82,10 @@ Each planner, worker and reviewer turn gets its own allowance.
    UTC and mark it overdue once that time passes. This is the earliest time a
    supervisor can start the next cycle, not a guaranteed start time.
    Missed intervals coalesce into one cycle. The previous result is available
-   to the next planner. A malformed
-   response, execution error, exhausted repairs or uncertain interruption
+   to the next planner. A follow-up idea stays with the cycle that proposed
+   it. If the next plan fails, the TUI shows any unseen completion separately
+   under “Previous cycle”.
+   A malformed response, execution error, exhausted repairs or uncertain interruption
    blocks the goal until someone provides guidance. Resume instructions
    accumulate in order through retries (16 KiB total). A successful routine
    starts its next scheduled cycle with fresh guidance.

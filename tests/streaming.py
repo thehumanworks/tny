@@ -168,7 +168,8 @@ def test_fullscreen():
         # The intro starts at the top and the input box follows it. Blank rows
         # stay below, where a shorter pane removes them before the transcript.
         view = position(t, 5, True)
-        assert view.splitlines()[1].startswith(" ▞▚  tny"), view
+        assert view.splitlines()[0].startswith("   ▄██▄    tny"), view
+        assert "openai  ·  API key" in view and "  ·  auto" in view
         t.tmux("set-option", "-w", "alternate-screen", "off")
         t.send("draft")
         t.tmux("send-keys", "C-f")
@@ -196,8 +197,8 @@ def test_fullscreen():
         for rows in [9, 24, 9, 22]:
             t.size(120, rows)
             view = position(t, 5, True)
-            assert view.splitlines()[1].startswith(" ▞▚  tny"), view
-            assert history(t).count("▞▚  tny") == 1, history(t)
+            assert view.splitlines()[0].startswith("   ▄██▄    tny"), view
+            assert history(t).count("▄██▄    tny") == 1, history(t)
         # A pane can show the previous frame after a resize. Move the caret
         # to a different column to confirm a fresh redraw without editing.
         # Repeated width changes must leave only one copy in the entire grid.
@@ -212,7 +213,10 @@ def test_fullscreen():
                 view,
                 entire,
             )
-            assert entire.count("▞▚  tny") == 1, entire
+            assert entire.count("▄██▄    tny") == 1, entire
+            assert "…" not in next(
+                row for row in view.splitlines() if " @ files" in row
+            )
             assert entire.count("╭─") == entire.count(" @ files") == 1, entire
     print(
         "ok  primary-screen fullscreen keeps the intro and input box visible, toggles and keeps tmux keys and drafts"
@@ -745,7 +749,7 @@ def test_card_order():
         reply.data.put(None)
         t.expect("result-039")
         text = history(t)
-        markers = ["Before choice", "● Select", "Following text continues.", "> Yes"]
+        markers = ["Before choice", "● Select", "Following text continues.", "▞▚ Yes"]
         assert all(text.count(s) == 1 for s in markers), text
         offsets = [text.index(s) for s in markers]
         assert offsets == sorted(offsets), text
@@ -903,6 +907,29 @@ def test_attach():
             t.expect("◈ outside.png")
 
 
+def test_comparison():
+    reply = Stream()
+    with service(reply) as (root, env), terminal(BIN, root, env, cols=84, rows=21) as t:
+        t.send("compare times\r")
+        card = {
+            "id": "ci",
+            "title": "Build time · seconds",
+            "bars": [["Mac", 12.25], ["Linux", 7.125]],
+            "choices": [["Mac", "Keep Mac"], ["Linux", "Use Linux"]],
+        }
+        reply.data.put("~~~tny-ui\n" + json.dumps(card) + "\n~~~\n")
+        reply.data.put(None)
+        t.expect("ctrl-g card")
+        t.tmux("send-keys", "C-g", "Space", "Down")
+        t.expect_all("12.25 → 7.125", "Enter → Use Linux", "> Keep Mac")
+        t.size(36, 14)
+        t.expect_all("12.25 → 7.125", "Enter → Use Linux", "> Keep Mac")
+        t.send("\r")
+        t.expect_all("> Use Linux", "ctrl-g card")
+        assert len(reply.requests) == 1
+    print("ok  fractional comparison survives resize and Enter only stages the reply")
+
+
 def test_card_keys():
     reply = Stream()
     with service(reply) as (root, env), terminal(BIN, root, env, cols=35, rows=16) as t:
@@ -940,6 +967,7 @@ if __name__ == "__main__":
     test_card_order()
     test_live_invalidation()
     test_live_slider()
+    test_comparison()
     test_card_keys()
     test_attach()
     test_paragraph()

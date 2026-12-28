@@ -11,17 +11,11 @@ use unicode_segmentation::UnicodeSegmentation;
 pub const COMMANDS: &[(&str, &str)] = &[
     ("/model", "choose a model"),
     ("/effort", "choose reasoning effort"),
-    (
-        "/agent",
-        "show · save/define NAME [--project] · sync · extend · list · load · reset",
-    ),
-    ("/agents", "switch between running agents"),
-    ("/spawn", "work on another task in parallel"),
-    ("/goal", "queue an outcome for Tiny"),
-    (
-        "/goals",
-        "list goals · start, stop, every, show, cancel, resume, memory, eval",
-    ),
+    ("/agent", "manage saved agents"),
+    ("/agents", "switch running agents"),
+    ("/spawn", "start a parallel task"),
+    ("/goal", "queue a goal"),
+    ("/goals", "manage persistent goals"),
     ("/queue", "send a message after the current turn"),
     ("/new", "start a clean conversation"),
     ("/resume", "continue a saved chat"),
@@ -93,8 +87,17 @@ struct HistoryCursor {
     literal: bool,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum Destination {
+    #[default]
+    Here,
+    Next,
+    Parallel,
+}
+
 #[derive(Default)]
 pub struct Editor {
+    pub(super) destination: Destination,
     pub text: String,
     pub at: usize,
     pub literal: bool,
@@ -110,7 +113,18 @@ pub struct Editor {
 }
 
 impl Editor {
+    pub(super) fn plain_message(&self) -> bool {
+        let text = self.text.trim_start();
+        !text.is_empty()
+            && !text.starts_with(['/', '!'])
+            && !self.literal
+            && self.form.is_none()
+            && self.review.is_none()
+            && self.card_reply.is_none()
+    }
+
     pub fn set(&mut self, text: impl Into<String>) {
+        self.destination = Destination::Here;
         self.pasted_goal = None;
         self.browsing = None;
         self.review = None;
@@ -178,6 +192,7 @@ impl Editor {
     }
 
     pub fn reply(&mut self, value: &str) {
+        self.destination = Destination::Here;
         let mut mark = self.card_reply.clone().unwrap_or_else(|| CardReply {
             span: self.at..self.at,
             literal: self.literal,
@@ -331,6 +346,7 @@ impl Editor {
                 }
             }
             Key::Escape => {
+                self.destination = Destination::Here;
                 self.hidden = true;
                 self.menu = Menu::default();
                 return false;

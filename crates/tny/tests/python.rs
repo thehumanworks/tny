@@ -14,6 +14,7 @@ fn python() {
         "programmable.py",
         "goals.py",
         "delegation.py",
+        "witness.py",
         "agent_mcp.py",
     ] {
         let (program, argument) = if script.ends_with(".mjs") {
