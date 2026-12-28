@@ -1,5 +1,5 @@
 use crate::{agent::Notify, config::Config, definitions, delegate, goals};
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -113,20 +113,22 @@ pub fn open_with(cfg: &Config, resume: Option<&str>, file: Option<&Path>) -> Res
     };
     let mut session = if let Some(name) = resume {
         ensure!(!cfg.ephemeral, "cannot resume in ephemeral mode");
-        let id = if name == "last" {
-            // Any session that cannot be read could be the last one.
+        // A session that cannot be read could be the last one. It does not
+        // matter to one that is named.
+        let list = if name == "last" {
             sessions(cfg)?
-                .into_iter()
-                .find(|s| s.goal.is_none())
-                .context("no saved foreground session in this workspace")?
-                .id
         } else {
-            let (list, error, _) = journal::readable(&cfg.root, &cfg.workspace().key())?;
-            if !list.iter().any(|s| s.id == name) {
-                return Err(error.unwrap_or_else(|| anyhow!("unknown session for this workspace")));
-            }
-            name.to_owned()
+            journal::readable(&cfg.root, &cfg.workspace().key())?.0
         };
+        let id = list
+            .into_iter()
+            .find(|s| (name == "last" && s.goal.is_none()) || name == s.id)
+            .context(if name == "last" {
+                "no saved foreground session in this workspace"
+            } else {
+                "unknown session for this workspace"
+            })?
+            .id;
         Session::resume(&cfg.root, &cfg.workspace().key(), &id)?
     } else {
         let id = journal::id()?;

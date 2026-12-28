@@ -2,6 +2,7 @@ use crate::{
     agent::{self, Notice, Notify, Prompt},
     config::Config,
     control, definitions, host,
+    mcp::Item,
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -11,7 +12,7 @@ use std::{
     os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::Path,
     sync::Arc,
-    time::{Duration, SystemTime},
+    time::{Duration, UNIX_EPOCH},
 };
 use tny_kernel::{
     controller,
@@ -213,7 +214,10 @@ fn wait_lock(dir: &Path, check: impl Fn() -> Result<()>) -> Result<fs::File> {
 impl Job {
     fn read(dir: &Path) -> Result<Self> {
         let bytes = store::read(&dir.join("job.json"))?.context("unknown job")?;
-        Ok(serde_json::from_str(&bytes)?)
+        let mut job: Self = serde_json::from_str(&bytes)?;
+        // A copied folder still holds the ID of the original.
+        job.id = dir.file_name().unwrap().to_string_lossy().into_owned();
+        Ok(job)
     }
 
     fn save(&self, dir: &Path) -> Result<()> {
@@ -275,20 +279,19 @@ impl Job {
 /// The other jobs whose edits stopped partway.
 fn partway(root: &Path, id: &str) -> Result<Vec<String>> {
     let mut found = Vec::new();
-    for entry in fs::read_dir(root)? {
-        let dir = entry?.path();
-        if dir.ends_with(id) {
+    for other in ids(root)? {
+        if other == id {
             continue;
         }
+        let dir = root.join(&other);
         let record = dir.join("job.json");
         match fs::metadata(&record) {
             // Not a job, or one that is still being created or deleted.
             Err(e) if patch::missing(&e) => continue,
             meta => meta.with_context(|| format!("read {}", record.display()))?,
         };
-        let job = Job::read(&dir)?;
-        if job.state.partial() {
-            found.push(job.id);
+        if Job::read(&dir)?.state.partial() {
+            found.push(other);
         }
     }
     Ok(found)
@@ -390,50 +393,46 @@ fn remove(cfg: &Config, root: &Path, dir: &Path) -> Result<()> {
         })
 }
 
-/// A saved job as a list shows it.
-pub struct Listed {
-    pub id: String,
-    pub title: String,
-    pub state: String,
-    pub updated: SystemTime,
+/// The names in the jobs folder that commands accept as an ID. Not all of them
+/// need to be jobs.
+fn ids(root: &Path) -> Result<Vec<String>> {
+    let mut ids = Vec::new();
+    if root.try_exists()? {
+        for entry in fs::read_dir(root)? {
+            let name = entry?.file_name().into_string();
+            ids.extend(name.ok().filter(|id| store::name(id).is_ok()));
+        }
+    }
+    Ok(ids)
 }
 
 /// The jobs of this workspace as saved. Unlike `jobs list` this takes no lock
 /// and writes nothing, so a job whose worker died can still show as running.
-pub fn list(cfg: &Config) -> Result<Vec<Listed>> {
+pub fn list(cfg: &Config) -> Result<Vec<Item>> {
     let root = control::workspace_dir(cfg).join("jobs");
     let mut list = Vec::new();
-    if !root.try_exists()? {
-        return Ok(list);
-    }
-    for entry in fs::read_dir(root)? {
-        let entry = entry?;
-        let dir = entry.path();
+    for id in ids(&root)? {
+        let dir = root.join(&id);
         let record = dir.join("job.json");
-        // Skip what is not a job, or one that is being created or removed.
-        let Ok(meta) = fs::metadata(&record) else {
-            continue;
+        let found = match fs::metadata(&record) {
+            // Not a job, or one that is still being created or deleted.
+            Err(e) if patch::missing(&e) => continue,
+            found => found.or_else(|_| fs::symlink_metadata(&dir)),
         };
-        if !meta.is_file() {
-            continue;
-        }
-        let (id, title, state) = match Job::read(&dir) {
-            Ok(job) => {
-                let state = json!(job.state).as_str().unwrap_or_default().to_owned();
-                (job.id, journal::title(&job.task), state)
-            }
-            // Removed since the look above.
-            Err(_) if !record.is_file() => continue,
-            Err(_) => {
-                let id = entry.file_name().to_string_lossy().into_owned();
-                (id, String::new(), "unreadable".into())
-            }
+        let Ok(meta) = found else { continue };
+        let (title, state) = match meta.is_file().then(|| Job::read(&dir)) {
+            Some(Ok(job)) => (journal::title(&job.task), json!(job.state)),
+            // Deleted since the look above.
+            Some(Err(_)) if !record.is_file() => continue,
+            _ => (String::new(), json!("unreadable")),
         };
-        list.push(Listed {
+        let updated = meta.modified()?.duration_since(UNIX_EPOCH);
+        list.push(Item {
+            kind: "job",
             id,
             title,
-            state,
-            updated: meta.modified()?,
+            state: state.as_str().unwrap_or_default().into(),
+            updated: updated.unwrap_or_default().as_micros() as u64,
         });
     }
     Ok(list)
@@ -444,19 +443,17 @@ pub fn jobs(cfg: &Config, args: &[&str]) -> Result<Output> {
     let root = control::workspace_dir(cfg).join("jobs");
     if matches!(args, [] | ["list"]) {
         let mut list = Vec::new();
-        if root.try_exists()? {
-            for entry in fs::read_dir(root)? {
-                let dir = entry?.path();
-                let record = dir.join("job.json");
-                // Skip what is not a job, one that another process is still
-                // creating, and one that it removes just now.
-                if !record.is_file() {
-                    continue;
-                }
-                match Job::inspect(&dir) {
-                    Err(_) if !record.is_file() => {}
-                    job => list.push(job?.status()),
-                }
+        for id in ids(&root)? {
+            let dir = root.join(id);
+            let record = dir.join("job.json");
+            // Skip what is not a job, one that another process is still
+            // creating, and one that it removes just now.
+            if !record.is_file() {
+                continue;
+            }
+            match Job::inspect(&dir) {
+                Err(_) if !record.is_file() => {}
+                job => list.push(job?.status()),
             }
         }
         return Ok(Output::success(serde_json::to_string(&list)?));

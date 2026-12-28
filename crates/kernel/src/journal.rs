@@ -198,86 +198,61 @@ pub fn title(text: &str) -> String {
     text.lines().next().unwrap_or("").chars().take(80).collect()
 }
 
-/// The metadata of a session folder. The outer error is a file that cannot be
-/// read, the inner one a file that does not hold metadata.
-fn metadata(dir: &Path) -> Result<Option<serde_json::Result<Info>>> {
-    // Finder and other tools can leave plain files such as .DS_Store here.
-    if !dir.is_dir() {
-        return Ok(None);
-    }
-    Ok(store::read(&dir.join("session.json"))?.map(|s| serde_json::from_str(&s)))
-}
-
-fn belongs(info: &Info, dir: &Path, workspace: &str) -> bool {
-    info.workspace == workspace && dir.ends_with(&info.id) && store::name(&info.id).is_ok()
-}
-
+/// A session of this workspace. Fails if its file cannot be read or holds
+/// something else than metadata, whichever workspace that belongs to.
 fn saved(dir: &Path, workspace: &str) -> Result<Option<Info>> {
-    let info = metadata(dir)?.and_then(Result::ok);
-    Ok(info.filter(|info| belongs(info, dir, workspace)))
+    // Finder and other tools can leave plain files such as .DS_Store here.
+    if dir.is_dir()
+        && let Some(s) = store::read(&dir.join("session.json"))?
+        && let info = serde_json::from_str::<Info>(&s)?
+        && info.workspace == workspace
+        && dir.ends_with(&info.id)
+        && store::name(&info.id).is_ok()
+    {
+        return Ok(Some(info));
+    }
+    Ok(None)
 }
 
 pub fn list(root: &Path, workspace: &str) -> Result<Vec<Info>> {
-    let (items, error, _) = readable(root, workspace)?;
+    let (items, errors) = readable(root, workspace)?;
+    // A file that holds something else is skipped.
+    let error = errors.into_iter().find(|e| !e.is::<serde_json::Error>());
     error.map_or(Ok(items), Err)
 }
 
-/// The sessions that can be read, newest first, with the error of one that
-/// could not be read, and whether one holds something else than metadata.
-pub fn readable(root: &Path, workspace: &str) -> Result<(Vec<Info>, Option<anyhow::Error>, bool)> {
-    let mut items = Vec::new();
-    let (mut error, mut damaged) = (None, false);
+/// The sessions that can be read, newest first, and why others could not be.
+pub fn readable(root: &Path, workspace: &str) -> Result<(Vec<Info>, Vec<anyhow::Error>)> {
+    let (mut items, mut errors) = (Vec::new(), Vec::new());
     let path = root.join("runs");
     if path.exists() {
         for entry in fs::read_dir(path)? {
             let path = entry?.path();
-            match metadata(&path) {
+            match saved(&path, workspace) {
                 // A session without a message has nothing to resume. `remove`
                 // deletes the journal first.
-                Ok(Some(Ok(info))) => {
-                    if belongs(&info, &path, workspace)
-                        && info.updated > 0
-                        && path.join("events.jsonl").is_file()
-                    {
-                        items.push(info);
-                    }
+                Ok(Some(info)) if info.updated > 0 && path.join("events.jsonl").is_file() => {
+                    items.push(info);
                 }
-                Ok(Some(Err(_))) => damaged = true,
-                Ok(None) => {}
-                Err(e) => error = Some(e),
+                Ok(_) => {}
+                Err(e) => errors.push(e),
             }
         }
     }
     items.sort_by_key(|s| std::cmp::Reverse(s.updated));
-    Ok((items, error, damaged))
+    Ok((items, errors))
 }
 
 /// Whether a session's journal ends inside a turn, which is then still running
 /// or was cut off. This takes no lock and changes nothing.
 pub fn unfinished(root: &Path, id: &str) -> std::io::Result<bool> {
-    let mut file = File::open(root.join("runs").join(id).join("events.jsonl"))?;
-    let length = file.metadata()?.len();
-    let mut tail = Vec::new();
-    // The end is usually enough. A longer line needs the whole journal.
-    for start in [length.saturating_sub(8192), 0] {
-        file.seek(std::io::SeekFrom::Start(start))?;
-        tail.clear();
-        file.read_to_end(&mut tail)?;
-        // A line that is still being written has no newline yet.
-        let Some(end) = tail.iter().rposition(|&b| b == b'\n') else {
-            continue;
-        };
-        let line = match tail[..end].iter().rposition(|&b| b == b'\n') {
-            Some(before) => &tail[before + 1..end],
-            None if start == 0 => &tail[..end],
-            None => continue,
-        };
-        return Ok(matches!(
-            serde_json::from_slice(line),
-            Ok(Record::Message { .. } | Record::Dispatch { .. } | Record::Interrupt { .. })
-        ));
-    }
-    Ok(false)
+    let journal = fs::read(root.join("runs").join(id).join("events.jsonl"))?;
+    // What follows the last newline is still being written.
+    let last = journal.rsplit(|&b| b == b'\n').nth(1).unwrap_or_default();
+    Ok(matches!(
+        serde_json::from_slice(last),
+        Ok(Record::Message { .. } | Record::Dispatch { .. } | Record::Interrupt { .. })
+    ))
 }
 
 pub fn transcript(root: &Path, id: &str) -> Result<String> {
@@ -360,7 +335,10 @@ fn unstarted(dir: &Path) -> Result<Option<Vec<PathBuf>>> {
 pub fn remove(root: &Path, workspace: &str, id: &str) -> Result<()> {
     let dir = root.join("runs").join(store::name(id).context(UNKNOWN)?);
     let path = dir.join("events.jsonl");
-    if saved(&dir, workspace)?.is_none() {
+    // A file that holds something else names no session.
+    let info =
+        saved(&dir, workspace).or_else(|e| e.downcast::<serde_json::Error>().map(|_| None))?;
+    if info.is_none() {
         // Look before locking, because this can be a session of another
         // workspace, and again after it, because this one can just be starting.
         // The journal goes last, so a new one never loses its metadata.

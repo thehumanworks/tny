@@ -1128,11 +1128,26 @@ def test_list_unreadable():
                     # This says what is wrong with it.
                     assert job(client, item["id"])["isError"]
 
+            # These cannot even be opened as a file.
+            for i, name in enumerate(("folder", "loop")):
+                record = saved.job(name, 100 + i) / "job.json"
+                record.unlink()
+                if name == "folder":
+                    record.mkdir()
+                else:
+                    record.symlink_to(record)
+                found[name] = "unreadable"
+                assert states(listing(client)["items"]) == found
+                reason = str(job(client, name)["content"])
+                assert "job.json" in reason, reason
+
             # Whose session this is cannot be known, so its ID stays out.
-            for name in ("lost-file", "lost-folder"):
+            for name in ("lost-text", "lost-file", "lost-folder"):
                 path = saved.session(name, 500) / "session.json"
                 path.unlink()
-                if name == "lost-file":
+                if name == "lost-text":
+                    path.write_text('{"id":"lost-text","work')
+                elif name == "lost-file":
                     path.write_bytes(b"\xff\xfe")
                 else:
                     path.mkdir()
@@ -1147,6 +1162,27 @@ def test_list_unreadable():
             assert not result.get("isError"), result
             result = job(client, saved.data["id"])
             assert result["structuredContent"]["state"] == "done", result
+            unknown = str(ask(client, prompt="go on", session_id="missing"))
+            assert "unknown session" in unknown and "lost-" not in unknown, unknown
+
+
+def test_list_copied_job():
+    """A job folder copied by hand is a job of its own, if its name can be an ID."""
+    with service(done) as (root, env):
+        saved = Saved(root, env, root / "project")
+        saved.clear()
+        saved.job("original", 100, state="failed")
+        for name in ("copied", "original copy"):
+            shutil.copytree(saved.jobs / "original", saved.jobs / name)
+        with server(root / "project", env) as process:
+            client = connect(process)
+            expected = {"original": "failed", "copied": "failed"}
+            assert states(listing(client)["items"]) == expected
+            jobs = json.loads(cli(root / "project", env, "jobs", "list").stdout)
+            assert len(jobs) == 2 and states(jobs) == expected
+            shutil.rmtree(saved.jobs / "original")
+            shown = job(client, "copied")["structuredContent"]
+            assert shown["id"] == "copied" and shown["state"] == "failed", shown
 
 
 def test_list_while_changing():
@@ -1390,6 +1426,7 @@ if __name__ == "__main__":
     test_list_pages()
     test_list_only_reads()
     test_list_unreadable()
+    test_list_copied_job()
     test_list_while_changing()
     test_list_matches_cli()
     test_background_and_http()

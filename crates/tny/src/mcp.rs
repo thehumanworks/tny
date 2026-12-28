@@ -26,13 +26,11 @@ use rmcp::{
         },
     },
 };
-use serde::{Deserialize, Deserializer, Serialize, de::IntoDeserializer};
-use serde_json::json;
-use std::{
-    io::ErrorKind,
-    sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+use serde::{
+    Deserialize, Deserializer, Serialize, Serializer, de::IntoDeserializer, ser::Error as _,
 };
+use serde_json::json;
+use std::{io::ErrorKind, sync::Arc, time::Duration};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tny_kernel::{controller, journal, store};
 use tokio::{net::TcpListener, sync::mpsc};
@@ -106,9 +104,9 @@ const PAGE: usize = 20;
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct List {
-    /// The next_offset of the page before. Leave out for the newest work.
+    /// The next_offset of the page before. Omit for the newest work.
     #[serde(default)]
-    offset: u64,
+    offset: usize,
 }
 
 #[derive(Serialize, schemars::JsonSchema)]
@@ -116,84 +114,72 @@ struct Page {
     /// Newest first.
     items: Vec<Item>,
     /// The offset of the next page, or null at the end.
-    next_offset: Option<u64>,
-    /// Says that saved session files could not be read.
+    next_offset: Option<usize>,
+    /// Present if saved session files could not be read.
     #[serde(skip_serializing_if = "Option::is_none")]
-    warning: Option<String>,
+    warning: Option<&'static str>,
 }
 
 #[derive(Serialize, schemars::JsonSchema)]
-struct Item {
+pub struct Item {
     /// session or job.
-    kind: &'static str,
+    pub kind: &'static str,
     /// For tny_ask as session_id, or for tny_job as id.
-    id: String,
-    /// The start of the first prompt.
-    title: String,
+    pub id: String,
+    /// The session's title or the start of the job's prompt.
+    pub title: String,
     /// A session is idle or unfinished. A job is queued, running, failed, done, applying, applied,
-    /// reverting or unreadable.
-    state: String,
+    /// reverting or unreadable. tny_job says why a job is unreadable.
+    pub state: String,
     /// UTC time of a session's last prompt or a job's last change.
-    updated: String,
+    #[serde(serialize_with = "utc")]
+    #[schemars(with = "String")]
+    pub updated: u64,
 }
 
-/// UTC in whole seconds. A time past the year 9999 is shown as its last second.
-fn utc(time: SystemTime) -> Result<String> {
-    let seconds = time
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let seconds = seconds.min(253_402_300_799) as i64;
-    Ok(OffsetDateTime::from_unix_timestamp(seconds)?.format(&Rfc3339)?)
+/// Microseconds as UTC in whole seconds, at most the last one of the year 9999.
+fn utc<S: Serializer>(micros: &u64, to: S) -> Result<S::Ok, S::Error> {
+    let seconds = (micros / 1_000_000).min(253_402_300_799);
+    let time = OffsetDateTime::UNIX_EPOCH + Duration::from_secs(seconds);
+    to.serialize_str(&time.format(&Rfc3339).map_err(S::Error::custom)?)
 }
 
 /// One page of the workspace's sessions and jobs. Reads only and takes no lock.
-fn list(cfg: &Config, offset: u64) -> Result<Page> {
-    let jobs = delegate::list(cfg)?;
-    let (sessions, error, damaged) = journal::readable(&cfg.root, &cfg.workspace().key())?;
-    let mut unread = error.is_some() || damaged;
-    let sessions = sessions.into_iter().map(|s| {
-        let listed = delegate::Listed {
-            id: s.id,
-            title: s.title,
-            state: String::new(),
-            updated: UNIX_EPOCH + Duration::from_micros(s.updated),
-        };
-        ("session", listed)
-    });
-    let mut all: Vec<_> = sessions
-        .chain(jobs.into_iter().map(|job| ("job", job)))
-        .collect();
-    all.sort_by(|(_, a), (_, b)| (b.updated, &b.id).cmp(&(a.updated, &a.id)));
-    let start = usize::try_from(offset).unwrap_or(usize::MAX);
-    let next_offset = (start.saturating_add(PAGE) < all.len()).then(|| offset + PAGE as u64);
+fn list(cfg: &Config, offset: usize) -> Result<Page> {
+    ensure!(!cfg.ephemeral, "listing disabled in ephemeral mode");
+    let mut all = delegate::list(cfg)?;
+    let (sessions, errors) = journal::readable(&cfg.root, &cfg.workspace().key())?;
+    let mut unread = !errors.is_empty();
+    all.extend(sessions.into_iter().map(|s| Item {
+        kind: "session",
+        id: s.id,
+        title: s.title,
+        state: String::new(),
+        updated: s.updated,
+    }));
+    all.sort_by(|a, b| (b.updated, &b.id).cmp(&(a.updated, &a.id)));
+    let next_offset = offset.checked_add(PAGE).filter(|&next| next < all.len());
     let mut items = Vec::new();
-    for (kind, mut listed) in all.into_iter().skip(start).take(PAGE) {
+    for mut item in all.into_iter().skip(offset).take(PAGE) {
         // Only the sessions on this page need their journal read.
-        if kind == "session" {
-            listed.state = match journal::unfinished(&cfg.root, &listed.id) {
-                Ok(true) => "unfinished".into(),
-                Ok(false) => "idle".into(),
+        if item.kind == "session" {
+            let state = match journal::unfinished(&cfg.root, &item.id) {
+                Ok(true) => "unfinished",
                 // Removed since it was found.
                 Err(e) if e.kind() == ErrorKind::NotFound => continue,
-                Err(_) => {
-                    unread = true;
-                    "idle".into()
+                state => {
+                    unread |= state.is_err();
+                    "idle"
                 }
             };
+            item.state = state.into();
         }
-        items.push(Item {
-            kind,
-            id: listed.id,
-            title: tny_ui::clean(&listed.title),
-            state: listed.state,
-            updated: utc(listed.updated)?,
-        });
+        item.title = tny_ui::clean(&item.title);
+        items.push(item);
     }
     // The session may be another workspace's, so this names no ID or path.
-    let warning = unread.then(|| {
-        "Some saved session files could not be read, so this list may be incomplete.".into()
-    });
+    let warning = unread
+        .then_some("Some saved session files could not be read. This list may be incomplete.");
     Ok(Page {
         items,
         next_offset,
@@ -221,16 +207,18 @@ impl Server {
         self.job(job).await.map_err(|e| format!("{e:#}"))
     }
 
-    /// Find earlier sessions and background jobs of the server workspace, newest first, 20 per page.
+    /// Find earlier sessions and background jobs of the server workspace, newest first, up to 20 per page.
     /// Pass a session's id to tny_ask as session_id to continue it, and a job's id to tny_job.
-    /// A session is idle when no turn is under way. It is unfinished when a turn is still running
-    /// or was cut off.
+    /// An unfinished session has a turn that is still running or was cut off. Others are idle.
+    /// A running job may have lost its worker, which tny_job finds out.
+    /// If work starts, changes or is removed between two pages, items can repeat or be missed.
     #[tool(annotations(read_only_hint = true))]
     async fn tny_list(
         &self,
         Parameters(List { offset }): Parameters<List>,
     ) -> Result<Json<Page>, String> {
-        self.list(offset).await.map_err(|e| format!("{e:#}"))
+        tokio::task::block_in_place(|| list(&self.cfg, offset).map(Json))
+            .map_err(|e| format!("{e:#}"))
     }
 }
 
@@ -253,12 +241,6 @@ fn running(command: &str) -> String {
 }
 
 impl Server {
-    async fn list(&self, offset: u64) -> Result<Json<Page>> {
-        ensure!(!self.cfg.ephemeral, "listing disabled in ephemeral mode");
-        let cfg = self.cfg.clone();
-        tokio::task::spawn_blocking(move || list(&cfg, offset).map(Json)).await?
-    }
-
     async fn job(&self, Job { id, action }: Job) -> Result<CallToolResult> {
         ensure!(
             !self.cfg.confirm || matches!(action, Action::Show | Action::Diff),
