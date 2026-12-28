@@ -214,6 +214,7 @@ pub fn peer(cfg: &Config, from: &str, op: &str, id: &str, text: &str) -> Result<
 
 pub struct ContextState {
     pub last: Option<u64>,
+    pub mcp: crate::mcp_client::Client,
 }
 impl ContextState {
     pub fn new(s: &Session, cfg: &Config) -> Self {
@@ -222,7 +223,10 @@ impl ContextState {
         } else {
             None
         };
-        Self { last }
+        Self {
+            last,
+            mcp: Default::default(),
+        }
     }
     fn estimate(&self, s: &Session, cfg: &Config) -> u64 {
         self.last.unwrap_or_else(|| {
@@ -392,6 +396,9 @@ impl ContextState {
         batch: usize,
         notify: &Notify,
     ) -> Output {
+        if cmd.split_whitespace().take(2).eq(["tny", "mcp"]) {
+            return self.mcp.terminal(cfg, cmd).await;
+        }
         match self.command(cfg, s, cmd.trim(), batch, notify).await {
             Ok(text) => Output {
                 text,
@@ -416,6 +423,7 @@ pub fn internal(cmd: &str) -> bool {
             it.next(),
             Some(
                 "agent"
+                    | "mcp"
                     | "harness"
                     | "context"
                     | "memory"

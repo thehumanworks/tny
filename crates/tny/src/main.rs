@@ -9,6 +9,7 @@ mod goals;
 mod help;
 mod host;
 mod mcp;
+mod mcp_client;
 use tny_ui::input;
 mod media;
 mod metrics;
@@ -46,6 +47,11 @@ fn main() -> std::process::ExitCode {
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn start(mut args: Args) -> Result<u8> {
+    let client = args.words.first().is_some_and(|s| s == "mcp") && args.words.len() > 1;
+    ensure!(
+        client || args.mcp == Default::default(),
+        "use client options with tny mcp add or login"
+    );
     ensure!(!args.http || args.words == ["mcp"], "use tny mcp --http");
     if args.background {
         ensure!(
@@ -81,6 +87,7 @@ async fn start(mut args: Args) -> Result<u8> {
     let cfg = Config::new(&args, home)?;
     cfg.workspace().validate()?;
     match args.words.first().map(String::as_str) {
+        Some("mcp") if client => return mcp_client::cli(&cfg, &args).await,
         Some("mcp") => mcp::serve(cfg, &args).await?,
         Some("__worker") => {
             ensure!(args.words.len() == 3, "expected job and attempt");

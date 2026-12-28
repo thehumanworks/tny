@@ -56,7 +56,8 @@ fn root() -> ClapCommand {
             page("ask", "Run one turn with a prompt from arguments or stdin", &[PROVIDER, WORKSPACE, TURN, SESSION, &["json", "ui", "background", "witnesses"]])
                 .arg(arg!([PROMPT] ... "Prompt text, read from stdin when omitted"))
                 .after_help("For native UI events, use tny ask --ui [--resume ID] < PROMPT_FILE\nFor repairs, use --background --witness 'CHECK' and inspect tny jobs show ID. At least one check must fail on the original tree. Each runs twice in fresh copies."),
-            page("mcp", "Serve Tiny to MCP clients over stdio or HTTP", &[PROVIDER, WORKSPACE, TURN, &["http", "host", "port", "agent", "ephemeral"]])
+            page("mcp", "Serve Tiny over stdio or HTTP, or manage external MCP servers", &[PROVIDER, WORKSPACE, TURN, &["http", "host", "port", "agent", "ephemeral"]])
+                .subcommands(mcp_actions())
                 .after_help("tny mcp --http listens at http://127.0.0.1:8080/mcp by default. Set TNY_MCP_TOKEN to require bearer authentication."),
             page("voice", "Start a voice conversation", &[PROVIDER, WORKSPACE, TURN, SESSION, &["pcm", "voice_model"]]),
             page("login", "Sign in to ChatGPT or reconnect an account", &[PROVIDER, &["new", "device", "no_browser"]])
@@ -86,6 +87,32 @@ fn root() -> ClapCommand {
                 .arg(arg!(<ID> "Job ID"))
                 .arg(arg!(<ATTEMPT> "Attempt number")),
         ])
+}
+
+fn mcp_actions() -> Vec<ClapCommand> {
+    let scope = &["project", "global", "scope"][..];
+    let output = &["json"][..];
+    let server = || arg!(<SERVER> "Configured server name");
+    let operation = |name, about| page(name, about, &[scope, output]).arg(server());
+    vec![
+        page("add", "Register a stdio command or Streamable HTTP endpoint", &[scope, &["url","transport","env","header","bearer","client_id","client_secret_env","scopes","callback_port"]])
+            .arg(arg!(<NAME> "Unique server name"))
+            .arg(arg!([COMMAND] ... "URL or -- COMMAND [ARGS...]"))
+            .after_help("tny mcp add local -- npx -y example-server\ntny mcp add docs --url https://example.com/mcp"),
+        page("list", "List server names, sources and trust without connecting", &[scope,output]),
+        operation("remove", "Remove one server and its local credentials"),
+        operation("trust", "Approve this exact project server definition"),
+        operation("untrust", "Revoke approval and local credentials"),
+        page("login", "Authorize an HTTP server in your browser", &[scope, &["no_browser","scopes","callback_port"]]).arg(server()),
+        operation("logout", "Forget the local OAuth credentials"),
+        operation("tools", "List tools and input schemas"),
+        operation("call", "Call one tool").arg(arg!(<TOOL>)).arg(arg!([JSON] "JSON object, or - for stdin")),
+        operation("resources", "List resources"),
+        operation("templates", "List resource templates"),
+        operation("read", "Read a resource").arg(arg!(<URI>)),
+        operation("prompts", "List prompts"),
+        operation("prompt", "Get a prompt without submitting it").arg(arg!(<PROMPT>)).arg(arg!([JSON] "JSON object, or - for stdin")),
+    ]
 }
 
 fn agents(name: &'static str) -> ClapCommand {

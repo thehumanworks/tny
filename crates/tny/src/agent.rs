@@ -142,6 +142,7 @@ pub async fn turn(
         _=stop=>Err(anyhow::anyhow!("interrupted")),
         r=runner.run(prompt)=>r,
     };
+    runner.context.mcp.close().await;
     if let Err(e) = runner.session.recover() {
         result = Err(e);
     }
@@ -287,8 +288,13 @@ impl Runner<'_> {
                 crate::goals::guide(cfg, self.session),
             ),
         };
+        let mcp = if matches!(prompt.surface, Surface::Native) {
+            String::new()
+        } else {
+            crate::mcp_client::guide(cfg)
+        };
         let policy = format!(
-            "{guide}{delegates}{goals}\nWorkspace: {place}\n{ui}\n{forms}\n{}",
+            "{guide}{delegates}{goals}{mcp}\nWorkspace: {place}\n{ui}\n{forms}\n{}",
             &instructions[..instructions.floor_char_boundary(32768)]
         );
         loop {

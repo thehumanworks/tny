@@ -176,6 +176,35 @@ impl Workspace {
         }
         Ok(text)
     }
+    /// Construct a local protocol peer. The transport owns its pipes and
+    /// process group. Only explicitly configured variables extend this list.
+    pub fn stdio_peer(&self, executable: &str) -> Result<Command> {
+        ensure!(
+            self.remote.is_none(),
+            "stdio peers require a local workspace"
+        );
+        let mut cmd = Command::new(executable);
+        cmd.current_dir(&self.cwd).env_clear().kill_on_drop(true);
+        for key in [
+            "HOME",
+            "PATH",
+            "LANG",
+            "LC_ALL",
+            "USER",
+            "LOGNAME",
+            "SHELL",
+            "TMPDIR",
+            "XDG_CONFIG_HOME",
+            "XDG_CACHE_HOME",
+            "XDG_DATA_HOME",
+        ] {
+            if let Some(value) = env::var_os(key) {
+                cmd.env(key, value);
+            }
+        }
+        Ok(cmd)
+    }
+
     pub fn command(&self, script: &str) -> Result<Command> {
         let mut command = if let Some(s) = &self.remote {
             let (host, port) = target(s)?;

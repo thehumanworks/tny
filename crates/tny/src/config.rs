@@ -19,6 +19,8 @@ use tny_kernel::store;
     about = "Tiny · a programmable terminal agent"
 )]
 pub struct Args {
+    #[command(flatten)]
+    pub mcp: crate::mcp_client::Options,
     /// openai, anthropic or a compatible provider
     #[arg(long)]
     pub provider: Option<String>,
@@ -43,10 +45,10 @@ pub struct Args {
     /// HTTP bind port (default 8080, 0 selects an available port)
     #[arg(long, requires = "http")]
     pub port: Option<u16>,
-    /// Save an agent in this project
+    /// Use this project's agent or MCP configuration
     #[arg(long, conflicts_with = "global")]
     pub project: bool,
-    /// Save an agent across projects (default)
+    /// Use the user-wide agent or MCP configuration
     #[arg(long)]
     pub global: bool,
     /// Start with a saved agent or a Lua file (e.g. reviewer or ./reviewer.lua)
