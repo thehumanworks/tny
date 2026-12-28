@@ -507,12 +507,28 @@ fn now() -> Result<u64> {
     Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
 }
 
+// Two atomic replacements can recycle the original inode within one clock
+// tick. Pin the snapshot while a supervisor, job or terminal caches its stamp.
+pub struct LedgerStamp {
+    _snapshot: File,
+    identity: (u64, u64, SystemTime),
+}
+
+impl PartialEq for LedgerStamp {
+    fn eq(&self, other: &Self) -> bool {
+        self.identity == other.identity
+    }
+}
+
 impl Ledger {
-    // Each edit atomically replaces the snapshot. Idle clients only need a stat.
-    pub fn stamp(&self) -> Option<(u64, SystemTime)> {
+    pub fn stamp(&self) -> Option<LedgerStamp> {
         use std::os::unix::fs::MetadataExt;
-        let meta = std::fs::metadata(self.0.join("ledger.json")).ok()?;
-        Some((meta.ino(), meta.modified().ok()?))
+        let file = File::open(self.0.join("ledger.json")).ok()?;
+        let meta = file.metadata().ok()?;
+        Some(LedgerStamp {
+            _snapshot: file,
+            identity: (meta.dev(), meta.ino(), meta.modified().ok()?),
+        })
     }
 
     /// One request per line. Keep parse and domain errors local to each request.
@@ -646,7 +662,7 @@ pub struct Supervisor {
 }
 
 struct Idle {
-    stamp: Option<(u64, SystemTime)>,
+    stamp: Option<LedgerStamp>,
     wake: Option<u64>,
 }
 
@@ -654,7 +670,7 @@ pub struct Job<'a> {
     owner: &'a mut Supervisor,
     goal: Goal,
     memories: Vec<Note>,
-    checked: Option<(u64, SystemTime)>,
+    checked: Option<LedgerStamp>,
 }
 
 impl Supervisor {
