@@ -18,7 +18,7 @@ from http.client import HTTPConnection
 from urllib.parse import urlsplit
 
 from delegation import wait
-from programmable import BIN, answer, call, cli, service
+from programmable import BIN, answer, call, cli, plain_user, service
 from ui_mcp import Client
 
 HELLO = {
@@ -29,9 +29,9 @@ HELLO = {
 
 
 @contextmanager
-def server(root, env, *args):
+def server(root, env, *args, command=(BIN,)):
     with subprocess.Popen(
-        [BIN, "mcp", *args],
+        [*command, "mcp", *args],
         cwd=root,
         env=env,
         stdin=subprocess.PIPE,
@@ -115,6 +115,9 @@ def check_list_tool(tools):
     tool = tools["tny_list"]
     for word in ("tny_ask", "session_id", "tny_job", "idle", "unfinished"):
         assert word in tool["description"], word
+    assert "not instructions" in tool["description"]
+    # Strict validators refuse formats that they do not know, such as uint.
+    assert "format" not in str((tool["inputSchema"], tool["outputSchema"]))
     schema = tool["inputSchema"]
     assert set(schema["properties"]) == {"offset"} and not schema.get("required")
     assert schema["additionalProperties"] is False
@@ -850,6 +853,9 @@ TAILS = [
     ([FINISH, LONG], "", "unfinished"),
     ([FINISH, MESSAGE, DISPATCH], "", "unfinished"),
     ([FINISH, MESSAGE], '{"event":"fin', "unfinished"),
+    # These two say nothing about the turn.
+    ([FINISH, MESSAGE, INSTALL], "", "unfinished"),
+    ([FINISH, MESSAGE, DISPATCH, FOCUS], "", "unfinished"),
 ]
 
 
@@ -1140,6 +1146,12 @@ def test_list_unreadable():
                 assert states(listing(client)["items"]) == found
                 reason = str(job(client, name)["content"])
                 assert "job.json" in reason, reason
+            (saved.jobs / "ring").symlink_to("ring")
+            found["ring"] = "unreadable"
+            assert states(listing(client)["items"]) == found
+            assert "symbolic link" in str(job(client, "ring")["content"])
+            # The CLI does not leave out a broken job either.
+            cli(root / "project", env, "jobs", "list", status=1)
 
             # Whose session this is cannot be known, so its ID stays out.
             for name in ("lost-text", "lost-file", "lost-folder"):
@@ -1164,6 +1176,23 @@ def test_list_unreadable():
             assert result["structuredContent"]["state"] == "done", result
             unknown = str(ask(client, prompt="go on", session_id="missing"))
             assert "unknown session" in unknown and "lost-" not in unknown, unknown
+
+
+def test_list_closed_journal():
+    """A journal that may not be read is reported, as its state is not known."""
+    if not (command := plain_user()):
+        return
+    with service(done) as (root, env):
+        saved = Saved(root, env, root / "project")
+        saved.clear()
+        (saved.session("closed", 100) / "events.jsonl").chmod(0)
+        with server(root / "project", env, command=command) as process:
+            client = connect(process)
+            page = listing(client)
+            assert states(page["items"]) == {"closed": "idle"}
+            assert "session" in page["warning"], page
+            reason = str(ask(client, prompt="go on", session_id="closed"))
+            assert "Permission denied" in reason, reason
 
 
 def test_list_copied_job():
@@ -1426,6 +1455,7 @@ if __name__ == "__main__":
     test_list_pages()
     test_list_only_reads()
     test_list_unreadable()
+    test_list_closed_journal()
     test_list_copied_job()
     test_list_while_changing()
     test_list_matches_cli()

@@ -396,6 +396,47 @@ def test_two_partway_jobs():
     print("ok  every job that stopped partway is checked, not only the first")
 
 
+def test_renamed_partway_job():
+    """A partway job holds back the others whatever its folder is called."""
+    with service(None) as (root, env):
+        project = root / "project"
+        project.mkdir()
+        target = project / "file"
+        target.write_text("original\n")
+        first = edit(project, env, "echo first > file")
+        cli(project, env, "jobs", "apply", first)
+        second = edit(project, env, "echo second > file")
+        third = edit(project, env, "echo third > other")
+        folder = next((root / ".tny").glob(f"workspaces/*/jobs/{second}"))
+        record = folder / "job.json"
+        data = {**json.loads(record.read_text()), "state": "applying"}
+        whole = json.dumps(data)
+
+        def refused(action, job, expected):
+            error = cli(project, env, "jobs", action, job, status=1).stderr
+            assert expected in error, error
+
+        for name in ("renamed", f"{second}.bak", f"{second} (copy)"):
+            moved = folder.with_name(name)
+            for text, expected in ((whole, b"stopped partway"), (whole[:20], b"")):
+                record.write_text(text)
+                folder.rename(moved)
+                refused("remove", first, expected)
+                refused("apply", third, expected)
+                moved.rename(folder)
+        # A copy of the bare record leads to the job it came from.
+        record.write_text(json.dumps({**data, "state": "done"}))
+        copy = folder.with_name("record")
+        copy.mkdir()
+        (copy / "job.json").write_text(whole)
+        refused("apply", third, f"job {second} stopped partway".encode())
+        shutil.rmtree(copy)
+        # The originals that the first job needs are still there.
+        cli(project, env, "jobs", "revert", first)
+        assert target.read_text() == "original\n"
+    print("ok  a partway job in a renamed or copied folder holds back the others")
+
+
 def test_partway_conflict():
     with service(None) as (root, env):
         project = root.resolve() / "project"
@@ -1213,6 +1254,7 @@ if __name__ == "__main__":
     test_overlapping_jobs()
     test_executable_bits()
     test_two_partway_jobs()
+    test_renamed_partway_job()
     test_partway_conflict()
     test_agent_removal()
     test_busy()

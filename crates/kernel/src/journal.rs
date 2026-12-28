@@ -247,11 +247,14 @@ pub fn readable(root: &Path, workspace: &str) -> Result<(Vec<Info>, Vec<anyhow::
 /// or was cut off. This takes no lock and changes nothing.
 pub fn unfinished(root: &Path, id: &str) -> std::io::Result<bool> {
     let journal = fs::read(root.join("runs").join(id).join("events.jsonl"))?;
-    // What follows the last newline is still being written.
-    let last = journal.rsplit(|&b| b == b'\n').nth(1).unwrap_or_default();
+    // What follows the last newline is still being written. An installed
+    // controller or a changed focus says nothing about the turn.
+    let mut records = (journal.rsplit(|&b| b == b'\n').skip(1)).flat_map(serde_json::from_slice);
+    let last = records.find(|r| !matches!(r, Record::Install { .. } | Record::Focus { .. }));
+    use Record::{Dispatch, Interrupt, Message};
     Ok(matches!(
-        serde_json::from_slice(last),
-        Ok(Record::Message { .. } | Record::Dispatch { .. } | Record::Interrupt { .. })
+        last,
+        Some(Message { .. } | Dispatch { .. } | Interrupt { .. })
     ))
 }
 
@@ -706,6 +709,15 @@ mod tests {
             id: "a".into(),
             command: "pwd".into(),
         });
+        let interrupt = line(Record::Interrupt {
+            id: "a".into(),
+            reason: "interrupted".into(),
+        });
+        let install = line(Record::Install { source: "".into() });
+        let focus = line(Record::Focus {
+            keep: vec![],
+            note: String::new(),
+        });
         let torn = "{\"event\":\"fin";
         for (text, expected) in [
             (String::new(), false),
@@ -714,6 +726,10 @@ mod tests {
             (format!("{finish}{torn}"), false),
             (format!("{finish}{dispatch}"), true),
             (format!("{dispatch}{finish}"), false),
+            (format!("{finish}{interrupt}"), true),
+            (format!("{finish}{dispatch}{install}{focus}"), true),
+            (format!("{dispatch}{finish}{install}{focus}"), false),
+            (install.clone(), false),
             (long.clone(), true),
             (format!("{finish}{long}"), true),
             (format!("{finish}{long}{torn}"), true),

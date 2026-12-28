@@ -279,19 +279,23 @@ impl Job {
 /// The other jobs whose edits stopped partway.
 fn partway(root: &Path, id: &str) -> Result<Vec<String>> {
     let mut found = Vec::new();
-    for other in ids(root)? {
-        if other == id {
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let dir = entry.path();
+        if dir.ends_with(id) {
             continue;
         }
-        let dir = root.join(&other);
         let record = dir.join("job.json");
         match fs::metadata(&record) {
             // Not a job, or one that is still being created or deleted.
             Err(e) if patch::missing(&e) => continue,
             meta => meta.with_context(|| format!("read {}", record.display()))?,
         };
-        if Job::read(&dir)?.state.partial() {
-            found.push(other);
+        let job: Job = serde_json::from_str(&store::read(&record)?.context("unknown job")?)?;
+        // A folder that was copied or renamed holds the ID of the original.
+        // Either can be the one to settle.
+        if job.state.partial() {
+            found.extend([entry.file_name().to_string_lossy().into_owned(), job.id]);
         }
     }
     Ok(found)
@@ -462,6 +466,8 @@ pub fn jobs(cfg: &Config, args: &[&str]) -> Result<Output> {
         bail!("use jobs list, show, diff, retry, apply, revert or remove ID")
     };
     let dir = root.join(store::name(id)?);
+    dir.try_exists()
+        .with_context(|| format!("read {}", dir.display()))?;
     ensure!(dir.is_dir(), "unknown job");
     if *action == "show" {
         let job = Job::inspect(&dir)?;

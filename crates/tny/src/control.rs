@@ -118,6 +118,10 @@ pub fn open_with(cfg: &Config, resume: Option<&str>, file: Option<&Path>) -> Res
         let list = if name == "last" {
             sessions(cfg)?
         } else {
+            if let Ok(name) = store::name(name) {
+                // This says why the named one cannot be read.
+                store::read(&cfg.root.join("runs").join(name).join("session.json"))?;
+            }
             journal::readable(&cfg.root, &cfg.workspace().key())?.0
         };
         let id = list

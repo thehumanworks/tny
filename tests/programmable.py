@@ -449,6 +449,36 @@ def test_interrupted_session_removal():
     )
 
 
+def test_unreadable_session():
+    """A folder in place of the metadata fails to be read, for root as well."""
+    with service(lambda h: answer(h, "ok")) as (root, env):
+        good = ask(root, env, "good")["session_id"]
+        bad = ask(root, env, "bad")["session_id"]
+        info = root / ".tny/runs" / bad / "session.json"
+        info.unlink()
+        info.mkdir()
+
+        def refused(*args):
+            return cli(root, env, *args, status=1).stderr.decode()
+
+        # It could be the latest one, so nothing is left out or picked instead.
+        for args in (["sessions"], ["ask", "--continue", "more"], ["session", "last"]):
+            assert f"{bad}/session.json" in refused(*args), args
+        # Its own name leads to the reason, and any other name does not.
+        for args in (
+            ["session"],
+            ["agent", "show", "--resume"],
+            ["sessions", "remove"],
+        ):
+            error = refused(*args, bad)
+            assert f"{bad}/session.json" in error and "unknown" not in error, error
+            error = refused(*args, "missing")
+            assert "unknown session" in error and bad not in error, error
+        assert info.is_dir()
+        assert ask(root, env, "--resume", good, "more")["session_id"] == good
+    print("ok  a session that cannot be read is reported and hides no named one")
+
+
 def test_failed_session_removal():
     with service(lambda h: answer(h, "ok")) as (root, env):
         session = ask(root, env, "hello")["session_id"]
@@ -1295,6 +1325,7 @@ if __name__ == "__main__":
     test_continue()
     test_remove_session()
     test_interrupted_session_removal()
+    test_unreadable_session()
     test_failed_session_removal()
     test_controller_steps()
     test_definitions()
