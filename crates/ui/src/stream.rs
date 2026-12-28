@@ -114,12 +114,17 @@ fn block(line: &str, width: usize) -> (Prefix, &str) {
         );
     }
     let heading = start.trim_start_matches('#');
-    if (1..=6).contains(&(start.len() - heading.len())) && heading.starts_with(' ') {
+    let level = start.len() - heading.len();
+    if (1..=6).contains(&level) && heading.starts_with(' ') {
         return (
             Prefix {
-                first: " ".into(),
+                first: if level <= 2 {
+                    format!("{MINT}▎{CLEAR}")
+                } else {
+                    " ".into()
+                },
                 rest: " ".into(),
-                base: LILAC,
+                base: if level <= 2 { BOLD } else { SKY },
             },
             heading.trim(),
         );

@@ -1,7 +1,8 @@
 use super::{
-    App, Key, WorkerId,
+    App, Destination, Key, WorkerId,
     editor::{Editor, Kind},
     history::{Entry, History, Reader},
+    light_table::Table,
 };
 use crate::input::Pointer;
 use std::io::{self, Write};
@@ -86,6 +87,7 @@ pub struct Screen {
     column: usize,
     history: History,
     reader: Option<Reader>,
+    table: Option<Table>,
     mouse: Option<u16>,
     targets: Targets,
     pub fullscreen: bool,
@@ -195,7 +197,30 @@ impl Screen {
                     | Key::Ctrl('c')
             )
     }
+    pub(super) fn compare(&mut self, table: Table) {
+        let (width, height) = self.dims;
+        let visible = match self.buffer {
+            Buffer::Card { visible } => visible,
+            _ => height.saturating_sub(self.height),
+        };
+        self.reader = Some(self.history.reader(width, visible));
+        self.table = Some(table);
+    }
+
+    pub(super) fn compare_key(&mut self, key: &Key) -> bool {
+        let Some(table) = &mut self.table else {
+            return false;
+        };
+        if matches!(key, Key::Escape | Key::Ctrl('l' | 'c')) {
+            self.resume();
+        } else {
+            table.navigate(key);
+        }
+        true
+    }
+
     fn resume(&mut self) {
+        self.table = None;
         if let Some(reader) = self.reader.take() {
             match self.buffer {
                 Buffer::Overlay => {
@@ -399,7 +424,14 @@ impl Screen {
         let mut col = col;
         let reading = self.reader.is_some();
         if let Some(reader) = &mut self.reader {
-            rows = reader.rows(width, height);
+            if let Some(table) = &mut self.table {
+                rows = table.rows(width - 1, height);
+                if let Some(message) = reader.notice {
+                    rows[height - 1] = format!("{AMBER}{}", clip(message, width - 1));
+                }
+            } else {
+                rows = reader.rows(width, height);
+            }
             // Keep the hidden cursor at the top. On a height reduction tmux can
             // then discard the bottom of this temporary view without saving it.
             cursor = 0;
@@ -584,6 +616,37 @@ fn card_space(
     (room - info.len(), info)
 }
 
+// Keep shortcuts whole. In particular a clipped key can suggest a different
+// action. Alerts and free-form status messages still use ordinary clipping.
+fn shortcuts(text: &str, width: usize) -> String {
+    let mut row = String::new();
+    let mut left = width;
+    for action in text.split(" · ").map(str::trim) {
+        let gap = if row.is_empty() { 0 } else { 3 };
+        let needed = gap + action.width();
+        if needed > left {
+            if row.is_empty() {
+                return format!("{SOFT}{}", clip(action, width));
+            }
+            break;
+        }
+        if gap > 0 {
+            row.push_str(&format!("{FAINT} · "));
+        }
+        if row.is_empty() {
+            row.push_str(SKY);
+            row.push_str(action);
+        } else if let Some((key, label)) = action.split_once(' ') {
+            row.push_str(&format!("{INK}{key} {SOFT}{label}"));
+        } else {
+            row.push_str(SOFT);
+            row.push_str(action);
+        }
+        left -= needed;
+    }
+    row
+}
+
 fn menu(e: &Editor, width: usize, height: usize) -> (Vec<String>, String) {
     let m = &e.menu;
     let mut rows = Vec::new();
@@ -604,27 +667,93 @@ fn menu(e: &Editor, width: usize, height: usize) -> (Vec<String>, String) {
             footer = "no matches".into();
         } else {
             let start = m.index.saturating_sub(visible - 1);
-            for (i, (name, help)) in m.items.iter().enumerate().skip(start).take(visible) {
-                let label = if help.is_empty() {
-                    name.clone()
+            let page = &m.items[start..(start + visible).min(n)];
+            let available = width.saturating_sub(6);
+            let column = page.iter().map(|(name, _)| name.width()).max().unwrap_or(0);
+            let align = column + 10 <= available;
+            let span = page
+                .iter()
+                .map(|(name, help)| {
+                    let label = if align { column } else { name.width() };
+                    label + if help.is_empty() { 0 } else { 2 + help.width() }
+                })
+                .max()
+                .unwrap_or(0)
+                .min(available);
+            for (i, (name, help)) in page.iter().enumerate() {
+                let (bg, marker, color) = if start + i == m.index {
+                    (FOCUS, "›", MINT)
                 } else {
-                    format!("{name}  ·  {help}")
+                    ("", " ", INK)
                 };
-                let text = clip(&label, width.saturating_sub(5));
-                if i == m.index {
-                    rows.push(format!(" {FOCUS}{MINT} › {text} {CLEAR}"));
-                } else {
-                    rows.push(format!(" {SOFT}   {text}{CLEAR}"));
+                if m.kind != Kind::Command {
+                    let label = if help.is_empty() {
+                        name.clone()
+                    } else {
+                        format!("{name}  ·  {help}")
+                    };
+                    let text = clip(&label, width.saturating_sub(5));
+                    rows.push(format!(" {bg}{color} {marker} {text} {CLEAR}"));
+                    continue;
                 }
+                let name = pad(
+                    name,
+                    if align {
+                        column
+                    } else {
+                        name.width().min(span)
+                    },
+                );
+                let room = span - name.width();
+                let description = if room > 2 {
+                    format!("  {}", pad(help, room - 2))
+                } else {
+                    " ".repeat(room)
+                };
+                rows.push(format!(
+                    " {bg}{color} {marker} {BOLD}{name}{CLEAR}{bg}{SOFT}{description} {CLEAR}"
+                ));
             }
-            footer = format!(
-                "{}/{} · ↑↓  enter apply  ·  tab fill  ·  esc close",
-                m.index + 1,
-                n
-            );
+            let keys = match m.kind {
+                Kind::File | Kind::Skill if e.destination != Destination::Here => {
+                    "tab insert · enter insert"
+                }
+                Kind::File | Kind::Skill => "tab insert · enter send",
+                Kind::Command => "↑↓ choose · enter select · tab fill",
+                _ => "↑↓  enter apply · tab fill",
+            };
+            footer = format!("{}/{n} · {keys} · esc close", m.index + 1);
         }
     }
     (rows, footer)
+}
+
+fn destination(agent: &super::Worker, width: usize) -> (String, String) {
+    let active = agent.editor.destination;
+    let (label, context, verb) = match active {
+        Destination::Parallel => ("Parallel", "new agent · same workspace", "spawn"),
+        Destination::Next if agent.busy() => ("Next turn", "same conversation", "queue"),
+        _ => ("Send now", "same conversation", "send"),
+    };
+    let selected = format!("{FOCUS}{LILAC}{BOLD} › {} {CLEAR}", clip(label, width - 9));
+    let mut row = format!(" {LILAC}╭─ {selected}");
+    if width >= 48 && agent.can_spawn_draft() && agent.busy() {
+        let (next, parallel) = if active == Destination::Next {
+            (selected, format!("{SOFT}  Parallel"))
+        } else {
+            (format!("{SOFT}   Next turn "), selected)
+        };
+        row = format!(" {LILAC}╭─ {SOFT}Now   {next} {parallel}");
+    }
+    if cells(&row) + context.len() + 5 <= width {
+        row.push_str(&format!("   {SOFT}{context}"));
+    }
+    let hints = if active == Destination::Parallel && !agent.can_spawn_draft() {
+        "esc reset · attachments need this agent".into()
+    } else {
+        format!("enter {verb} · tab change · esc reset")
+    };
+    (format!("{row}{CLEAR}"), hints)
 }
 
 fn draft(e: &Editor, width: usize, parked: bool) -> (Vec<String>, usize, usize) {
@@ -707,6 +836,12 @@ impl App {
         self.screen.dims = size();
         self.screen.targets.copies.clear();
         if self.screen.reading() {
+            if self.screen.table.is_some() {
+                self.screen.reader.as_mut().unwrap().notice = self.work[self.active]
+                    .confirm
+                    .as_ref()
+                    .map(|_| "Approval waiting · esc to review");
+            }
             return self
                 .screen
                 .draw(Vec::new(), 0, 0, self.work[self.active].key, vec![]);
@@ -722,7 +857,13 @@ impl App {
         }
         let agent = &mut self.work[index];
         if let Some(form) = &mut agent.reviews.active {
-            let frame = form.render_copyable(w - 1, h - 1, &ui::Theme::default(), ui::Images::Text);
+            let preset = if self.screen.light {
+                "cobalt"
+            } else {
+                "spruce"
+            };
+            let theme = ui::Theme::preset(preset).expect("built-in review theme");
+            let frame = form.render_copyable(w - 1, h - 1, &theme, ui::Images::Text);
             let (x, y) = frame.cursor.unwrap_or_default();
             let mut rows = frame.ansi();
             self.screen.targets.copies = frame.copies;
@@ -787,37 +928,48 @@ impl App {
             && agent.draft.is_none()
             && e.form.is_none()
             && e.menu.kind == Kind::None;
-        let (draft, dy, dx) = draft(e, w, showing && self.screen.park_cursor());
+        let (mut draft, dy, dx) = draft(e, w, showing && self.screen.park_cursor());
+        if e.text.is_empty()
+            && !agent.busy()
+            && !interactive
+            && agent.session.is_none()
+            && agent.attached.is_none()
+            && agent.media.is_empty()
+            && agent.voice.is_none()
+            && agent.draft.is_none()
+            && e.form.is_none()
+            && agent.reviews.ready.is_empty()
+            && w >= 34
+            && h >= 8
+        {
+            draft[0].push_str(&format!("{SOFT} What would you like to change?{CLEAR}"));
+        }
         let budget = h.saturating_sub(rows.len() + draft.len() + options.len() + 2);
         if let Some((command, _)) = &agent.confirm
             && agent.draft.is_none()
         {
             rows.push(format!(
-                " {AMBER}{}{}",
-                clip(&format!("Allow?  {command}"), w - 2),
-                CLEAR
+                " {PANEL}{AMBER}{BOLD} Allow? {CLEAR} {INK}{}{CLEAR}",
+                clip(command, w - 11)
             ));
             footer = "y allow · n deny · ctrl-c stop".into();
         } else if card.focused() {
-            footer = if w >= 64 {
-                "↑↓ choose · ←→ adjust · space toggle · enter draft · esc close"
-            } else {
-                "↑↓ choose · ←→ · space · enter"
-            }
-            .into();
+            footer = card.focus_hint().into();
         } else if agent.busy() && e.menu.kind != Kind::Agent {
             if budget > 0 && agent.streaming.is_empty() {
                 let status = match agent.waiting_since {
                     Some(t) => format!("Waiting for model · {}s", t.elapsed().as_secs()),
                     None => agent.status.clone(),
                 };
-                rows.push(format!(" {SOFT}{}{CLEAR}", clip(&status, w - 2)));
+                rows.push(format!(" {MINT}◌  {SOFT}{}{CLEAR}", clip(&status, w - 5)));
             }
             if footer.is_empty() {
                 footer = if showing && w < 54 {
                     "tap · ctrl-g card · ctrl-c stop"
                 } else if showing {
                     "tap to draft · ctrl-g card · ctrl-c interrupt"
+                } else if agent.next_destination().is_some() {
+                    "tab route · enter send · ctrl-c clear"
                 } else if agent.account.is_some() {
                     "enter steer · ctrl-c interrupt · ctrl-t agents · /queue for later"
                 } else {
@@ -835,23 +987,34 @@ impl App {
             );
             rows.push(format!(" {LILAC}{}{CLEAR}", clip(&field, w - 2)));
         }
-        if h >= 7 && options.is_empty() && !agent.busy() && !card.focused() {
+        let routing = e.destination != Destination::Here
+            && e.menu.kind == Kind::None
+            && agent.confirm.is_none()
+            && !card.focused();
+        if routing {
+            let (row, hints) = destination(agent, w);
+            rows.push(row);
+            footer = hints;
+        } else if h >= 7 && options.is_empty() && !agent.busy() && !card.focused() {
             let badge = if agent.media.is_empty() {
                 String::new()
             } else {
                 format!("  ◈ {}", agent.media.len())
             };
-            let label = format!(
-                "{}  ·  {}{}",
-                cfg.model,
-                cfg.effort.as_deref().unwrap_or("default"),
-                badge
-            );
-            let text = clip(&label, w.saturating_sub(8));
-            // A full-width decorative rule wraps in the terminal before a
-            // resize notification. Keep the label, end the rule beside it.
-            let rule = "─".repeat(w.saturating_sub(text.width() + 6).min(3));
-            rows.push(format!(" {FAINT}╭─ {SOFT}{text} {FAINT}{rule}{CLEAR}"));
+            let mode = if cfg.confirm { "ask first" } else { "auto" };
+            let effort = cfg.effort.as_deref().unwrap_or("default");
+            let available = w - 6;
+            let mut details = format!("  ·  {mode}{badge}");
+            if cfg.model.width() + details.width() + effort.width() + 5 <= available {
+                details.insert_str(0, &format!("  ·  {effort}"));
+            } else if details.width() + 5 > available {
+                details = badge;
+            }
+            let model = clip(&cfg.model, available.saturating_sub(details.width()));
+            rows.push(format!(
+                " {MINT}╭─ {INK}{BOLD}{model}{CLEAR}{SOFT}{}{CLEAR}",
+                single(&details)
+            ));
         }
         let room = h.saturating_sub(rows.len() + draft.len() + options.len() + 1);
         let (height, info) = if showing {
@@ -902,6 +1065,9 @@ impl App {
                 footer = "ctrl-g form · enter send".into();
             } else if agent.attached.is_some() {
                 footer = "shell output attached · /clear discards it · @ files".into();
+                if agent.runs.repeated() {
+                    footer = "shell output attached · ctrl-l compare · /clear discards it".into();
+                }
             } else if agent.voice.is_some() {
                 footer = "◉ listening · ctrl-r stop · @ files".into();
             } else {
@@ -924,11 +1090,24 @@ impl App {
                 } else if !e.text.is_empty() && !live_mic {
                     // While editing, keep the hint short enough to avoid
                     // pushing the draft into scrollback on mobile resizes.
-                    if self.screen.fullscreen {
-                        "@ files · / commands · ctrl-f inline".into()
+                    let action = if agent.next_destination().is_some() {
+                        "tab route · enter send"
                     } else {
-                        "@ files · $ skills · / commands".into()
-                    }
+                        "/ commands"
+                    };
+                    let extra = if self.screen.fullscreen {
+                        "ctrl-f inline"
+                    } else {
+                        "$ skills"
+                    };
+                    format!("@ files · {action} · {extra}")
+                } else if agent.runs.repeated() && !live_mic {
+                    let mode = if self.screen.fullscreen {
+                        "inline"
+                    } else {
+                        "fullscreen"
+                    };
+                    format!("ctrl-l compare · @ files · / commands · ctrl-t agents · ctrl-f {mode}")
                 } else if self.screen.fullscreen {
                     format!(
                         "@ files · $ skills · / commands · ctrl-f inline · {hint} · pgup history · ctrl-t agents"
@@ -950,18 +1129,17 @@ impl App {
                     && e.menu.kind == Kind::None
             })
             .map(|label| format!("{label} · ctrl-c stops and clears"));
-        let style = if self.alert.is_some() || review.is_some() || waiting.is_some() {
-            AMBER
-        } else {
-            SOFT
-        };
-        let footer = self
+        let notice = self
             .alert
             .as_deref()
             .or(review)
             .or(waiting.as_deref())
-            .unwrap_or(&footer);
-        rows.push(format!(" {style}{}{CLEAR}", clip(footer, w - 2)));
+            .or(e.menu.error.as_deref());
+        let hint = match notice {
+            Some(message) => format!("{AMBER}{}", clip(message, w - 2)),
+            None => shortcuts(&footer, w - 2),
+        };
+        rows.push(format!(" {hint}{CLEAR}"));
         self.screen.draw(rows, cursor, dx, agent.key, hits)
     }
 }

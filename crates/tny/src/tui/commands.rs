@@ -1,5 +1,5 @@
 use super::{
-    App, Event, Key, Kind, Update, Worker,
+    App, Destination, Event, Key, Kind, Update, Worker,
     editor::{COMMANDS, efforts},
 };
 use crate::rex::State;
@@ -15,6 +15,17 @@ use std::{path::Path, time::Duration};
 use tny_kernel::journal;
 use tny_ui::*;
 use tokio::sync::oneshot;
+
+fn sent_prompt(text: &str) -> String {
+    let text = clean(text);
+    let (first, rest) = text.split_once('\n').unwrap_or((&text, ""));
+    let mut echo = format!("\n{MINT}▞{SKY}▚ {CLEAR}{BOLD}{first}{CLEAR}");
+    for line in rest.lines() {
+        echo.push_str("\n   ");
+        echo.push_str(line);
+    }
+    echo
+}
 
 impl App {
     fn touch_card(&mut self, event: input::Pointer, x: usize, y: usize) {
@@ -55,6 +66,19 @@ impl App {
             }
             Key::Alternate(active) => {
                 self.screen.alternate(active);
+                return Ok(());
+            }
+            _ if self.screen.compare_key(&key) => return Ok(()),
+            Key::Ctrl('l')
+                if !self.screen.reading()
+                    && self.current().confirm.is_none()
+                    && self.current().reviews.active.is_none() =>
+            {
+                if let Some(table) = self.current().runs.open() {
+                    self.screen.compare(table);
+                } else {
+                    self.alert = Some("Run the same command twice to compare its output".into());
+                }
                 return Ok(());
             }
             Key::Pointer(input::Pointer::Down, x, y) => {
@@ -246,6 +270,10 @@ impl App {
     }
 
     pub(super) async fn accept(&mut self, enter: bool) -> Result<()> {
+        if !enter && let Some(destination) = self.current().next_destination() {
+            self.editor().destination = destination;
+            return Ok(());
+        }
         let kind = self.editor().menu.kind;
         let choice = self.editor().menu.selected().map(String::from);
         if self.editor().menu.waiting
@@ -263,7 +291,7 @@ impl App {
                         value
                     };
                     self.editor().replace_token(&format!("{value} "));
-                    if !enter {
+                    if !enter || self.editor().destination != Destination::Here {
                         return Ok(());
                     }
                 }
@@ -316,7 +344,7 @@ impl App {
                 }
                 _ => {}
             }
-        } else if !enter {
+        } else if !enter || (kind != Kind::None && self.editor().destination != Destination::Here) {
             return Ok(());
         }
         let e = self.editor();
@@ -356,6 +384,16 @@ impl App {
             );
             return self.command(command, args.trim()).await;
         }
+        if self.editor().destination == Destination::Parallel {
+            ensure!(
+                self.editor().plain_message() && self.current().can_spawn_draft(),
+                "parallel needs plain text · esc reset"
+            );
+            self.spawn(&text)?;
+            self.editor().remember();
+            self.editor().reset();
+            return Ok(());
+        }
         self.editor().remember();
         if !literal && text.starts_with('/') {
             let (command, args) = text.split_once(char::is_whitespace).unwrap_or((&text, ""));
@@ -374,15 +412,34 @@ impl App {
             if text.is_empty() && self.current().media.is_empty() {
                 return Ok(());
             }
-            self.send(text, false)?;
+            let queue = self.editor().destination == Destination::Next;
+            self.send(text, queue)?;
         }
+        Ok(())
+    }
+
+    fn spawn(&mut self, text: &str) -> Result<()> {
+        let n = self.work.len();
+        let worker = Worker::new(self.cfg().clone(), None, n + 1);
+        let prompt = Prompt::new(&worker.cfg, text.into(), vec![]);
+        self.work.push(worker);
+        self.line(n, sent_prompt(text));
+        if let Err(error) = self.start_job(n, prompt) {
+            self.work.pop();
+            return Err(error);
+        }
+        self.screen.print(format!(
+            " {LILAC}◌ agent {}  {SOFT}{}  ·  ctrl-t",
+            n + 1,
+            single(text)
+        ));
         Ok(())
     }
 
     fn send(&mut self, mut text: String, queue: bool) -> Result<()> {
         let i = self.active;
         self.archive_card(i);
-        self.line(i, format!("\n{MINT}> {}{CLEAR}", clean(&text)));
+        self.line(i, sent_prompt(&text));
         let a = self.current();
         a.editor.reset();
         if let Some(output) = a.attached.take() {
@@ -415,7 +472,7 @@ impl App {
                 _=rx=>Err(anyhow::anyhow!("interrupted")),
                 output=workspace.run(&cmd,1<<20,Duration::from_secs(1800))=>output
             };
-            let _ = tx.send(Update::Worker(key, Event::Shell(result)));
+            let _ = tx.send(Update::Worker(key, Event::Shell(cmd, result)));
         });
         Ok(())
     }
@@ -551,6 +608,8 @@ impl App {
                     .print(" ! runs in your workspace and attaches output · /clear discards it");
                 self.screen
                     .print(" ctrl-f fullscreen · pgup/pgdn scroll · end or esc back to live");
+                self.screen
+                    .print(" ctrl-l light table · compare repeated commands · space flips runs");
                 self.screen.print(
                     " ctrl-t agents · ctrl-n/p switch · ctrl-g card · ctrl-v image · ctrl-r voice",
                 );
@@ -600,17 +659,7 @@ impl App {
                     .checked_sub(1)
                     .context("agent numbers start at 1")?,
             )?,
-            "/spawn" => {
-                let n = self.work.len();
-                self.work.push(Worker::new(self.cfg().clone(), None, n + 1));
-                self.line(n, format!(" {MINT}> {}", clean(args)));
-                self.start_job(n, Prompt::new(&self.work[n].cfg, args.into(), vec![]))?;
-                self.screen.print(format!(
-                    " {LILAC}◌ agent {}  {SOFT}{}  ·  ctrl-t",
-                    n + 1,
-                    single(args)
-                ));
-            }
+            "/spawn" => self.spawn(args)?,
             "/queue" => {
                 ensure!(
                     !args.is_empty() || !self.current().media.is_empty(),

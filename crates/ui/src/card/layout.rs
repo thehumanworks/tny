@@ -98,10 +98,14 @@ impl Layout {
 }
 
 pub(crate) fn bar(p: f64, width: usize) -> String {
+    colored_bar(p, width, MINT)
+}
+
+fn colored_bar(p: f64, width: usize, color: &str) -> String {
     let lit = (p.clamp(0., 1.) * width as f64).round() as usize;
     let lit = lit.max(usize::from(p > 0. && width > 0));
     format!(
-        "{MINT}{}{FAINT}{}{CLEAR}",
+        "{color}{}{FAINT}{}{CLEAR}",
         "━".repeat(lit),
         "─".repeat(width - lit)
     )
@@ -135,15 +139,15 @@ fn metrics(card: &Card, width: usize, line: &mut impl FnMut(String) -> usize) {
                 line(format!("{SOFT}{row}"));
             }
             for row in wrap(&group[0].1, width) {
-                line(format!("{INK}{BOLD}{row}"));
+                line(format!("{}{BOLD}{row}", card.accent.color()));
             }
             continue;
         }
         let divider = used + count - 1 <= width;
         let gap = if divider {
-            format!(" {FAINT}│ ")
+            format!("{CLEAR} {FAINT}│ ")
         } else {
-            "  ".into()
+            format!("{CLEAR}  ")
         };
         let mut spare = width - used - usize::from(divider) * (count - 1);
         let mut keys = Vec::new();
@@ -157,15 +161,35 @@ fn metrics(card: &Card, width: usize, line: &mut impl FnMut(String) -> usize) {
                 *need + extra
             };
             spare -= extra;
-            keys.push(format!("{SOFT}{}", pad(key, w)));
-            values.push(format!("{INK}{}", pad(value, w)));
+            keys.push(format!("{PANEL}{SOFT}{}", pad(key, w)));
+            values.push(format!(
+                "{PANEL}{}{BOLD}{}",
+                card.accent.color(),
+                pad(value, w)
+            ));
         }
         line(keys.join(&gap));
-        line(format!("{BOLD}{}", values.join(&gap)));
+        line(values.join(&gap));
     }
 }
 
-fn bars(card: &Card, width: usize, line: &mut impl FnMut(String) -> usize) {
+// Pair by exact label and order only. A mismatched measurement must never
+// look like evidence for a different action. Card validation enforces
+// unique choice labels.
+impl Card {
+    pub(super) fn comparison(&self) -> bool {
+        self.choices.len() >= 2
+            && self.checks.is_empty()
+            && self.slider.is_none()
+            && self
+                .bars
+                .iter()
+                .map(|(name, _)| name)
+                .eq(self.choices.iter().map(|c| &c.label))
+    }
+}
+
+fn bars(card: &Card, width: usize, mut line: impl FnMut(usize, String)) {
     let max = card
         .bars
         .iter()
@@ -184,13 +208,14 @@ fn bars(card: &Card, width: usize, line: &mut impl FnMut(String) -> usize) {
         .map(|(name, _)| single(name).width())
         .max()
         .unwrap_or(0);
+    let comparison = card.comparison();
     let stacked = label + digits + 2 + if signed { 7 } else { 3 } > width;
     let w = if stacked {
         width
     } else {
         width - label - digits - 2
     };
-    for (name, Measure(n)) in &card.bars {
+    for (i, (name, Measure(n))) in card.bars.iter().enumerate() {
         let p = if max == 0. { 0. } else { n.abs() / max };
         let chart = if signed {
             let half = (w - 1) / 2;
@@ -203,18 +228,22 @@ fn bars(card: &Card, width: usize, line: &mut impl FnMut(String) -> usize) {
                 "─".repeat(w - half - 1 - right)
             )
         } else {
-            bar(p, w)
+            colored_bar(p, w, card.accent.color())
         };
+        // Preserve the enclosing button's background through the value.
+        let chart = chart.strip_suffix(CLEAR).unwrap_or(&chart);
         if stacked {
             for row in wrap(&format!("{}  {n}", single(name)), width) {
-                line(format!("{INK}{row}"));
+                line(i, format!("{INK}{row}"));
             }
-            line(chart);
+            if !comparison || width >= 12 {
+                line(i, chart.into());
+            }
         } else {
-            line(format!(
-                "{SOFT}{} {chart} {INK}{n:>digits$}",
-                pad(name, label)
-            ));
+            line(
+                i,
+                format!("{} {chart} {INK}{BOLD}{n:>digits$}", pad(name, label)),
+            );
         }
     }
 }
@@ -228,9 +257,10 @@ fn content(c: &Card, inner: usize, line: &mut impl FnMut(String) -> usize) {
         let endpoints = w >= values.len().min(8) && values.len() > 1;
         let chart = crate::chart::Trend::new(&values, if endpoints { w } else { inner });
         let suffix = if endpoints { range.as_str() } else { "" };
-        line(format!("{LILAC}{}{SOFT}{suffix}", chart.upper));
+        let accent = c.accent.color();
+        line(format!("{accent}{}{SOFT}{suffix}", chart.upper));
         if let Some(lower) = chart.lower {
-            line(format!("{LILAC}{lower}"));
+            line(format!("{accent}{lower}"));
         }
         let crate::chart::Range { low, high } = chart.range;
         let unit = c
@@ -262,7 +292,11 @@ fn content(c: &Card, inner: usize, line: &mut impl FnMut(String) -> usize) {
             ));
         }
     }
-    bars(c, inner, line);
+    if !c.comparison() {
+        bars(c, inner, |_, row| {
+            line(format!("{SOFT}{row}"));
+        });
+    }
     if !c.table.is_empty() {
         let table = c
             .table
@@ -286,7 +320,11 @@ fn content(c: &Card, inner: usize, line: &mut impl FnMut(String) -> usize) {
         };
         for (i, part) in wrap(&single(label), inner - 3).iter().enumerate() {
             let prefix = if i == 0 { mark } else { "│" };
-            line(format!("{color} {prefix} {part}"));
+            let style = match state {
+                Stage::Done | Stage::Pending => SOFT,
+                Stage::Blocked | Stage::Active => BOLD,
+            };
+            line(format!("{color} {prefix} {style}{part}"));
         }
     }
     if !c.text.is_empty() {
@@ -300,14 +338,13 @@ fn content(c: &Card, inner: usize, line: &mut impl FnMut(String) -> usize) {
 enum Surface {
     Chat { copy: bool },
     Controls { copy: bool },
-    Panel,
+    Panel { copy: bool },
 }
 
 impl Surface {
     fn copy(self) -> bool {
         match self {
-            Self::Chat { copy } | Self::Controls { copy } => copy,
-            Self::Panel => true,
+            Self::Chat { copy } | Self::Controls { copy } | Self::Panel { copy } => copy,
         }
     }
 
@@ -334,9 +371,13 @@ fn card_text(c: &Card, values: &Values, surface: Surface) -> String {
         if let Some(Measure(percent)) = c.progress {
             lines.push(format!("{percent}%"));
         }
+    }
+    if !surface.controls_only() || c.comparison() {
         for (name, value) in &c.bars {
             lines.push(format!("{name}\t{}", value.0));
         }
+    }
+    if !surface.controls_only() {
         for row in &c.table {
             lines.push(
                 row.iter()
@@ -373,7 +414,7 @@ fn card_text(c: &Card, values: &Values, surface: Surface) -> String {
             " "
         };
         lines.push(format!("[{mark}] {}", item.label));
-        if surface == Surface::Panel && item.label != item.value {
+        if matches!(surface, Surface::Panel { .. }) && item.label != item.value {
             lines.push(item.value.clone());
         }
     }
@@ -383,11 +424,55 @@ fn card_text(c: &Card, values: &Values, surface: Surface) -> String {
     lines.join("\n")
 }
 
+fn comparison_preview(
+    card: &Card,
+    values: &Values,
+    active: usize,
+    width: usize,
+    line: &mut impl FnMut(String) -> usize,
+) {
+    // Reserve a fixed preview slot. Moving focus must not move a tap target.
+    if let Some(selected) = card
+        .choices
+        .iter()
+        .position(|x| values.choice.as_ref() == Some(&x.key))
+    {
+        let from = card.bars[selected].1.0;
+        let to = card.bars[active].1.0;
+        // Only subtract exactly representable integers. Keep the original
+        // measurements for fractional inputs instead of rounding a delta.
+        let exact = |n: f64| n.fract() == 0. && n.abs() < (1u64 << 52) as f64;
+        let label = if active == selected {
+            "Selected".to_string()
+        } else if exact(from) && exact(to) {
+            let delta = format!("{:+}", to - from);
+            let name = single(&card.choices[selected].label);
+            if name.width() + delta.width() + 4 <= width {
+                format!("{delta} vs {name}")
+            } else {
+                format!("{delta} vs selected")
+            }
+        } else {
+            format!("{from} → {to}")
+        };
+        if label.width() <= width {
+            line(format!("{SOFT}{label}"));
+        } else {
+            line(String::new());
+        }
+    }
+    let prefix = if width >= 18 { "Enter → " } else { "↵ " };
+    line(format!(
+        "{SKY}{prefix}{INK}{}",
+        clip(&card.choices[active].value, width - prefix.width())
+    ));
+}
+
 fn render_card(
     c: &Card,
     width: usize,
     values: &Values,
-    index: &mut usize,
+    mut index: usize,
     focus: Option<usize>,
     surface: Surface,
     revision: Revision,
@@ -409,7 +494,7 @@ fn render_card(
         "─".repeat(space)
     };
     let mut rows = vec![format!(
-        "{FAINT}╭─ {accent}{BOLD}{header}{CLEAR} {FAINT}{end}╮{CLEAR}"
+        "{accent}╭─ {BOLD}{header}{CLEAR} {FAINT}{end}╮{CLEAR}"
     )];
     let mut line = |s: String| {
         let space = " ".repeat(inner.saturating_sub(cells(&s)));
@@ -443,7 +528,7 @@ fn render_card(
             }
             name.clear();
         }
-        let color = if Some(*index) == focus { FOCUS } else { PANEL };
+        let color = if Some(index) == focus { FOCUS } else { PANEL };
         let value = clip(&v.to_string(), inner - 4);
         let label = if name.is_empty() {
             format!("‹ {value} ›")
@@ -456,16 +541,16 @@ fn render_card(
         let n = inner - start;
         let pos = (ratio * (n - 1) as f64).round() as usize;
         let track = format!(
-            "{MINT}{}●{FAINT}{}{CLEAR}",
+            "{accent}{}●{FAINT}{}{CLEAR}",
             "━".repeat(pos),
             "─".repeat(n - 1 - pos)
         );
-        let label = format!("{color}{AMBER}{label}{CLEAR}");
+        let label = format!("{color}{accent}{BOLD}{label}{CLEAR}");
         let row = if stacked {
             let row = line(label);
             hits.push(Hit {
                 row,
-                index: *index,
+                index,
                 revision,
                 target: Target::Slider(Track {
                     identity: s.track,
@@ -482,7 +567,7 @@ fn render_card(
         };
         hits.push(Hit {
             row,
-            index: *index,
+            index,
             revision,
             target: Target::Slider(Track {
                 identity: s.track,
@@ -492,14 +577,27 @@ fn render_card(
                 plus,
             }),
         });
-        *index += 1;
+        index += 1;
+    }
+    // Keep the entire bar, including wrapped values, on the same hit target.
+    let comparison = c.comparison();
+    let preview = focus
+        .and_then(|at| at.checked_sub(index))
+        .filter(|&at| comparison && at < c.choices.len());
+    let mut tracks = Vec::new();
+    if comparison {
+        tracks.resize_with(c.choices.len(), Vec::new);
+        bars(c, inner - 3, |i, row| tracks[i].push(row));
     }
     let checks = c
         .checks
         .iter()
         .map(|item| (&item.label, values.checked(item), "☐", "☑", None));
     let choices = c.choices.iter().map(|pair| {
-        let detail = (surface == Surface::Panel && pair.label != pair.value).then_some(&pair.value);
+        let detail = (matches!(surface, Surface::Panel { .. })
+            && pair.label != pair.value
+            && preview.is_none())
+        .then_some(&pair.value);
         (
             &pair.label,
             values.choice.as_ref() == Some(&pair.key),
@@ -508,13 +606,29 @@ fn render_card(
             detail,
         )
     });
-    for (label, chosen, empty, filled, detail) in checks.chain(choices) {
-        let focused = Some(*index) == focus;
-        let bg = if focused { FOCUS } else { PANEL };
-        let fg = if chosen { MINT } else { accent };
+    for (i, (label, chosen, empty, filled, detail)) in checks.chain(choices).enumerate() {
+        let focused = Some(index) == focus;
+        let bg = if focused {
+            FOCUS
+        } else if chosen {
+            PANEL
+        } else {
+            ""
+        };
+        let fg = if chosen {
+            MINT
+        } else if focused {
+            accent
+        } else {
+            INK
+        };
         let emphasis = if focused { BOLD } else { "" };
         let marker = if chosen { filled } else { empty };
-        let mut body = wrap(&single(label), inner - 3);
+        let mut body = if comparison {
+            std::mem::take(&mut tracks[i])
+        } else {
+            wrap(&single(label), inner - 3)
+        };
         let count = body.len();
         if let Some(detail) = detail {
             body.extend(wrap(&single(detail), inner - 3));
@@ -527,18 +641,28 @@ fn render_card(
             let marker = if i == 0 { marker } else { " " };
             let caret = if i == 0 && focused { "›" } else { " " };
             let fg = if i >= count { SOFT } else { fg };
-            let row = line(format!(
-                "{bg}{fg}{emphasis}{marker} {}{caret}",
-                pad(part.trim_end(), inner - 3)
-            ));
+            let part = part.trim_end();
+            let gap = " ".repeat((inner - 3).saturating_sub(cells(part)));
+            let row = if comparison {
+                line(format!(
+                    "{bg}{accent}{caret}{fg}{emphasis}{marker} {part}{gap}"
+                ))
+            } else {
+                line(format!(
+                    "{bg}{fg}{emphasis}{marker} {part}{gap}{accent}{caret}"
+                ))
+            };
             hits.push(Hit {
                 row,
-                index: *index,
+                index,
                 revision,
                 target: Target::Button,
             });
         }
-        *index += 1;
+        index += 1;
+    }
+    if let Some(active) = preview {
+        comparison_preview(c, values, active, inner, &mut line);
     }
     let mut copies = Vec::new();
     if !surface.copy() {
@@ -725,7 +849,7 @@ impl Canvas {
 
     /// Keep information visible while moving between controls in a standalone viewer.
     pub fn panel(&self, width: usize, height: usize) -> Layout {
-        self.arrange(width, height, Surface::Panel, 0)
+        self.arrange(width, height, Surface::Panel { copy: true }, 0)
     }
 
     fn arrange(&self, width: usize, height: usize, surface: Surface, following: usize) -> Layout {
@@ -784,15 +908,26 @@ impl Canvas {
                         index += c.controls();
                         continue;
                     }
-                    let part = render_card(
-                        c,
-                        width,
-                        self.values.get(&c.id).unwrap_or(&defaults),
-                        &mut index,
-                        focus,
-                        surface,
-                        self.revision,
-                    );
+                    let values = self.values.get(&c.id).unwrap_or(&defaults);
+                    // In keyboard mode show measurements and the actual replies
+                    // behind buttons when they fit. Only the chosen layout
+                    // contributes hits and clipboard targets.
+                    let render = |surface| {
+                        render_card(c, width, values, index, focus, surface, self.revision)
+                    };
+                    let part = if controls_only {
+                        let panel = render(Surface::Panel {
+                            copy: surface.copy(),
+                        });
+                        if panel.rows.len() <= height {
+                            panel
+                        } else {
+                            render(surface)
+                        }
+                    } else {
+                        render(surface)
+                    };
+                    index += c.controls();
                     view.append(part);
                 }
                 _ => {}

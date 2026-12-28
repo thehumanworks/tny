@@ -1,4 +1,39 @@
 use super::*;
+
+#[test]
+fn comparison_bars_follow_their_choices_and_keep_the_original_measurements() {
+    let mut ui = Canvas::default();
+    let data = r#"~~~tny-ui
+{"id":"ci","title":"Minutes","bars":[["Mac",12],["Linux",7]],"choices":[["Mac","Use macOS"],["Linux","Use Linux"]]}
+~~~"#;
+    ui.update(data, true);
+    for width in 12..=100 {
+        let layout = ui.chat_copyable(width, 50, 0);
+        assert!(layout.rows.iter().all(|row| cells(row) == width));
+        assert!(layout.copies[0].text.contains("Linux\t7"));
+    }
+    ui.focus();
+    assert!(ui.focus_hint().contains("compare"));
+    assert_eq!(ui.action(Action::Toggle).as_deref(), Some("Use macOS"));
+    let before = ui.layout(36, 10);
+    ui.action(Action::Next);
+    let view = ui.layout(36, 10);
+    let text = view.rows.join("\n");
+    assert!(text.contains("-5 vs Mac") && text.contains("Use Linux"));
+    assert!(before.hits == view.hits);
+    assert_eq!(view.hits.len(), 2);
+    let second = view.hits[1];
+    assert!(view.rows[second.row].contains("━"));
+    assert_eq!(ui.touch(second, 19, false).as_deref(), Some("Use Linux"));
+    ui.update(
+        &data.replace("[\"Mac\",12],[\"Linux\",7]", "[\"Linux\",7],[\"Mac\",12]"),
+        true,
+    );
+    assert!(ui.touch(second, 19, false).is_none());
+    let view = ui.layout(36, 10);
+    assert!(!view.rows[view.hits[0].row].contains("━"));
+}
+
 #[test]
 fn a_short_viewport_tracks_the_selected_control_and_stays_in_bounds() {
     let mut ui = Canvas::default();
@@ -10,6 +45,18 @@ fn a_short_viewport_tracks_the_selected_control_and_stays_in_bounds() {
     }
     ui.focus();
     ui.action(Action::Previous);
+    let full = ui.chat_copyable(24, 18, 0);
+    assert!(full.rows.join("").contains("all"));
+    assert!(full.rows.join("").contains("three"));
+    assert!(full.copies[0].text.contains("three"));
+    let compact = ui.chat_copyable(24, full.rows.len() - 1, 0);
+    assert!(!compact.rows.join("").contains("all"));
+    for page in [full, compact] {
+        let hit = page.hits.last().unwrap();
+        assert!(page.rows[hit.row].contains("last") || page.rows[hit.row].contains("three"));
+        assert_eq!(page.copies[0].row, page.rows.len() - 1);
+        assert!(page.copies[0].text.contains("last"));
+    }
     let view = ui.viewport(24, 2);
     assert_eq!(view.len(), 2);
     assert!(view.join("").contains("last"));
@@ -45,8 +92,10 @@ fn quoted_chart_values_keep_the_controls_usable() {
     assert!(view.contains("╭─") && view.contains("100%") && view.contains("█▅▁"));
     assert_eq!(ui.controls(), 2);
     ui.focus();
+    assert!(ui.focus_hint().contains("adjust"));
     ui.action(Action::Right);
     ui.action(Action::Next);
+    assert!(!ui.focus_hint().contains("adjust"));
     assert_eq!(
         ui.action(Action::Accept).as_deref(),
         Some("Rerun test (Workers = 4)")
