@@ -505,6 +505,31 @@ def test_invalid_intervals():
     print("ok  CLI and TUI explain invalid intervals without queuing goals")
 
 
+def test_goal_objectives():
+    prefix = "Check " + "x" * 64
+    with service(None) as (root, env):
+        objectives = {}
+        for ending in ("東京", "Zürich"):
+            text = prefix + "\n\x1b[2J\t" + ending
+            goal = goals(root, env, "add", text)
+            objectives[goal["id"]] = (text, prefix + " ?[2J " + ending)
+
+        listing = cli(root, env, "goals", "list").stdout.decode().splitlines()
+        summaries = [f"{key}  queued  {prefix[:69]}…" for key in objectives]
+        assert sorted(listing) == sorted(summaries)
+        with terminal(BIN, root, env, cols=130) as t:
+            t.send("/goals list\r")
+            t.expect_all(*summaries)
+            for goal_id, (raw, safe) in objectives.items():
+                expected = f"{goal_id}  queued  {safe}"
+                shown = cli(root, env, "goals", "show", goal_id)
+                assert shown.stdout.decode() == expected + "\n"
+                t.send(f"/goals show {goal_id}\r")
+                t.expect(expected)
+                assert goals(root, env, "show", goal_id)["text"] == raw
+    print("ok  only goal details show the full sanitized objective in CLI and TUI")
+
+
 def test_queued_intervals():
     text = "Report failed imports"
     for seconds in (None, 3600, 61, 60, 31536000):
@@ -641,6 +666,7 @@ if __name__ == "__main__":
         test_unknown_remote()
         sys.exit(0)
     test_invalid_intervals()
+    test_goal_objectives()
     test_queued_intervals()
     test_foreground_goals()
     test_goal_steps()

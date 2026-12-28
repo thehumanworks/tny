@@ -19,6 +19,9 @@ tny goals cancel ID
 tny goals resume ID 'I checked the interrupted run. The branch already exists. Continue there.'
 ```
 
+Use `tny goals show ID` or `/goals show ID` in the TUI to read the full
+objective. Lists and notifications shorten it to 70 columns.
+
 In a saved chat with auto permissions, you can also say “Keep checking the
 release checklist every hour and report new blockers.” Tiny is instructed
 to check for existing goals and queue work that needs background execution,
