@@ -2,7 +2,7 @@
 //! PKCE, resource indicators, issuer checks, code exchange and token rotation.
 use super::{
     Options,
-    config::{Entry, Server, hash, variable},
+    config::{Entry, Server, endpoint, hash, variable},
 };
 use crate::{
     auth,
@@ -85,18 +85,20 @@ impl CredentialStore for FileStore {
     }
 }
 
-async fn discover(url: &str, store: &mut FileStore) -> Result<AuthorizationManager> {
-    let parsed = Url::parse(url)?;
-    ensure!(
-        parsed.scheme() == "https"
-            || matches!(parsed.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")),
-        "OAuth requires HTTPS or loopback HTTP"
-    );
+async fn discover(server: &Server, store: &mut FileStore) -> Result<AuthorizationManager> {
+    let url = server.url.as_deref().context("missing MCP endpoint")?;
+    endpoint(url, true)?;
     let mut manager = AuthorizationManager::new(url)
         .await
         .map_err(|_| anyhow!("cannot create OAuth client"))?;
+    // Pin before discovery and before reading a confidential client's secret.
+    // The resource server cannot choose which issuer receives that secret.
+    if let Some(issuer) = server.oauth.as_ref().and_then(|o| o.issuer.as_deref()) {
+        manager.set_expected_issuer(issuer)?;
+    }
+    let challenge = super::connection::challenge(server).await?;
     let metadata = manager
-        .resolve_metadata()
+        .resolve_metadata_from_challenge(challenge.as_deref())
         .await
         .map_err(|_| {
             anyhow!("OAuth discovery failed. Check the MCP URL, resource and issuer metadata")
@@ -116,24 +118,26 @@ async fn discover(url: &str, store: &mut FileStore) -> Result<AuthorizationManag
 
 pub(super) async fn login(entry: &Entry, options: &Options, no_browser: bool) -> Result<()> {
     let server = entry.resolve()?;
-    let url = server.url.context("login requires an HTTP server")?;
+    let url = server
+        .url
+        .as_deref()
+        .context("login requires an HTTP server")?;
     ensure!(
-        server.bearer_token_env_var.is_none()
-            && !server
-                .headers
-                .keys()
-                .any(|key| key.eq_ignore_ascii_case("authorization")),
+        !server.has_authorization(),
         "remove static authorization before OAuth login"
     );
-    let oauth = server.oauth.unwrap_or_default();
-    let port = options.callback_port.or(oauth.callback_port).unwrap_or(0);
+    let port = options
+        .callback_port
+        .or_else(|| server.oauth.as_ref().and_then(|o| o.callback_port))
+        .unwrap_or(0);
     let listener = TcpListener::bind(("127.0.0.1", port)).await?;
     let callback = format!("http://{}/auth/callback", listener.local_addr()?);
-    let mut store = FileStore::new(entry, &url);
-    let mut manager = timeout(Duration::from_secs(30), discover(&url, &mut store))
+    let mut store = FileStore::new(entry, url);
+    let mut manager = timeout(Duration::from_secs(30), discover(&server, &mut store))
         .await
         .context("OAuth discovery timed out")??;
     manager.set_credential_store(store);
+    let oauth = server.oauth.unwrap_or_default();
     let mut request = AuthorizationRequest::new(&callback)
         .with_client_name("Tiny")
         .with_initial_scope_selection();
@@ -199,7 +203,12 @@ pub(super) async fn login(entry: &Entry, options: &Options, no_browser: bool) ->
 pub(super) async fn token(entry: &Entry, server: &Server) -> Result<Option<String>> {
     let url = server.url.as_deref().context("missing MCP endpoint")?;
     let mut store = FileStore::new(entry, url);
-    let login = || anyhow!("authorization required. Run tny mcp login {}", entry.name);
+    let login = || {
+        anyhow!(
+            "authorization required. Run tny mcp login {}",
+            super::shell_name(&entry.name)
+        )
+    };
     if !store.path.exists() && server.oauth.is_none() {
         return Ok(None);
     }
@@ -215,7 +224,7 @@ pub(super) async fn token(entry: &Entry, server: &Server) -> Result<Option<Strin
     if !expired {
         return Ok(Some(token.access_token().secret().to_owned()));
     }
-    let mut manager = discover(url, &mut store).await?;
+    let mut manager = discover(server, &mut store).await?;
     ensure!(
         store.endpoint == saved.endpoint,
         "OAuth token endpoint changed. Log in again"

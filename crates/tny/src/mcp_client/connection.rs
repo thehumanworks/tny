@@ -94,16 +94,76 @@ impl Request {
     }
 }
 
+fn client_info() -> ClientConfig {
+    ClientConfig::new(
+        Default::default(),
+        Implementation::new("tny", env!("CARGO_PKG_VERSION")),
+    )
+}
+
+fn http_transport(
+    server: &Server,
+    token: Option<&str>,
+) -> Result<StreamableHttpClientTransport<reqwest::Client>> {
+    let mut headers = HashMap::new();
+    for (key, value) in &server.headers {
+        let name = HeaderName::from_bytes(key.as_bytes())?;
+        ensure!(
+            !matches!(
+                name.as_str(),
+                "host"
+                    | "accept"
+                    | "content-length"
+                    | "content-type"
+                    | "transfer-encoding"
+                    | "mcp-session-id"
+                    | "mcp-protocol-version"
+            ),
+            "reserved MCP header"
+        );
+        let mut field = HeaderValue::from_str(value)?;
+        field.set_sensitive(true);
+        ensure!(
+            headers.insert(name, field).is_none(),
+            "duplicate MCP header"
+        );
+    }
+    let mut options =
+        StreamableHttpClientTransportConfig::with_uri(server.url.clone().context("missing URL")?)
+            .custom_headers(headers)
+            .max_json_response_size(LIMIT)
+            .max_sse_event_size(LIMIT)
+            .reinit_on_expired_session(false);
+    if let Some(token) = token {
+        options = options.auth_header(token);
+    }
+    let http = reqwest::Client::builder()
+        .redirect(redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .build()?;
+    Ok(StreamableHttpClientTransport::with_client(http, options))
+}
+
+// OAuth metadata can be advertised only on an unauthorized initialize POST.
+// Use the same transport (including routing headers), never a tool call.
+pub(super) async fn challenge(server: &Server) -> Result<Option<String>> {
+    let transport = http_transport(server, None)?;
+    match client_info().serve(transport).await {
+        Ok(mut peer) => {
+            let _ = peer.close_with_timeout(Duration::from_secs(2)).await;
+            Ok(None)
+        }
+        Err(error) => Ok(error.auth_challenge().map(str::to_owned)),
+    }
+}
+
 async fn connect(
     workspace: &Workspace,
     entry: &Entry,
     server: &Server,
     token: Option<&str>,
 ) -> Result<Service> {
-    let info = ClientConfig::new(
-        Default::default(),
-        Implementation::new("tny", env!("CARGO_PKG_VERSION")),
-    );
+    let info = client_info();
     let service = if let Some(command) = &server.command {
         let mut cmd = workspace.stdio_peer(command)?;
         let cwd = server
@@ -120,50 +180,15 @@ async fn connect(
             .context("could not launch stdio MCP server")?;
         info.serve(transport).await
     } else {
-        let mut headers = HashMap::new();
-        for (key, value) in &server.headers {
-            let name = HeaderName::from_bytes(key.as_bytes())?;
-            ensure!(
-                !matches!(
-                    name.as_str(),
-                    "host"
-                        | "accept"
-                        | "content-length"
-                        | "content-type"
-                        | "transfer-encoding"
-                        | "mcp-session-id"
-                        | "mcp-protocol-version"
-                ),
-                "reserved MCP header"
-            );
-            let mut field = HeaderValue::from_str(value)?;
-            field.set_sensitive(true);
-            ensure!(
-                headers.insert(name, field).is_none(),
-                "duplicate MCP header"
-            );
-        }
-        let mut options = StreamableHttpClientTransportConfig::with_uri(
-            server.url.clone().context("missing URL")?,
-        )
-        .custom_headers(headers)
-        .max_json_response_size(LIMIT)
-        .max_sse_event_size(LIMIT)
-        .reinit_on_expired_session(false);
-        if let Some(token) = token {
-            options = options.auth_header(token);
-        }
-        let http = reqwest::Client::builder()
-            .redirect(redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .build()?;
-        info.serve(StreamableHttpClientTransport::with_client(http, options))
-            .await
+        info.serve(http_transport(server, token)?).await
     };
     match service {
         Ok(peer) => Ok(peer),
         Err(e) if e.is_authorization_required() => {
-            bail!("authorization required. Run tny mcp login {}", entry.name)
+            bail!(
+                "authorization required. Run tny mcp login {}",
+                super::shell_name(&entry.name)
+            )
         }
         Err(_) => bail!(
             "MCP initialization failed for {}. Check its transport, command and credentials",
@@ -209,9 +234,18 @@ impl Client {
         let result = timeout(duration, request.send(peer)).await;
         let data = match result {
             Ok(Ok(data)) => data,
-            Ok(Err(ServiceError::McpError(e))) => bail!("server returned {e}"),
+            // rmcp reports a lost stream followed by HTTP 404 as a JSON-RPC
+            // internal error. We cannot infer that a side effect failed.
+            Ok(Err(ServiceError::McpError(e)))
+                if !call || e.code != rmcp::model::ErrorCode::INTERNAL_ERROR =>
+            {
+                bail!("server returned {e}")
+            }
             Ok(Err(e)) if e.is_authorization_required() => {
-                bail!("authorization required. Run tny mcp login {}", entry.name)
+                bail!(
+                    "authorization required. Run tny mcp login {}",
+                    super::shell_name(&entry.name)
+                )
             }
             other => {
                 self.sessions.remove(&entry.name);

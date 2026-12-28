@@ -182,6 +182,31 @@ def add_stdio(root, env):
     )
 
 
+def test_portable_names_and_unicode():
+    with service(None) as (root, env):
+        name = "Team Docs/v2"
+        definition = {
+            "command": sys.executable,
+            "args": [HERE, "stdio"],
+            "env": {"LABEL": "spaced value"},
+        }
+        path = root / ".mcp.json"
+        path.write_text(json.dumps({"mcpServers": {name: definition}}))
+        assert json.loads(mcp(root, env, "list", "--json").stdout)[0]["name"] == name
+        assert b"trust 'Team Docs/v2'" in mcp(root, env, "tools", name, status=1).stderr
+        mcp(root, env, "trust", name)
+        assert b"second" in mcp(root, env, "tools", name).stdout
+        value = "a\u2067שלום\u2069b \u009b \u202a"
+        output = mcp(
+            root, env, "call", name, "echo", json.dumps({"value": value}), "--json"
+        ).stdout
+        assert json.loads(output)["content"][0]["text"] == value
+        assert "\u2067".encode() not in output and "\u009b".encode() not in output
+        mcp(root, env, "remove", name)
+        assert json.loads(path.read_text()) == {"mcpServers": {}}
+    print("ok  quoted imported names and lossless terminal-safe JSON")
+
+
 def test_stdio():
     with service(None) as (root, env):
         add_stdio(root, env)
@@ -342,6 +367,113 @@ def test_http():
     print("ok  streamable HTTP bearer and custom header against Tiny")
 
 
+def test_credential_transport():
+    with service(None) as (root, env):
+        url = "http://example.invalid/mcp"
+        for option in [
+            ["--bearer-token-env-var", "FIXTURE_TOKEN"],
+            ["--header", "aUtHoRiZaTiOn: Bearer test"],
+        ]:
+            failure = mcp(root, env, "add", "unsafe", "--url", url, *option, status=1)
+            assert b"HTTPS" in failure.stderr
+        # Manually edited configurations also go through the transport check.
+        path = root / ".tny/mcp.json"
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(
+            json.dumps(
+                {
+                    "mcpServers": {
+                        "edited": {"url": url, "bearerTokenEnvVar": "UNSET_TOKEN"}
+                    }
+                }
+            )
+        )
+        assert b"HTTPS" in mcp(root, env, "tools", "edited", status=1).stderr
+        mcp(
+            root,
+            env,
+            "add",
+            "local6",
+            "--url",
+            "http://[::1]/mcp",
+            "--bearer-token-env-var",
+            "FIXTURE_TOKEN",
+        )
+        mcp(root, env, "add", "public", "--url", url)
+    print("ok  cleartext bearer credentials rejected before lookup except on loopback")
+
+
+class BrokenStream(BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def do_GET(self):
+        if self.headers.get("Last-Event-ID"):
+            self.server.resumes += 1
+            self.send_error(404)
+        else:
+            self.send_error(405)
+
+    def do_POST(self):
+        msg = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if msg["method"] == "initialize":
+            self.send_response(200)
+            self.send_header("Mcp-Session-Id", "fixture")
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(
+                json.dumps(
+                    {"jsonrpc": "2.0", "id": msg["id"], "result": result(msg)}
+                ).encode()
+            )
+        elif msg["method"] == "tools/call":
+            self.server.effects += 1
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            # The action completed. Only the stream's first event survives.
+            self.wfile.write(b"id: first\nretry: 10\n\n")
+        else:
+            self.send_response(202)
+            self.end_headers()
+
+
+def test_lost_reply():
+    def respond(h):
+        if any(
+            item.get("type") == "function_call_output" for item in h.body()["input"]
+        ):
+            answer(h, "check the action")
+        else:
+            call(h, "tny mcp call broken run")
+
+    with (
+        service(respond) as (root, env),
+        ThreadingHTTPServer(("127.0.0.1", 0), BrokenStream) as peer,
+    ):
+        peer.effects = peer.resumes = 0
+        threading.Thread(target=peer.serve_forever, daemon=True).start()
+        try:
+            mcp(
+                root,
+                env,
+                "add",
+                "broken",
+                "--url",
+                f"http://127.0.0.1:{peer.server_port}/mcp",
+            )
+            report = ask(root, env, "run the action once")
+            receipt = report["tool_calls"][0]
+            assert peer.resumes == peer.effects == 1
+            assert (
+                receipt["status"] == "unknown"
+                and "outcome unknown" in receipt["output"]
+            ), receipt
+        finally:
+            peer.shutdown()
+    print("ok  expired event stream after a tool effect stays unknown with no replay")
+
+
 class Issuer(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
@@ -358,6 +490,10 @@ class Issuer(BaseHTTPRequestHandler):
     def do_GET(self):
         base = self.server.base
         self.server.requests.append((self.path, self.headers.get("Authorization")))
+        if self.server.challenge and self.path == "/mcp":
+            return self.reply(None, 405)
+        if self.server.challenge and "oauth-protected-resource" in self.path:
+            return self.reply({}, 404)
         if (
             self.path == "/meta"
             or self.path == "/.well-known/oauth-protected-resource/mcp"
@@ -382,12 +518,7 @@ class Issuer(BaseHTTPRequestHandler):
                 }
             )
         if self.path == "/mcp":
-            challenge = (
-                f'Bearer resource_metadata="{base}/meta", scope="read"'
-                if self.server.challenge
-                else None
-            )
-            return self.reply({}, 401, challenge)
+            return self.reply({}, 401)
         self.reply({}, 404)
 
     def do_POST(self):
@@ -401,6 +532,10 @@ class Issuer(BaseHTTPRequestHandler):
             )
         if self.path == "/token":
             params = parse_qs(body.decode())
+            expected = base64.b64encode(b"private:local-fixture").decode()
+            self.server.client_auth.append(
+                self.headers.get("Authorization") == f"Basic {expected}"
+            )
             self.server.grants.append(params)
             refresh = params["grant_type"] == ["refresh_token"]
             return self.reply(
@@ -429,6 +564,12 @@ class Issuer(BaseHTTPRequestHandler):
                 return
             return self.reply(
                 {"jsonrpc": "2.0", "id": msg["id"], "result": result(msg)}
+            )
+        if self.path == "/mcp" and self.server.challenge:
+            return self.reply(
+                {},
+                401,
+                f'Bearer resource_metadata="{self.server.base}/meta", scope="read"',
             )
         self.do_GET()
 
@@ -495,6 +636,7 @@ def test_oauth():
         issuer.requests = []
         issuer.registrations = []
         issuer.grants = []
+        issuer.client_auth = []
         issuer.challenge = True
         threading.Thread(target=issuer.serve_forever, daemon=True).start()
         try:
@@ -535,6 +677,40 @@ def test_oauth():
             assert b"echo" in mcp(root, env, "tools", "known").stdout
             mcp(root, env, "remove", "known")
             assert not list((root / ".tny/mcp-state").glob("*/credentials.json"))
+            confidential = [
+                "--url",
+                url,
+                "--client-id",
+                "private",
+                "--client-secret-env",
+                "CLIENT_FIXTURE",
+            ]
+            assert (
+                b"issuer"
+                in mcp(root, env, "add", "missing", *confidential, status=1).stderr
+            )
+            env["CLIENT_FIXTURE"] = "local-fixture"
+            mcp(
+                root,
+                env,
+                "add",
+                "wrong",
+                *confidential,
+                "--issuer",
+                issuer.base + "/different",
+            )
+            exchanges = len(issuer.grants)
+            denied = mcp(root, env, "login", "wrong", "--no-browser", status=1)
+            assert b"issuer" in denied.stderr and not denied.stdout
+            assert len(issuer.grants) == exchanges
+            mcp(root, env, "add", "private", *confidential, "--issuer", issuer.base)
+            browser(root, env, issuer, "private", "private")
+            assert b"echo" in mcp(root, env, "tools", "private").stdout
+            assert issuer.client_auth[exchanges:] == [True, True]
+            assert all(
+                b"local-fixture" not in file.read_bytes()
+                for file in root.rglob("*.json")
+            )
         finally:
             issuer.shutdown()
     print(
@@ -547,8 +723,11 @@ if __name__ == "__main__":
         stdio()
     else:
         test_config()
+        test_portable_names_and_unicode()
         test_stdio()
         test_http()
+        test_credential_transport()
+        test_lost_reply()
         test_agent()
         test_timeout_and_paths()
         test_oauth()

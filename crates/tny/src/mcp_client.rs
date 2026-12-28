@@ -7,7 +7,7 @@ use crate::config::{Args, Config};
 use anyhow::{Context, Result, bail, ensure};
 use config::{catalog, edit, forget, list};
 pub use connection::Client;
-use std::io::Read;
+use std::{fmt::Write, io::Read};
 use tny_kernel::terminal::Output;
 
 #[derive(clap::Args, Debug, Default, PartialEq)]
@@ -34,6 +34,9 @@ pub struct Options {
     /// Pre-registered OAuth client ID
     #[arg(long, hide = true, alias = "oauth-client-id")]
     client_id: Option<String>,
+    /// Exact OAuth issuer URL (required with --client-secret-env)
+    #[arg(long, hide = true, alias = "oauth-issuer")]
+    issuer: Option<String>,
     /// Read the OAuth client secret from this variable
     #[arg(long, hide = true)]
     client_secret_env: Option<String>,
@@ -55,6 +58,7 @@ impl Options {
                     && self.header.is_empty()
                     && self.bearer.is_none()
                     && self.client_id.is_none()
+                    && self.issuer.is_none()
                     && self.client_secret_env.is_none(),
                 "use these server options with tny mcp add"
             );
@@ -82,7 +86,7 @@ pub fn guide(cfg: &Config) -> String {
                 && e.parse()
                     .is_ok_and(|s| !s.disabled() && s.transport().is_ok())
         })
-        .map(|e| e.name.as_str())
+        .map(|e| shell_name(&e.name))
         .take(32)
         .collect::<Vec<_>>();
     if available.is_empty() {
@@ -95,11 +99,33 @@ pub fn guide(cfg: &Config) -> String {
 }
 
 fn valid(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 128
-        && name
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+    !name.trim().is_empty() && tny_ui::single(name) == name
+}
+
+fn shell_name(name: &str) -> String {
+    if name
+        .bytes()
+        .all(|c| c.is_ascii_alphanumeric() || b"-_./".contains(&c))
+    {
+        name.into()
+    } else {
+        tny_kernel::terminal::quote(name)
+    }
+}
+
+// JSON strings already escape ASCII controls. Keep other terminal controls
+// inert on screen while preserving their exact code points for JSON readers.
+fn json_for_terminal(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\u{7f}'..='\u{9f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => {
+                write!(escaped, "\\u{:04x}", u32::from(ch)).unwrap();
+            }
+            _ => escaped.push(ch),
+        }
+    }
+    escaped
 }
 
 pub async fn cli(cfg: &Config, args: &Args) -> Result<u8> {
@@ -119,7 +145,7 @@ pub async fn cli(cfg: &Config, args: &Args) -> Result<u8> {
     let name = words.get(1).map(String::as_str).unwrap_or_default();
     ensure!(
         op == "list" || valid(name),
-        "expected an MCP server name (letters, digits, dot, dash or underscore)"
+        "expected a nonblank MCP server name without terminal controls"
     );
     let result = match op {
         "add" => edit(cfg, scope, name, Some((&args.mcp, &words[2..])))?,
@@ -154,7 +180,11 @@ pub async fn cli(cfg: &Config, args: &Args) -> Result<u8> {
             client.close().await;
             let Some(output) = result else { return Ok(130) };
             let output = output?;
-            println!("{}", tny_ui::clean(&output.text));
+            if args.json {
+                println!("{}", json_for_terminal(&output.text));
+            } else {
+                println!("{}", tny_ui::clean(&output.text));
+            }
             return Ok(u8::from(!output.ok));
         }
     };

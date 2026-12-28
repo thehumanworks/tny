@@ -53,6 +53,8 @@ pub(super) struct Server {
 #[derive(Default, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(super) struct OAuth {
+    #[serde(alias = "expectedIssuer", skip_serializing_if = "Option::is_none")]
+    pub issuer: Option<String>,
     #[serde(alias = "client_id", skip_serializing_if = "Option::is_none")]
     pub client_id: Option<String>,
     #[serde(alias = "client_secret_env", skip_serializing_if = "Option::is_none")]
@@ -97,7 +99,7 @@ fn expand(mut text: &str, directory: &Path) -> Result<String> {
     Ok(result)
 }
 
-fn endpoint(url: &str) -> Result<()> {
+pub(super) fn endpoint(url: &str, authenticated: bool) -> Result<Url> {
     let parsed = Url::parse(url).context("invalid MCP URL")?;
     ensure!(
         matches!(parsed.scheme(), "https" | "http")
@@ -107,10 +109,35 @@ fn endpoint(url: &str) -> Result<()> {
             && parsed.fragment().is_none(),
         "expected an HTTP(S) URL without user info or fragment"
     );
-    Ok(())
+    let loopback = match parsed.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain("localhost")) => true,
+        _ => false,
+    };
+    ensure!(
+        !authenticated || parsed.scheme() == "https" || loopback,
+        "MCP credentials require HTTPS or loopback HTTP"
+    );
+    Ok(parsed)
 }
 
 impl Server {
+    pub fn has_authorization(&self) -> bool {
+        self.bearer_token_env_var.is_some()
+            || self
+                .headers
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case("authorization"))
+    }
+
+    fn validate_url(&self) -> Result<()> {
+        if let Some(url) = &self.url {
+            endpoint(url, self.has_authorization() || self.oauth.is_some())?;
+        }
+        Ok(())
+    }
+
     pub fn transport(&self) -> Result<&'static str> {
         match (&self.command, &self.url, self.kind.as_deref()) {
             (Some(cmd), None, None | Some("stdio")) if !cmd.is_empty() => {
@@ -137,6 +164,20 @@ impl Server {
                         <= 1,
                     "choose one HTTP authorization method"
                 );
+                if let Some(oauth) = &self.oauth {
+                    ensure!(
+                        oauth.client_secret_env.is_none()
+                            || (oauth.client_id.as_ref().is_some_and(|id| !id.is_empty())
+                                && oauth.issuer.is_some()),
+                        "client secret requires --client-id and --issuer (oauth.clientId and oauth.issuer)"
+                    );
+                    if let Some(issuer) = &oauth.issuer {
+                        ensure!(
+                            endpoint(issuer, true)?.query().is_none(),
+                            "OAuth issuer must not contain a query"
+                        );
+                    }
+                }
                 Ok("http")
             }
             _ => bail!("expected a stdio command or Streamable HTTP URL"),
@@ -177,15 +218,13 @@ impl Server {
         }
         s.bearer_token_env_var = options.bearer.clone();
         if options.client_id.is_some()
+            || options.issuer.is_some()
             || options.client_secret_env.is_some()
             || !options.scopes.is_empty()
             || options.callback_port.is_some()
         {
-            ensure!(
-                options.client_secret_env.is_none() || options.client_id.is_some(),
-                "client secret needs --client-id"
-            );
             s.oauth = Some(OAuth {
+                issuer: options.issuer.clone(),
                 client_id: options.client_id.clone(),
                 client_secret_env: options.client_secret_env.clone(),
                 scopes: options.scopes.clone(),
@@ -193,9 +232,7 @@ impl Server {
             });
         }
         s.kind = Some(s.transport()?.to_owned());
-        if let Some(url) = &s.url {
-            endpoint(url)?;
-        }
+        s.validate_url()?;
         Ok(s)
     }
 }
@@ -254,7 +291,7 @@ impl Entry {
             self.trusted()?,
             "review {} then run tny mcp trust {}",
             self.path.display(),
-            self.name
+            super::shell_name(&self.name)
         );
         let mut server = self.parse()?;
         ensure!(!server.disabled(), "server disabled");
@@ -270,9 +307,7 @@ impl Entry {
         {
             *field = expand(field, &self.directory)?;
         }
-        if let Some(url) = &server.url {
-            endpoint(url)?;
-        }
+        server.validate_url()?;
         Ok(server)
     }
 

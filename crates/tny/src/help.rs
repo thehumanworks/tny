@@ -95,7 +95,7 @@ fn mcp_actions() -> Vec<ClapCommand> {
     let server = || arg!(<SERVER> "Configured server name");
     let operation = |name, about| page(name, about, &[scope, output]).arg(server());
     vec![
-        page("add", "Register a stdio command or Streamable HTTP endpoint", &[scope, &["url","transport","env","header","bearer","client_id","client_secret_env","scopes","callback_port"]])
+        page("add", "Register a stdio command or Streamable HTTP endpoint", &[scope, &["url","transport","env","header","bearer","client_id","issuer","client_secret_env","scopes","callback_port"]])
             .arg(arg!(<NAME> "Unique server name"))
             .arg(arg!([COMMAND] ... "URL or -- COMMAND [ARGS...]"))
             .after_help("tny mcp add local -- npx -y example-server\ntny mcp add docs --url https://example.com/mcp"),
