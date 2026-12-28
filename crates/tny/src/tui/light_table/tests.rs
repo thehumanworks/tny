@@ -129,6 +129,64 @@ fn bounded_previews_keep_diagnostics_and_label_omissions() {
 }
 
 #[test]
+fn compact_heading_keeps_hidden_differences_when_flipping() {
+    let mut runs = Runs::default();
+    for middle in ["a", "b"] {
+        let log = format!("{}{middle}\n{}", "x\n".repeat(4499), "x\n".repeat(4500));
+        runs.record("check 界".into(), "exit: 0", &log, true);
+    }
+    let mut table = runs.open().unwrap();
+    assert!(table.changes.is_empty());
+    // A 24-column terminal reserves its last cell, leaving 23 for the table.
+    for width in [11, 20, 21, 23, 24, 25, 26, 31, 32, 33, 56] {
+        for height in [3, 5, 6, 9, 10] {
+            for _ in 0..2 {
+                let rows = table.rows(width, height);
+                assert_eq!(rows.len(), height);
+                assert!(rows.iter().all(|row| cells(row) <= width));
+                assert!(rows[0].contains("partial"), "{width}x{height}: {rows:?}");
+                if width >= 32 && height >= 10 {
+                    assert!(rows[2].contains("Hidden difference"));
+                    assert!(!rows[0].contains("hidden"));
+                } else {
+                    let marker = if width < 21 { "≠" } else { "hidden diff" };
+                    assert!(rows[0].contains(marker), "{width}x{height}: {rows:?}");
+                }
+                table.navigate(&Key::Text(" ".into()));
+            }
+        }
+    }
+}
+
+#[test]
+fn compact_heading_distinguishes_partial_from_hidden() {
+    let long = "x\n".repeat(9000);
+    for (a, b, partial, hidden) in [
+        (long.as_str(), long.as_str(), true, false),
+        ("same", "same", false, false),
+        ("old", "new", false, false),
+        ("same", "same\n", false, true),
+    ] {
+        let mut runs = Runs::default();
+        for log in [a, b] {
+            runs.record("check".into(), "exit: 0", log, true);
+        }
+        let mut table = runs.open().unwrap();
+        for width in [11, 23, 25, 31] {
+            let rows = table.rows(width, 10);
+            let header = &rows[0];
+            assert!(cells(header) <= width);
+            assert_eq!(header.contains("partial"), partial, "{header:?}");
+            assert_eq!(
+                header.contains("hidden") || header.contains('≠'),
+                hidden,
+                "{header:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn folded_deletions_show_the_side_with_evidence() {
     let mut runs = Runs::default();
     runs.record("check".into(), "exit: 1", "start\nfailed\nfinish", false);
