@@ -193,38 +193,91 @@ impl State {
     }
 }
 
-fn saved(dir: &Path, workspace: &str) -> Result<Option<Info>> {
+/// A session's title, taken from its first prompt.
+pub fn title(text: &str) -> String {
+    text.lines().next().unwrap_or("").chars().take(80).collect()
+}
+
+/// The metadata of a session folder. The outer error is a file that cannot be
+/// read, the inner one a file that does not hold metadata.
+fn metadata(dir: &Path) -> Result<Option<serde_json::Result<Info>>> {
     // Finder and other tools can leave plain files such as .DS_Store here.
-    if dir.is_dir()
-        && let Some(s) = store::read(&dir.join("session.json"))?
-        && let Ok(info) = serde_json::from_str::<Info>(&s)
-        && info.workspace == workspace
-        && dir.ends_with(&info.id)
-        && store::name(&info.id).is_ok()
-    {
-        return Ok(Some(info));
+    if !dir.is_dir() {
+        return Ok(None);
     }
-    Ok(None)
+    Ok(store::read(&dir.join("session.json"))?.map(|s| serde_json::from_str(&s)))
+}
+
+fn belongs(info: &Info, dir: &Path, workspace: &str) -> bool {
+    info.workspace == workspace && dir.ends_with(&info.id) && store::name(&info.id).is_ok()
+}
+
+fn saved(dir: &Path, workspace: &str) -> Result<Option<Info>> {
+    let info = metadata(dir)?.and_then(Result::ok);
+    Ok(info.filter(|info| belongs(info, dir, workspace)))
 }
 
 pub fn list(root: &Path, workspace: &str) -> Result<Vec<Info>> {
+    let (items, error, _) = readable(root, workspace)?;
+    error.map_or(Ok(items), Err)
+}
+
+/// The sessions that can be read, newest first, with the error of one that
+/// could not be read, and whether one holds something else than metadata.
+pub fn readable(root: &Path, workspace: &str) -> Result<(Vec<Info>, Option<anyhow::Error>, bool)> {
     let mut items = Vec::new();
+    let (mut error, mut damaged) = (None, false);
     let path = root.join("runs");
     if path.exists() {
         for entry in fs::read_dir(path)? {
             let path = entry?.path();
-            // A session without a message has nothing to resume. `remove`
-            // deletes the journal first.
-            if let Some(info) = saved(&path, workspace)?
-                && info.updated > 0
-                && path.join("events.jsonl").is_file()
-            {
-                items.push(info);
+            match metadata(&path) {
+                // A session without a message has nothing to resume. `remove`
+                // deletes the journal first.
+                Ok(Some(Ok(info))) => {
+                    if belongs(&info, &path, workspace)
+                        && info.updated > 0
+                        && path.join("events.jsonl").is_file()
+                    {
+                        items.push(info);
+                    }
+                }
+                Ok(Some(Err(_))) => damaged = true,
+                Ok(None) => {}
+                Err(e) => error = Some(e),
             }
         }
     }
     items.sort_by_key(|s| std::cmp::Reverse(s.updated));
-    Ok(items)
+    Ok((items, error, damaged))
+}
+
+/// Whether a session's journal ends inside a turn, which is then still running
+/// or was cut off. This takes no lock and changes nothing.
+pub fn unfinished(root: &Path, id: &str) -> std::io::Result<bool> {
+    let mut file = File::open(root.join("runs").join(id).join("events.jsonl"))?;
+    let length = file.metadata()?.len();
+    let mut tail = Vec::new();
+    // The end is usually enough. A longer line needs the whole journal.
+    for start in [length.saturating_sub(8192), 0] {
+        file.seek(std::io::SeekFrom::Start(start))?;
+        tail.clear();
+        file.read_to_end(&mut tail)?;
+        // A line that is still being written has no newline yet.
+        let Some(end) = tail.iter().rposition(|&b| b == b'\n') else {
+            continue;
+        };
+        let line = match tail[..end].iter().rposition(|&b| b == b'\n') {
+            Some(before) => &tail[before + 1..end],
+            None if start == 0 => &tail[..end],
+            None => continue,
+        };
+        return Ok(matches!(
+            serde_json::from_slice(line),
+            Ok(Record::Message { .. } | Record::Dispatch { .. } | Record::Interrupt { .. })
+        ));
+    }
+    Ok(false)
 }
 
 pub fn transcript(root: &Path, id: &str) -> Result<String> {
@@ -523,7 +576,7 @@ impl Session {
     pub fn message(&mut self, message: Message) -> Result<()> {
         if let Message::User { text, .. } = &message {
             if self.info.title.is_empty() {
-                self.info.title = text.lines().next().unwrap_or("").chars().take(80).collect();
+                self.info.title = title(text);
             }
             self.info.updated = SystemTime::now().duration_since(UNIX_EPOCH)?.as_micros() as u64;
             if self.file.is_some() {
@@ -647,6 +700,54 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_title_is_the_start_of_the_first_line() {
+        assert_eq!(title(""), "");
+        assert_eq!(title("fix it\r\nand this"), "fix it");
+        assert_eq!(title(&"é".repeat(90)), "é".repeat(80));
+    }
+
+    #[test]
+    fn state_comes_from_the_last_complete_line() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("tny-test-{}", id()?));
+        let path = root.join("runs/s/events.jsonl");
+        fs::create_dir_all(path.parent().unwrap())?;
+        let line = |record: Record| serde_json::to_string(&record).unwrap() + "\n";
+        let finish = line(Record::Finish { usage: Value::Null });
+        let message = |text: String| {
+            line(Record::Message {
+                message: Message::User {
+                    text,
+                    media: vec![],
+                },
+            })
+        };
+        let long = message("x".repeat(20_000));
+        let dispatch = line(Record::Dispatch {
+            id: "a".into(),
+            command: "pwd".into(),
+        });
+        let torn = "{\"event\":\"fin";
+        for (text, expected) in [
+            (String::new(), false),
+            (torn.into(), false),
+            (finish.clone(), false),
+            (format!("{finish}{torn}"), false),
+            (format!("{finish}{dispatch}"), true),
+            (format!("{dispatch}{finish}"), false),
+            (long.clone(), true),
+            (format!("{finish}{long}"), true),
+            (format!("{finish}{long}{torn}"), true),
+            (format!("{finish}{}{long}", message("short".into())), true),
+            (format!("{long}{finish}"), false),
+            (format!("{}{}", message("m".into()), "x".repeat(9000)), true),
+        ] {
+            fs::write(&path, &text)?;
+            assert_eq!(unfinished(&root, "s")?, expected, "{}", text.len());
+        }
+        Ok(fs::remove_dir_all(root)?)
+    }
 
     #[test]
     fn fork_inherits_goal_before_first_publication() -> Result<()> {

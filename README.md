@@ -134,6 +134,9 @@ Register `tny mcp` as a stdio server in your MCP client. Choose the workspace an
 | `tny_job` | `{"id":"JOB_ID"}` | Check `state`, `result` and `changes` from the same workspace. |
 | `tny_job` | `{"id":"JOB_ID","action":"diff"}` | Read the job's `patch` before applying it. |
 | `tny_job` | `{"id":"JOB_ID","action":"apply"}` | Write the changes to the workspace. `revert` undoes them and `retry` reruns a failed job. |
+| `tny_list` | `{}` | Find earlier sessions and jobs of the workspace, newest first. Pass `next_offset` as `offset` for older ones. |
+
+`tny_list` only reads. A session is `idle` or `unfinished`, which means a turn is still running or was cut off. A job whose worker died stays `running` until `tny jobs list` or `tny_job` looks at it.
 
 A foreground `tny_ask` can take many steps. Over stdio, a client that sends a `progressToken` gets a progress notification naming each command as it starts, including those of a foreground `tny delegate`. A client that falls thousands of commands behind misses some. HTTP replies stay plain JSON, so a `progressToken` has no effect there.
 

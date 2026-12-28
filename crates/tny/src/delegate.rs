@@ -11,7 +11,7 @@ use std::{
     os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::Path,
     sync::Arc,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 use tny_kernel::{
     controller,
@@ -388,6 +388,55 @@ fn remove(cfg: &Config, root: &Path, dir: &Path) -> Result<()> {
                 dir.display()
             )
         })
+}
+
+/// A saved job as a list shows it.
+pub struct Listed {
+    pub id: String,
+    pub title: String,
+    pub state: String,
+    pub updated: SystemTime,
+}
+
+/// The jobs of this workspace as saved. Unlike `jobs list` this takes no lock
+/// and writes nothing, so a job whose worker died can still show as running.
+pub fn list(cfg: &Config) -> Result<Vec<Listed>> {
+    let root = control::workspace_dir(cfg).join("jobs");
+    let mut list = Vec::new();
+    if !root.try_exists()? {
+        return Ok(list);
+    }
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let dir = entry.path();
+        let record = dir.join("job.json");
+        // Skip what is not a job, or one that is being created or removed.
+        let Ok(meta) = fs::metadata(&record) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let (id, title, state) = match Job::read(&dir) {
+            Ok(job) => {
+                let state = json!(job.state).as_str().unwrap_or_default().to_owned();
+                (job.id, journal::title(&job.task), state)
+            }
+            // Removed since the look above.
+            Err(_) if !record.is_file() => continue,
+            Err(_) => {
+                let id = entry.file_name().to_string_lossy().into_owned();
+                (id, String::new(), "unreadable".into())
+            }
+        };
+        list.push(Listed {
+            id,
+            title,
+            state,
+            updated: meta.modified()?,
+        });
+    }
+    Ok(list)
 }
 
 pub fn jobs(cfg: &Config, args: &[&str]) -> Result<Output> {

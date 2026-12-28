@@ -14,7 +14,7 @@ use axum::{
 };
 use rmcp::{
     RoleServer, ServiceExt,
-    handler::server::wrapper::Parameters,
+    handler::server::wrapper::{Json, Parameters},
     model::{CallToolResult, ProgressNotificationParam},
     schemars,
     service::RequestContext,
@@ -28,8 +28,13 @@ use rmcp::{
 };
 use serde::{Deserialize, Deserializer, Serialize, de::IntoDeserializer};
 use serde_json::json;
-use std::sync::Arc;
-use tny_kernel::{controller, store};
+use std::{
+    io::ErrorKind,
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use tny_kernel::{controller, journal, store};
 use tokio::{net::TcpListener, sync::mpsc};
 
 #[derive(Clone)]
@@ -52,13 +57,14 @@ struct Ask {
     /// Resume a foreground turn with an explicit saved session ID, not "last" or a job ID.
     /// Omit agent. Leave background unset or false. Omit session_id to start fresh.
     /// In ephemeral mode, session_id is null in the result and you cannot resume a session.
+    /// tny_list finds earlier session IDs.
     session_id: Option<String>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Job {
-    /// Job ID returned by tny_ask with background=true.
+    /// Job ID returned by tny_ask with background=true. tny_list finds earlier ones.
     id: String,
     /// show returns status. diff returns the patch. apply writes it to the workspace and revert
     /// undoes that. retry reruns a failed job. Review the diff before you apply.
@@ -95,6 +101,106 @@ impl Action {
     }
 }
 
+const PAGE: usize = 20;
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct List {
+    /// The next_offset of the page before. Leave out for the newest work.
+    #[serde(default)]
+    offset: u64,
+}
+
+#[derive(Serialize, schemars::JsonSchema)]
+struct Page {
+    /// Newest first.
+    items: Vec<Item>,
+    /// The offset of the next page, or null at the end.
+    next_offset: Option<u64>,
+    /// Says that saved session files could not be read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    warning: Option<String>,
+}
+
+#[derive(Serialize, schemars::JsonSchema)]
+struct Item {
+    /// session or job.
+    kind: &'static str,
+    /// For tny_ask as session_id, or for tny_job as id.
+    id: String,
+    /// The start of the first prompt.
+    title: String,
+    /// A session is idle or unfinished. A job is queued, running, failed, done, applying, applied,
+    /// reverting or unreadable.
+    state: String,
+    /// UTC time of a session's last prompt or a job's last change.
+    updated: String,
+}
+
+/// UTC in whole seconds. A time past the year 9999 is shown as its last second.
+fn utc(time: SystemTime) -> Result<String> {
+    let seconds = time
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let seconds = seconds.min(253_402_300_799) as i64;
+    Ok(OffsetDateTime::from_unix_timestamp(seconds)?.format(&Rfc3339)?)
+}
+
+/// One page of the workspace's sessions and jobs. Reads only and takes no lock.
+fn list(cfg: &Config, offset: u64) -> Result<Page> {
+    let jobs = delegate::list(cfg)?;
+    let (sessions, error, damaged) = journal::readable(&cfg.root, &cfg.workspace().key())?;
+    let mut unread = error.is_some() || damaged;
+    let sessions = sessions.into_iter().map(|s| {
+        let listed = delegate::Listed {
+            id: s.id,
+            title: s.title,
+            state: String::new(),
+            updated: UNIX_EPOCH + Duration::from_micros(s.updated),
+        };
+        ("session", listed)
+    });
+    let mut all: Vec<_> = sessions
+        .chain(jobs.into_iter().map(|job| ("job", job)))
+        .collect();
+    all.sort_by(|(_, a), (_, b)| (b.updated, &b.id).cmp(&(a.updated, &a.id)));
+    let start = usize::try_from(offset).unwrap_or(usize::MAX);
+    let next_offset = (start.saturating_add(PAGE) < all.len()).then(|| offset + PAGE as u64);
+    let mut items = Vec::new();
+    for (kind, mut listed) in all.into_iter().skip(start).take(PAGE) {
+        // Only the sessions on this page need their journal read.
+        if kind == "session" {
+            listed.state = match journal::unfinished(&cfg.root, &listed.id) {
+                Ok(true) => "unfinished".into(),
+                Ok(false) => "idle".into(),
+                // Removed since it was found.
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(_) => {
+                    unread = true;
+                    "idle".into()
+                }
+            };
+        }
+        items.push(Item {
+            kind,
+            id: listed.id,
+            title: tny_ui::clean(&listed.title),
+            state: listed.state,
+            updated: utc(listed.updated)?,
+        });
+    }
+    // The session may be another workspace's, so this names no ID or path.
+    let warning = unread.then(|| {
+        "Some saved session files could not be read, so this list may be incomplete.".into()
+    });
+    Ok(Page {
+        items,
+        next_offset,
+        warning,
+    })
+}
+
 #[tool_router(server_handler)]
 impl Server {
     /// Ask Tiny to work in the server workspace. Can execute commands and edit files.
@@ -113,6 +219,18 @@ impl Server {
     #[tool]
     async fn tny_job(&self, Parameters(job): Parameters<Job>) -> Result<CallToolResult, String> {
         self.job(job).await.map_err(|e| format!("{e:#}"))
+    }
+
+    /// Find earlier sessions and background jobs of the server workspace, newest first, 20 per page.
+    /// Pass a session's id to tny_ask as session_id to continue it, and a job's id to tny_job.
+    /// A session is idle when no turn is under way. It is unfinished when a turn is still running
+    /// or was cut off.
+    #[tool(annotations(read_only_hint = true))]
+    async fn tny_list(
+        &self,
+        Parameters(List { offset }): Parameters<List>,
+    ) -> Result<Json<Page>, String> {
+        self.list(offset).await.map_err(|e| format!("{e:#}"))
     }
 }
 
@@ -135,6 +253,12 @@ fn running(command: &str) -> String {
 }
 
 impl Server {
+    async fn list(&self, offset: u64) -> Result<Json<Page>> {
+        ensure!(!self.cfg.ephemeral, "listing disabled in ephemeral mode");
+        let cfg = self.cfg.clone();
+        tokio::task::spawn_blocking(move || list(&cfg, offset).map(Json)).await?
+    }
+
     async fn job(&self, Job { id, action }: Job) -> Result<CallToolResult> {
         ensure!(
             !self.cfg.confirm || matches!(action, Action::Show | Action::Diff),
