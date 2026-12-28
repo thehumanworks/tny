@@ -1859,6 +1859,31 @@ def test_options_only_tighten():
             patient(client, prompt="do 1", session_id=session)
             assert (project / "log").read_text() == "ran\n"
 
+            # A job cannot run with either option, so it is refused and not run without.
+            provider.take()
+            before = saved_state(env)
+            for call in ({"permission_mode": "ask"}, {"ephemeral": True}):
+                result = patient(client, prompt="do 1", background=True, **call)
+                refused(result, "saved local workspace in auto permission mode")
+                assert saved_state(env) == before and not provider.take(), call
+
+
+def test_no_default_model():
+    """A server without a model says so, and a resumed call needs one as well."""
+    with workspace() as (provider, project, env):
+        chosen = ("--provider", "local", "--base-url", env["OPENAI_BASE_URL"])
+        with server(project, env, *chosen) as process:
+            client = Client(process)
+            hello = client.reply(client.send("initialize", **HELLO))
+            client.write(method="notifications/initialized")
+            assert "No default model is set" in hello["instructions"], hello
+            first = patient(client, prompt="do 0", model="next-mini")
+            session = first["structuredContent"]["session_id"]
+            assert len(provider.take()) == 1
+            result = patient(client, prompt="do 0", session_id=session)
+            refused(result, "select a model")
+            assert not provider.take()
+
 
 def test_key_stays():
     """A call cannot choose where the key goes, and nor can a later settings file."""
@@ -2004,7 +2029,8 @@ def test_job_options():
         cli(project, env, "jobs", "retry", ident)
         assert attempt(ident, 4) == ("failed", first)
         changed = env | {"OPENAI_MODEL": "later", "OPENAI_CONTEXT_WINDOW": "800"}
-        cli(project, changed, "jobs", "retry", other)
+        # The limit of a server is none for the command line.
+        cli(project, changed, "jobs", "retry", other, "--max-steps", "1")
         assert attempt(other, 3) == ("failed", plain)
         # A flag on the command line has the last word there.
         cli(project, env, "jobs", "retry", ident, "--model", "mine")
@@ -2030,11 +2056,11 @@ def test_job_options():
         assert state == "failed" and len(requests) == 2, (state, requests)
         assert requests[0] == first[0]
 
-        # Records from before this feature have no settings.
+        # Records from before this feature have no settings, so any server may retry.
         record = next(Path(env["HOME"]).glob(f".tny/**/jobs/{other}/job.json"))
         old = json.loads(record.read_text())
         record.write_text(json.dumps({name: old[name] for name in RECORD}))
-        with server(project, env) as process:
+        with server(project, env, "--max-steps", "4") as process:
             job(connect(process), other, action="retry")
         _, requests = attempt(other, 4)
         assert len(requests) == 4 and requests[0] == plain[0], requests
@@ -2161,6 +2187,10 @@ def test_attach():
             refused(result, "background")
             assert saved_state(env) == before and not provider.take()
 
+        # Only callers are kept to the workspace, not the person at the command line.
+        cli(project, env, "ask", "--ephemeral", "--attach", str(outside), "do 0")
+        assert "input_image" in str(provider.take())
+
         # Ask mode refuses the commands that could read a file, and the answer
         # does not tell whether one is there. A remote workspace is elsewhere.
         for mode in (("--permission-mode", "ask"), ("--remote", "host")):
@@ -2256,6 +2286,7 @@ if __name__ == "__main__":
     test_option_schema()
     test_options_match_cli()
     test_options_only_tighten()
+    test_no_default_model()
     test_key_stays()
     test_key_is_not_quoted()
     test_job_options()

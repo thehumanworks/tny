@@ -152,7 +152,7 @@ For other clients, register `tny mcp` as a stdio server yourself. Choose the wor
 
 A foreground `tny_ask` can take many steps. Over stdio, a client that sends a `progressToken` gets a progress notification naming each command as it starts, including those of a foreground `tny delegate`. A client that falls thousands of commands behind misses some. HTTP replies stay plain JSON, so a `progressToken` has no effect there.
 
-A `tny_ask` call can also set these options, which mean the same as the flags of `tny ask`. The server's flags are the defaults, and its instructions name the provider and default model.
+A `tny_ask` call can also set these options, which mean the same as the flags of `tny ask`. The server's flags are the defaults, and its instructions name the provider and default model. If none is set, every call must pass `model`, also on resume.
 
 | Option | What a call may choose |
 | --- | --- |

@@ -277,12 +277,14 @@ impl ServerHandler for Server {
         let Config {
             provider, model, ..
         } = &*self.cfg;
+        let default = if model.trim().is_empty() {
+            ". No default model is set, so every call must pass model, also on resume.".into()
+        } else {
+            format!(" and, unless a call sets another, the model {model}.")
+        };
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("tny", env!("CARGO_PKG_VERSION")))
-            .with_instructions(format!(
-                "tny_ask uses the {provider} provider and, unless a call sets another, \
-                 the model {model}."
-            ))
+            .with_instructions(format!("tny_ask uses the {provider} provider{default}"))
     }
 }
 
