@@ -451,6 +451,28 @@ async function test() {
     assert.equal(output(2), 'exit: 0\nuse repeat.sh')
     await context(false, true)
     await context(true, true)
+    // Without a reported count, the meter estimates a third of all that is sent.
+    commands = []
+    requests = []
+    await run(binary, ['ask', '--json', 'x'.repeat(9000)], opts)
+    const sent = requests[0].instructions.length + 9000
+    const estimate = 3 * Number(meter(0).match(/~(\d+)\//)[1])
+    assert.ok(estimate >= sent && estimate < sent + 1500, `${estimate} for ${sent}`)
+    const mine = `return function(e)
+      if #e.commands > 0 then return {run=e.commands} end
+      if e.kind == "reply" then return {answer=e.text} end
+      return {infer=true}
+    end -- mine`
+    const apply = `tny agent apply <<'LUA'\n${mine}\nLUA`
+    await ask([
+        "tny agent define probe 'Probe words'", 'tny agent list', 'tny agent show probe',
+        apply, 'tny agent show', 'tny agent rollback', 'tny agent show',
+        apply, 'tny agent reset', 'tny agent show',
+    ])
+    assert.match(output(2), /probe/)
+    assert.match(output(3), /Probe words/)
+    assert.match(output(5), /-- mine/)
+    for (const i of [7, 10]) assert.doesNotMatch(output(i), /-- mine|error:/)
     for (const wire of ['chat', 'responses']) await pressure(wire)
     await assert.rejects(run(binary, ['--context-window', '0', 'status'], opts), /positive/)
 

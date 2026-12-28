@@ -762,6 +762,51 @@ mod tests {
     }
 
     #[test]
+    fn choosing_context_changes_what_the_model_is_sent() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("tny-test-{}", id()?));
+        let user = |text: String| Message::User {
+            text,
+            media: vec![],
+        };
+        let texts = |s: &Session| {
+            let history = s.history().into_iter();
+            history.map(|m| m.text().to_owned()).collect::<Vec<_>>()
+        };
+        let mut s = Session::open(&root, "here", "s", false)?;
+        s.message(user("one".into()))?;
+        s.message(Message::Assistant {
+            text: "ok".into(),
+            calls: vec![],
+            replay: None,
+        })?;
+        s.message(user("two".into()))?;
+        assert_eq!(s.turns(), 2);
+        let child = s.fork(&root, "note".into(), &[0, 2])?;
+        let child = Session::resume(&root, "here", &child)?;
+        assert_eq!(texts(&child), ["note", "one", "two"]);
+        s.focus(String::new(), &[0])?;
+        assert_eq!(texts(&s), ["one"]);
+        assert!(s.active(0) && !s.active(2));
+
+        let long = s.preview("y".repeat(9000))?;
+        let (_, key) = long.rsplit_once('@').unwrap();
+        assert_eq!(s.blob(key)?, "y".repeat(9000));
+        let original = s.source().to_owned();
+        s.install(&format!("{original}\n-- mine"))?;
+        s.rollback()?;
+        assert_eq!(s.source(), original);
+
+        // Peers see the end of a long conversation.
+        s.message(user("a".repeat(10_000)))?;
+        s.message(user("b".repeat(10_000)))?;
+        let recent = transcript(&root, "s")?;
+        assert!(recent.len() > 15_000 && recent.len() <= 16_000);
+        assert!(recent.ends_with("bbb\n"));
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
     fn list_skips_stray_files() -> Result<()> {
         let root = std::env::temp_dir().join(format!("tny-test-{}", id()?));
         let mut s = Session::open(&root, "here", "s", false)?;
