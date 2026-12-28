@@ -449,6 +449,64 @@ def test_interrupted_session_removal():
     )
 
 
+def test_unreadable_session():
+    """A folder in place of the metadata fails to be read, for root as well."""
+    commands = []
+
+    def fixture(h):
+        h.body()
+        if commands:
+            call(h, commands.pop())
+        else:
+            answer(h, "ok")
+
+    with service(fixture) as (root, env):
+        good = ask(root, env, "good")["session_id"]
+        bad = ask(root, env, "bad")["session_id"]
+        info = root / ".tny/runs" / bad / "session.json"
+        info.unlink()
+        info.mkdir()
+
+        def refused(*args):
+            return cli(root, env, *args, status=1).stderr.decode()
+
+        # It could be the latest one, so nothing is left out or picked instead.
+        for args in (["sessions"], ["ask", "--continue", "more"], ["session", "last"]):
+            assert f"{bad}/session.json" in refused(*args), args
+        # Its own name leads to the reason, and any other name does not.
+        for args in (
+            ["session"],
+            ["agent", "show", "--resume"],
+            ["sessions", "remove"],
+        ):
+            error = refused(*args, bad)
+            assert f"{bad}/session.json" in error and "unknown" not in error, error
+            error = refused(*args, "missing")
+            assert "unknown session" in error and bad not in error, error
+        assert info.is_dir()
+        assert ask(root, env, "--resume", good, "more")["session_id"] == good
+        # So do the commands that name a peer or a chat.
+        for command, expected in [
+            (f"tny peer recall {good}", "User · good"),
+            (f"tny peer send {good} hello", "sent"),
+            ("tny peer recall missing", "unknown peer"),
+            ("tny peer send last hello", "unknown peer"),
+        ]:
+            commands.append(command)
+            called = ask(root, env, "--resume", good, "go")["tool_calls"][0]
+            assert expected in called["output"], called
+            assert bad not in called["output"], called
+        with terminal(BIN, root, env) as t:
+            t.send("/resume missing\r")
+            t.expect("unknown session")
+            t.send("/recall missing\r")
+            t.expect("unknown peer")
+            t.send(f"/resume {good}\r")
+            t.expect(f"> /resume {good}")
+            assert bad not in t.screen()
+    print("ok  a session that cannot be read is reported and hides no named one")
+
+
 def test_failed_session_removal():
     with service(lambda h: answer(h, "ok")) as (root, env):
         session = ask(root, env, "hello")["session_id"]
@@ -803,6 +861,18 @@ def test_messages():
             and u["output_tokens"] == 18
             and u["cache_hit_percent"] == 50
         ), u
+        # An attachment that the wire cannot carry is refused before it is saved.
+        saved = cli(root, env, "sessions", "--json").stdout
+        (root / "clip.wav").write_bytes(b"mock audio")
+        line = ["ask", "--provider", "anthropic", "--attach", "clip.wav", "hear"]
+        refused = cli(root, env, *line, status=1)
+        assert b"unsupported audio/wav" in refused.stderr
+        # Nor does a pipe without a writer hold it up.
+        os.mkfifo(root / "pipe.png")
+        line = ["ask", "--provider", "anthropic", "--attach", "pipe.png", "look"]
+        refused = cli(root, env, *line, status=1)
+        assert b"expected a regular file" in refused.stderr
+        assert cli(root, env, "sessions", "--json").stdout == saved and len(rounds) == 2
     print("ok  Anthropic Rust SDK stream, image, tool exchange and cache accounting")
 
 
@@ -1295,6 +1365,7 @@ if __name__ == "__main__":
     test_continue()
     test_remove_session()
     test_interrupted_session_removal()
+    test_unreadable_session()
     test_failed_session_removal()
     test_controller_steps()
     test_definitions()

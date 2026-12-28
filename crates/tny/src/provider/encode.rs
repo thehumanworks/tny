@@ -4,7 +4,7 @@ use anyhow::{Result, bail, ensure};
 use serde_json::{Value as V, json};
 use tny_kernel::journal::{Media, Message};
 
-fn part(wire: Wire, media: &Media, video: Option<&String>) -> Result<V> {
+pub fn part(wire: Wire, media: &Media, video: Option<&String>) -> Result<V> {
     let Media { name, mime, data } = media;
     let url = || format!("data:{mime};base64,{data}");
     Ok(match (wire, mime.split('/').next().unwrap_or("")) {
@@ -26,7 +26,8 @@ fn part(wire: Wire, media: &Media, video: Option<&String>) -> Result<V> {
         (Wire::Responses, "video") => {
             json!({"type":"input_text","text":format!("[Previously attached video: {name}. Ask to attach again to inspect.]")})
         }
-        _ => bail!("unsupported {mime} attachment on {wire:?}"),
+        (Wire::Chat, _) => bail!("unsupported {mime} attachment on Chat, use images, WAV or MP3"),
+        _ => bail!("unsupported {mime} attachment on {wire:?}, use images"),
     })
 }
 

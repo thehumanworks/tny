@@ -1,11 +1,13 @@
 """Goals across the real CLI, terminal, supervisor and v1 socket."""
 
 import fcntl
+import hashlib
 import json
 import pathlib
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 from loopback_ssh import loopback
@@ -80,10 +82,11 @@ def test_foreground_goals():
 
 def test_goal_steps():
     requests = 0
+    efforts = set()
 
     def fixture(h):
         nonlocal requests
-        h.body()
+        efforts.add(json.dumps(h.body().get("reasoning")))
         requests += 1
         if requests == 1:
             answer(h, '{"steps":[{"task":"inspect"}]}')
@@ -96,9 +99,19 @@ def test_goal_steps():
 
     with service(fixture) as (root, env):
         goal = goals(root, env, "add", "long worker")
-        cli(root, env, "goals", "run")
-        assert goals(root, env, "show", goal["id"])["phase"] == "done"
+        agent = root / "worker.lua"
+        agent.write_bytes(cli(root, env, "agent", "show").stdout + b"\n-- worker")
+        cli(root, env, "goals", "run", "--agent", agent)
+        done = goals(root, env, "show", goal["id"])
+        assert done["phase"] == "done"
         assert requests == 19
+        # Only the worker runs the given controller, and no stage changes it.
+        plan, work, check = (run["metrics"] for run in done["runs"])
+        given = hashlib.sha256(agent.read_bytes()).hexdigest()
+        assert work["controller"] == given != plan["controller"] == check["controller"]
+        assert not any(m["changed"] for m in (plan, work, check))
+        # A compatible endpoint gets no automatic effort upgrade.
+        assert len(efforts) == 1, efforts
 
         requests = 0
         goal = goals(root, env, "add", "limited worker")
@@ -106,6 +119,8 @@ def test_goal_steps():
         result = goals(root, env, "show", goal["id"])
         assert result["phase"] == "blocked" and "step limit reached" in result["update"]
         assert requests == 3
+        resumed = goals(root, env, "resume", goal["id"], "keep", "going")
+        assert (resumed["phase"], resumed["guidance"]) == ("queued", "keep going")
     print("ok  goal workers can exceed 16 requests and inherit the supervisor limit")
 
 
@@ -158,7 +173,8 @@ def test_delegation():
         assert (root / "greeting").read_text() == "Hello!\n"
         assert len({run["session"] for run in result["runs"]}) == 6
         prefix = requests[1]["instructions"]
-        assert "tny goals add" not in prefix
+        assert "tny goals add" not in prefix and "tny delegate NAME" not in prefix
+        assert "Recent session titles" not in json.dumps(requests[2:])
         assert instructions.strip() in prefix
         assert all(req["instructions"] == prefix for req in requests[1:])
         shared = requests[1]["input"][0]["content"].split("</tny-context>")[0]
@@ -300,6 +316,9 @@ def test_interrupted_worker(cancel=False):
         assert goals(root, env, "show", second["id"])["phase"] == "queued"
         recovered = goals(root, env, "show", goal["id"])
         check_pause(root, env, recovered, restart.stderr)
+        # Run from the workspace, the command needs no --cwd.
+        command = f"tny session {recovered['runs'][-1]['session']}"
+        assert command in restart.stderr.decode().splitlines()
         # The pause keeps the interrupted run, even once the goal is cancelled.
         session = recovered["runs"][-1]["session"]
         kept = cli(root, env, "sessions", "remove", session, status=1)
@@ -452,6 +471,31 @@ def test_service():
                 assert server.wait(timeout=10) == 0
         assert not path.exists()
     print("ok  socket SDK, ownership, recurring goals and pinned routes")
+
+
+def test_cancel_running_turn():
+    started, release = threading.Event(), threading.Event()
+
+    def fixture(h):
+        h.body()
+        started.set()
+        release.wait(30)
+        h.close_connection = True
+
+    with service(fixture) as (root, env):
+        goal = goals(root, env, "add", "wait for the model")
+        with subprocess.Popen(
+            [BIN, "goals", "run"], env=env, cwd=root, stdout=subprocess.DEVNULL
+        ) as supervisor:
+            try:
+                assert started.wait(10)
+                goals(root, env, "cancel", goal["id"])
+                # The model has not answered, and will not for a while.
+                assert supervisor.wait(timeout=10) == 0
+            finally:
+                supervisor.kill()
+                release.set()
+    print("ok  cancelling a goal ends the turn that is running it")
 
 
 def test_cancel_warning():
@@ -727,6 +771,7 @@ if __name__ == "__main__":
     test_interrupted_worker(cancel=True)
     test_effort()
     test_service()
+    test_cancel_running_turn()
     test_cancel_warning()
     test_routine_due()
     test_previous_cycle()

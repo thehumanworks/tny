@@ -7,7 +7,6 @@
 /.worktrees/
 .claude/worktrees
 .cursor/hooks/state/
-agents/out
 *.dSYM/
 *.swp
 .DS_Store
@@ -23,4 +22,5 @@ __pycache__/
 *.pyc
 
 /target/
+/mutants.out*/
 .direnv

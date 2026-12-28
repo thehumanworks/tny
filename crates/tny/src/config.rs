@@ -2,6 +2,7 @@ use crate::auth::{Auth, OPENAI, Registration};
 use anyhow::{Context, Result, bail, ensure};
 use clap::Parser;
 use reqwest::Client;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     env,
@@ -24,9 +25,8 @@ pub struct Args {
     /// openai, anthropic or a compatible provider
     #[arg(long)]
     pub provider: Option<String>,
-    /// OpenAI defaults to gpt-6.3-astra
-    #[arg(long)]
-    pub model: Option<String>,
+    #[command(flatten)]
+    pub options: Options,
     // Legacy file-only option also supports extensionless paths and resumed sessions.
     #[arg(long, hide = true)]
     pub harness: Option<PathBuf>,
@@ -45,6 +45,9 @@ pub struct Args {
     /// HTTP bind port (default 8080, 0 selects an available port)
     #[arg(long, requires = "http")]
     pub port: Option<u16>,
+    /// Show what mcp install would run, without changing settings
+    #[arg(long)]
+    pub dry_run: bool,
     /// Use this project's agent or MCP configuration
     #[arg(long, conflicts_with = "global")]
     pub project: bool,
@@ -56,9 +59,6 @@ pub struct Args {
     pub agent: Option<String>,
     #[arg(long,value_parser=["chat","responses","messages"])]
     pub wire_api: Option<String>,
-    /// Set the model’s reasoning effort
-    #[arg(long)]
-    pub effort: Option<String>,
     /// Override the provider endpoint
     #[arg(long)]
     pub base_url: Option<String>,
@@ -89,18 +89,12 @@ pub struct Args {
     /// Stream native UI JSON lines for a literal piped prompt. Commands are denied.
     #[arg(long, conflicts_with_all = ["json", "attach"])]
     pub ui: bool,
-    /// Limit steps per turn (model requests or independent Lua batches). Zero means unlimited.
-    #[arg(long, default_value_t = 0)]
-    pub max_steps: usize,
     /// Let goal planners see up to six recent foreground session titles
     #[arg(long)]
     pub goal_activity: bool,
     /// Review each command with ask. Defaults to auto.
     #[arg(long,value_parser=["ask","auto"])]
     pub permission_mode: Option<String>,
-    /// Set the context budget in tokens
-    #[arg(long)]
-    pub context_window: Option<usize>,
     /// Print the sign-in link without opening a browser
     #[arg(long)]
     pub no_browser: bool,
@@ -124,6 +118,24 @@ pub struct Args {
     pub voice_model: Option<String>,
     #[arg(value_name = "COMMAND")]
     pub words: Vec<String>,
+}
+
+// The flags that one MCP call can also choose and that a job keeps. A doc
+// comment here would become the text of --help.
+#[derive(clap::Args, Clone, Debug, Default, Deserialize, Serialize)]
+pub struct Options {
+    /// OpenAI defaults to gpt-6.3-astra
+    #[arg(long)]
+    pub model: Option<String>,
+    /// Set the model’s reasoning effort
+    #[arg(long)]
+    pub effort: Option<String>,
+    /// Limit steps per turn (model requests or independent Lua batches). Zero, the default, means unlimited.
+    #[arg(long)]
+    pub max_steps: Option<usize>,
+    /// Set the context budget in tokens
+    #[arg(long)]
+    pub context_window: Option<usize>,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq, Debug)]
@@ -177,6 +189,11 @@ pub struct Config {
     pub max_steps: usize,
     pub confirm: bool,
     pub window: usize,
+    /// The most that a caller of this MCP server can choose. Zero steps means no limit.
+    steps_limit: usize,
+    window_limit: usize,
+    /// Flags of a `tny jobs` command, which win over what a job kept.
+    pub flags: Options,
     pub remote: Option<String>,
     pub remote_cwd: Option<String>,
 }
@@ -191,6 +208,47 @@ impl Credentials {
             Self::Key(k) => Ok(k.clone()),
             Self::Account(r) => r.token().await,
         }
+    }
+}
+
+fn endpoint(base: &str) -> Result<()> {
+    let parsed = url::Url::parse(base).context("set a provider base URL")?;
+    ensure!(
+        matches!(parsed.scheme(), "http" | "https")
+            && parsed.host().is_some()
+            && parsed.username().is_empty()
+            && parsed.password().is_none()
+            && parsed.query().is_none()
+            && parsed.fragment().is_none(),
+        "invalid base URL"
+    );
+    Ok(())
+}
+
+impl Args {
+    /// Refuse values that Config refuses in any project, environment and settings.json.
+    pub fn check(&self) -> Result<()> {
+        if let Some(name) = &self.provider {
+            store::name(name)?;
+        }
+        if let Some(base) = &self.base_url {
+            endpoint(base)?;
+        }
+        ensure!(
+            self.options.context_window != Some(0),
+            "context window must be positive"
+        );
+        let cwd = self.cwd.clone().unwrap_or_default();
+        ensure!(
+            cwd.is_relative() || cwd.is_dir(),
+            "invalid project directory"
+        );
+        tny_kernel::terminal::Workspace {
+            cwd,
+            remote: self.remote.clone(),
+            remote_cwd: self.remote_cwd.clone(),
+        }
+        .validate()
     }
 }
 
@@ -231,7 +289,8 @@ impl Config {
             ),
             _ => ("", "chat", ""),
         };
-        let model = args
+        let given = &args.options;
+        let model = given
             .model
             .clone()
             .or_else(|| setting("model"))
@@ -243,16 +302,7 @@ impl Config {
             .unwrap_or_else(|| default_base.into())
             .trim_end_matches('/')
             .to_string();
-        let parsed = url::Url::parse(&base).context("set a provider base URL")?;
-        ensure!(
-            matches!(parsed.scheme(), "http" | "https")
-                && parsed.host().is_some()
-                && parsed.username().is_empty()
-                && parsed.password().is_none()
-                && parsed.query().is_none()
-                && parsed.fragment().is_none(),
-            "invalid base URL"
-        );
+        endpoint(&base)?;
         let wire = match args
             .wire_api
             .clone()
@@ -268,11 +318,17 @@ impl Config {
         let key_name = format!("{stem}_API_KEY");
         let http = Http::default();
         let auth = Auth::new(root.join("auth/openai"), http.clone())?;
-        let window = args
+        let window = given
             .context_window
             .or_else(|| setting("context_window")?.parse().ok())
-            .or_else(|| profile["context_window"].as_u64().map(|n| n as usize))
-            .unwrap_or(258000);
+            .or_else(|| profile["context_window"].as_u64().map(|n| n as usize));
+        let max_steps = given.max_steps.unwrap_or(0);
+        let command = args.words.first().map(String::as_str);
+        let (steps_limit, window_limit) = match command {
+            Some("mcp") => (max_steps, window.unwrap_or(usize::MAX)),
+            _ => (0, usize::MAX),
+        };
+        let window = window.unwrap_or(258000);
         ensure!(window > 0, "context window must be positive");
         Ok(Self {
             goal_activity: args.goal_activity,
@@ -280,8 +336,8 @@ impl Config {
             delegated: false,
             job_instructions: None,
             pins: tny_kernel::goals::Pins {
-                model: args.model.clone(),
-                effort: args.effort.clone(),
+                model: given.model.clone(),
+                effort: given.effort.clone(),
             },
             strong: tny_kernel::goals::Pins {
                 model: setting("strong_model"),
@@ -299,7 +355,7 @@ impl Config {
                 .clone()
                 .or_else(|| var("TNY_VOICE_MODEL"))
                 .unwrap_or_else(|| "gpt-realtime-2.1".into()),
-            effort: args
+            effort: given
                 .effort
                 .clone()
                 .or_else(|| setting("effort"))
@@ -310,12 +366,61 @@ impl Config {
             http,
             provider,
             window,
+            steps_limit,
+            window_limit,
+            // An agent's own `tny jobs` command has none, whatever its turn was given.
+            flags: match command {
+                Some("jobs") => given.clone(),
+                _ => Options::default(),
+            },
             ephemeral: args.ephemeral,
-            max_steps: args.max_steps,
+            max_steps,
             confirm: args.permission_mode.as_deref() == Some("ask"),
             remote: args.remote.clone(),
             remote_cwd: args.remote_cwd.clone(),
         })
+    }
+    /// All that a job started now has to keep.
+    pub fn options(&self) -> Options {
+        // No job runs with a blank value or a NUL, so a retry uses the setting of its time.
+        let usable =
+            |s: &str| Some(s.to_owned()).filter(|s| !s.trim().is_empty() && !s.contains('\0'));
+        Options {
+            model: usable(&self.model),
+            effort: usable(self.effort.as_deref().unwrap_or("default")),
+            max_steps: Some(self.max_steps),
+            context_window: Some(self.window),
+        }
+    }
+    /// This configuration with the settings of one call or job.
+    pub fn with(&self, options: &Options) -> Result<Self> {
+        let mut cfg = self.clone();
+        // Pins too, or goals added during the turn would not keep them.
+        if let Some(model) = &options.model {
+            cfg.model.clone_from(model);
+            cfg.pins.model = Some(model.clone());
+        }
+        if let Some(effort) = &options.effort {
+            cfg.effort = Some(effort.clone()).filter(|s| s != "default");
+            cfg.pins.effort = Some(effort.clone());
+        }
+        if let Some(steps) = options.max_steps {
+            let limit = self.steps_limit;
+            ensure!(
+                limit == 0 || (1..=limit).contains(&steps),
+                "max_steps must be from 1 to {limit}, the server's --max-steps"
+            );
+            cfg.max_steps = steps;
+        }
+        if let Some(window) = options.context_window {
+            let limit = self.window_limit;
+            ensure!(
+                (1..=limit).contains(&window),
+                "context_window must be from 1 to {limit} tokens of context"
+            );
+            cfg.window = window;
+        }
+        Ok(cfg)
     }
     pub fn provider_args(&self) -> Vec<String> {
         let wire = match self.wire {
@@ -377,5 +482,44 @@ impl Config {
             return self.auth.status();
         }
         Ok(format!("set {}", self.key_name))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(flags: &str) -> Config {
+        let args = Args::parse_from(flags.split(' '));
+        Config::new(&args, env::temp_dir().join("tny-no-home")).unwrap()
+    }
+
+    #[test]
+    fn a_call_stays_within_the_limits_of_the_server() {
+        let steps = |max_steps| Options {
+            max_steps: Some(max_steps),
+            ..Options::default()
+        };
+        let window = |context_window| Options {
+            context_window: Some(context_window),
+            ..Options::default()
+        };
+
+        let limited = config("tny mcp --max-steps 3 --context-window 9000");
+        for allowed in [steps(1), steps(3), window(1), window(9000)] {
+            assert!(limited.with(&allowed).is_ok());
+        }
+        for refused in [steps(0), steps(4), window(0), window(9001)] {
+            assert!(limited.with(&refused).is_err());
+        }
+        let cfg = limited.with(&steps(2)).unwrap();
+        assert_eq!((cfg.max_steps, cfg.window), (2, 9000));
+
+        // Neither no step limit nor the built-in window limits a call.
+        let open = config("tny mcp --max-steps 0");
+        assert!(open.with(&steps(0)).is_ok());
+        assert!(open.with(&steps(1000)).is_ok());
+        assert!(open.with(&window(1_000_000)).is_ok());
+        assert!(open.with(&window(0)).is_err());
     }
 }

@@ -9,7 +9,7 @@ import sys
 import time
 
 from loopback_ssh import loopback
-from programmable import BIN, service, terminal
+from programmable import BIN, PNG, service, terminal
 from terminal import point, tap
 
 
@@ -892,6 +892,21 @@ def test_live_slider():
     )
 
 
+def test_attach():
+    """A file that no request can carry is refused before a message holds it."""
+    with service(Stream()) as (root, env):
+        project = root / "project"
+        project.mkdir()
+        (project / "clip.wav").write_bytes(b"mock audio")
+        (root / "outside.png").write_bytes(PNG)
+        with terminal(BIN, project, env, "--provider", "anthropic") as t:
+            t.send("/attach clip.wav\r")
+            assert "◈ clip.wav" not in t.expect("unsupported audio/wav")
+            # The person may attach files from anywhere.
+            t.send("/attach ../outside.png\r")
+            t.expect("◈ outside.png")
+
+
 def test_comparison():
     reply = Stream()
     with service(reply) as (root, env), terminal(BIN, root, env, cols=84, rows=21) as t:
@@ -954,6 +969,7 @@ if __name__ == "__main__":
     test_live_slider()
     test_comparison()
     test_card_keys()
+    test_attach()
     test_paragraph()
     test_fullscreen()
     for alternate in (True, False):

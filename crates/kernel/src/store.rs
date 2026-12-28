@@ -135,3 +135,14 @@ fn leftover_is_harmless() -> Result<()> {
     assert_eq!(text?.as_deref(), Some("text"));
     Ok(())
 }
+
+#[test]
+fn a_swap_the_system_cannot_do_is_not_an_error() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!("tny-swap-{}", journal::id()?));
+    fs::create_dir_all(dir.join("inside"))?;
+    // Refused with the same error as on a filesystem that cannot swap.
+    let swapped = rename_keeping(&dir, &dir.join("inside"), true);
+    fs::remove_dir_all(dir)?;
+    assert!(!swapped?);
+    Ok(())
+}

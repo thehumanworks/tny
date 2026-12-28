@@ -435,6 +435,33 @@ mod tests {
         assert!(show.contains(&format!("Warning: {CANCELLED_DURING_EXECUTION} Session: s")));
         assert_eq!(show.matches(CANCELLED_DURING_EXECUTION).count(), 1);
         assert!(show.ends_with("requests: unknown  tokens: unknown"));
+        // Anything else about the goal or its last run means no warning.
+        for (at, value) in [
+            ("/phase", json!("done")),
+            ("/update", json!("other")),
+            ("/runs/0/report", json!("other")),
+            ("/runs/0/stage", json!("done")),
+            ("/runs/0/finished", json!(null)),
+            ("/runs/0/metrics", json!({})),
+            ("/runs/0/passed", json!(true)),
+        ] {
+            let mut other = goal.clone();
+            other["runs"][0]["passed"] = json!(false);
+            *other.pointer_mut(at).unwrap() = value;
+            let show = display_result(&other, true, |_| unreachable!()).unwrap();
+            assert!(!show.contains("Warning:"), "{at}");
+        }
+    }
+
+    #[test]
+    fn details_tick_off_finished_steps_and_show_the_latest_report() {
+        let goal = json!({"id":"g", "phase":"ready", "text":"t", "completed":1,
+            "plan":[{"task":"a"}, {"task":"b"}],
+            "runs":[{"stage":"working", "session":"w", "report":"did a"}]});
+        let show = display_result(&goal, true, |_| unreachable!()).unwrap();
+        for part in ["g  ready 1/2  t", "[x] a", "[ ] b", "did a"] {
+            assert!(show.contains(part), "{part}: {show}");
+        }
     }
 
     #[test]

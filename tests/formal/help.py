@@ -8,7 +8,7 @@ import sys
 COMMANDS = "ask voice login logout status session models delegate __worker"
 AGENTS = "list show save define sync extend"
 GROUPS = {
-    "mcp": "add list remove trust untrust login logout tools call resources templates read prompts prompt",
+    "mcp": "install add list remove trust untrust login logout tools call resources templates read prompts prompt",
     "agent": AGENTS,
     "harness": AGENTS,
     "goals": "add every list show cancel resume serve run api memory keep forget eval",

@@ -1,8 +1,8 @@
 use crate::{
     assets::{Assets, FileIndex, Form},
-    config::{Config, Wire},
+    config::Config,
     input::Key,
-    provider::Model,
+    provider::{Model, efforts},
 };
 use std::ops::Range;
 use tny_kernel::journal::Info;
@@ -529,33 +529,6 @@ fn dedicated_endpoint(id: &str) -> bool {
         || id.contains("-transcribe")
         || id.contains("-realtime-")
         || id.ends_with("-tts")
-}
-
-pub fn efforts<'a>(cfg: &Config, models: &'a [Model]) -> Vec<&'a str> {
-    let mut values = vec!["default"];
-    if let Some(m) = models
-        .iter()
-        .find(|m| m.id == cfg.model && !m.efforts.is_empty())
-    {
-        values.extend(
-            m.efforts
-                .iter()
-                .map(String::as_str)
-                .filter(|&v| v != "default"),
-        );
-    } else if cfg.wire == Wire::Messages {
-        values.extend(["low", "medium", "high", "max"]);
-    } else if cfg
-        .model
-        .strip_prefix("openai/")
-        .unwrap_or(&cfg.model)
-        .starts_with("gpt-6.3-astra")
-    {
-        values.extend(["low", "medium", "high", "xhigh", "max"]);
-    } else {
-        values.extend(["none", "minimal", "low", "medium", "high", "xhigh", "max"]);
-    }
-    values
 }
 
 #[cfg(test)]

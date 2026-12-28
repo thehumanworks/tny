@@ -129,6 +129,7 @@ fn concurrent_submit_and_idempotent_retry() {
             }
         });
         assert_eq!(ledger.read().unwrap().goals.len(), 9);
+        assert_eq!(ledger.request(Command::List).unwrap()["revision"], 16);
         for invalid in [
             r#"{"v":1,"command":{"op":"add","id":"shared","text":"changed"}}"#,
             r#"{"v":1,"command":{"op":"add","text":"ok","phase":"done"}}"#,
@@ -173,6 +174,7 @@ fn review_requires_evidence_and_bounds_repairs() {
         finish(&mut owner, PLAN);
         finish(&mut owner, WORK);
         assert_eq!(finish(&mut owner, PASS).phase, Phase::Done);
+        assert!(ledger.request(Command::Cancel { id: "c".into() }).is_err());
         assert_eq!(ledger.request(Command::Eval).unwrap()["reviews"], 4);
         ledger.request(add("d")).unwrap();
         finish(&mut owner, PLAN);
@@ -213,6 +215,7 @@ fn blocked_worker_stops_dependents_and_preserves_previous_answers() {
                 .unwrap();
         }
         let job = owner.claim().unwrap().unwrap();
+        assert_eq!(job.goal().guidance, "staging only\nversion 2");
         let prompt = job.prompt();
         for part in ["staging only", "version 2", "checked release"] {
             assert!(prompt.contains(part));
@@ -288,6 +291,8 @@ fn a_waiting_goal_holds_every_session_since_its_last_pass() {
 fn single_drain_excludes_later_goals_and_new_cycles() {
     fixture(|ledger| {
         let mut owner = ledger.supervise().unwrap();
+        ledger.request(add("blocked")).unwrap();
+        finish(&mut owner, "no plan");
         ledger.request(add("a")).unwrap();
         ledger
             .edit(|board, _| {
@@ -306,7 +311,118 @@ fn single_drain_excludes_later_goals_and_new_cycles() {
                 Ok(())
             })
             .unwrap();
+        ledger
+            .request(Command::Resume {
+                id: "blocked".into(),
+                guidance: "Go on.".into(),
+            })
+            .unwrap();
         assert!(owner.claim().unwrap().is_none());
+    });
+}
+
+#[test]
+fn an_idle_supervisor_wakes_when_a_goal_falls_due() {
+    let mut idle = false;
+    for _ in 0..5 {
+        fixture(|ledger| {
+            let mut owner = ledger.supervise().unwrap();
+            ledger.request(add("a")).unwrap();
+            let due = ledger
+                .edit(|board, now| {
+                    board.goal("a")?.due = now + 2;
+                    Ok(now + 2)
+                })
+                .unwrap();
+            idle = owner.claim().unwrap().is_none();
+            if !idle {
+                // Saving stalled until the goal was due, so set up again.
+                assert!(now().unwrap() >= due);
+                return;
+            }
+            // Nothing else edits the ledger while the due time goes by. Due
+            // times are wall clock seconds, so only waiting can pass one.
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            assert!(owner.claim().unwrap().is_some());
+        });
+        if idle {
+            return;
+        }
+    }
+    panic!("saving stalled past the due time in all five setups");
+}
+
+#[test]
+fn a_goal_keeps_its_last_32_runs_and_accepts_long_reports() {
+    fixture(|ledger| {
+        let mut owner = ledger.supervise().unwrap();
+        ledger.request(add("a")).unwrap();
+        for _ in 0..33 {
+            finish(&mut owner, "no plan");
+            ledger
+                .request(Command::Resume {
+                    id: "a".into(),
+                    guidance: "Again.".into(),
+                })
+                .unwrap();
+        }
+        finish(&mut owner, PLAN);
+        let report = json!({"status":"complete","report":"x".repeat(30_000)});
+        let goal = finish(&mut owner, &report.to_string());
+        assert_eq!((goal.phase, goal.runs.len()), (Phase::Checking, 32));
+    });
+}
+
+#[test]
+fn a_review_samples_what_the_workers_used() {
+    fixture(|ledger| {
+        let mut owner = ledger.supervise().unwrap();
+        ledger.request(add("a")).unwrap();
+        finish(
+            &mut owner,
+            r#"{"steps":[{"task":"1"},{"task":"2"},{"task":"3"}]}"#,
+        );
+        let mut run = |text: &str, controller: &str, changed| {
+            let metrics = Metrics {
+                model: "m".into(),
+                effort: None,
+                controller: controller.into(),
+                changed,
+                elapsed_ms: 10,
+                requests: 2,
+                tokens: None,
+                cache_hit_percent: None,
+            };
+            let job = owner.claim().unwrap().unwrap();
+            job.finish(Ok(text.into()), Some(metrics)).unwrap()
+        };
+        run(WORK, "a", false);
+        run(WORK, "b", true);
+        run(WORK, "a", false);
+        let mut goal = run(PASS, "reviewer", false);
+        assert_eq!(
+            ledger.request(Command::Eval).unwrap()["recent"][0],
+            json!({"goal":"a","passed":true,"changed":true,"controllers":["a","b"],
+                "requests":6,"elapsed_ms":30})
+        );
+        // Every fifth review compares pass rates, over the last 40 samples.
+        let mut eval = evaluation::Evaluation::default();
+        let first = [(false, true), (false, true), (false, false), (true, true)];
+        for (i, (changed, passed)) in first.into_iter().chain([(true, true); 37]).enumerate() {
+            goal.phase = if passed { Phase::Done } else { Phase::Blocked };
+            for metrics in goal.runs.iter_mut().filter_map(|r| r.metrics.as_mut()) {
+                metrics.changed = changed;
+            }
+            eval.record(&goal);
+            if i == 4 {
+                assert_eq!(
+                    json!(eval)["comparison"],
+                    json!({"at_review":5,"stable_pass_rate":2.0 / 3.0,
+                        "edited_pass_rate":null,"difference":null})
+                );
+            }
+        }
+        assert_eq!(json!(eval)["recent"].as_array().unwrap().len(), 40);
     });
 }
 
@@ -328,9 +444,17 @@ fn recall_requires_approval_freshness_and_relevance() {
     assert_eq!(m.recall("releases"), [note("Friday")]);
     m.propose(note("Sunday"), "d", 4).unwrap();
     let expired = first(&m);
+    m.expire(4 + 6 * 86400);
+    assert_eq!(first(&m), expired);
     m.expire(4 + 7 * 86400);
     assert!(m.keep(&expired).is_err());
     assert_eq!(m.recall("releases"), [note("Friday")]);
+    for i in 0..33 {
+        let other = json!({"key":format!("k{i}"),"text":"t"});
+        m.propose(serde_json::from_value(other).unwrap(), "e", 5)
+            .unwrap();
+    }
+    assert_eq!(json!(m)["pending"].as_array().unwrap().len(), 32);
 }
 
 #[test]

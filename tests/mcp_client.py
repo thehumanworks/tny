@@ -152,7 +152,9 @@ def test_config():
         assert json.loads(mcp(root, env, "list", "--json").stdout) == []
         mcp(root, env, "add", "tiny", "--", str(BIN), "mcp")
         tools = json.loads(mcp(root, env, "tools", "tiny", "--json").stdout)
-        assert {t["name"] for t in tools} == {"tny_job", "tny_ask"}
+        assert {t["name"] for t in tools} == {"tny_job", "tny_ask", "tny_list"}
+        page = json.loads(mcp(root, env, "call", "tiny", "tny_list", "--json").stdout)
+        assert page["structuredContent"] == {"items": [], "next_offset": None}
         mcp(root, env, "add", "tiny", "--", "ignored", status=1)
         assert b"tny_job" in mcp(root, env, "tools", "tiny").stdout
         mcp(root, env, "remove", "tiny")
