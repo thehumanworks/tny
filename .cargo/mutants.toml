@@ -13,3 +13,21 @@ additional_cargo_test_args = ["--", "--include-ignored"]
 additional_cargo_args = ["--locked"]
 # A broken version that hangs costs this many times the unmutated run.
 timeout_multiplier = 3
+
+# Wrong versions that behave like the real one.
+exclude_re = [
+    # Only how often a failed mail removal is tried again changes.
+    'replace && with \|\| in remove_mail',
+    # Only without swaps: a deleted file is moved to the stage, which is
+    # deleted next, instead of being removed at once.
+    'replace match guard self\.to\.is_some\(\) with true in Edit::swap',
+    # Its one caller passes an interrupted goal, which is blocked or cancelled
+    # and whose last run holds its update. These guards never apply to it.
+    'replace \|\| with && in interrupted_session',
+    # At exactly the limit there is nothing to cut.
+    'replace > with >= in transcript',
+    # The first message is never a tool result.
+    'replace > with >= in Session::select',
+    # The idle check then reads the ledger more often, or a second later.
+    ':47: replace > with (==|>=) in Supervisor::claim',
+]
