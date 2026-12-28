@@ -50,8 +50,9 @@ Scope == path # <<>> /\ Showing =>
        /\ ("--ui" \in flags <=> group = "ask")
        /\ ("--continue" \in flags <=> "--resume" \in flags)
        /\ (group \in {"ask", "voice"} => "--resume" \in flags)
-       /\ ("--project" \in flags <=> group \in {"agent", "harness"}
+       /\ ("--project" \in flags <=> (group \in {"agent", "harness"}
                                /\ (Len(path) = 1 \/ path[2] \in {"save", "define"}))
+                               \/ (group = "mcp" /\ Len(path) = 2 /\ ~install))
        /\ (group \in {"ask", "voice", "delegate"} \/ path \in {<<"mcp">>, <<"goals","run">>, <<"goals","serve">>}
            => {"--provider", "--model", "--permission-mode"} \subseteq flags)
 =============================================================================

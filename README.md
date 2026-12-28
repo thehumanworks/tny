@@ -147,6 +147,63 @@ Run `tny jobs proof ID` to compare the current attempt's trees in the terminal. 
 
 `tny jobs show ID` reports the command list and `evidence`. Each row includes the tree, parent, exit pairs in command order, failure excerpts and decision. A combined row also identifies the rejected proposal in `recombined_from`. A passing proposal shows `confirm` during the final replay, then `accept` or `stop` with the original tree's measurements under `control`. A retry starts with fresh evidence and exposes the last attempt separately in `previous_attempt`. Review `tny jobs diff ID` before `tny jobs apply ID`. The checks cover the measured snapshot. Recheck if other files have changed since submission.
 
+### Use MCP servers from Tiny
+
+Register a local program or a Streamable HTTP endpoint. Tiny reads the configuration at the start of a turn and checks it again before each use. Servers start on demand. Listing configurations works offline.
+
+```sh
+tny mcp add local -- python3 /path/to/server.py --stdio
+tny mcp add docs --url https://example.com/mcp
+tny mcp list
+tny mcp login docs
+tny mcp tools docs
+tny mcp call docs search '{"query":"pagination"}'
+tny ask 'Use docs to check how this API handles pagination.'
+tny mcp logout docs
+tny mcp remove docs
+```
+
+`tools SERVER` includes input schemas. Quote server names with spaces, for example `tny mcp tools 'Team Docs/v2'`. You can also run `resources SERVER`, `templates SERVER`, `read SERVER URI`, `prompts SERVER` and `prompt SERVER NAME [JSON]`. A prompt is returned for inspection. Use `-` in place of a JSON object to read stdin. Add `--json` for machine-readable results. A tool reporting `isError` exits with status 1 and keeps the result on stdout.
+
+**Configuration and trust.** By default, `add` writes to `~/.config/tny/mcp.json`. Set `XDG_CONFIG_HOME` to replace `~/.config`. Tiny also reads `~/.tny/mcp.json`, `~/.tny/config/mcp.json` and `~/.config/mcp.json`, in that order. Pass `--project` to add to the first existing project file or create `.mcp.json`. Tiny looks for the nearest directory with a project configuration up to the Git root, stopping before a parent home directory. In that directory it reads, in order, `.mcp.json`, `mcp.json`, `.tny/mcp.json`, `config/mcp.json`, `.vscode/mcp.json` and `.cursor/mcp.json`.
+
+The first definition of a name wins, with project entries ahead of user entries. Use `--scope user` or `--scope project` to select a scope explicitly. `list` shows the file and approval status. `remove` edits the selected file and forgets that server's credentials. Files are JSON with a top-level `mcpServers` or `servers` object. For example,
+
+```json
+{
+  "mcpServers": {
+    "local": {
+      "command": "node",
+      "args": ["${workspaceFolder}/tools/server.js"],
+      "env": { "SERVICE_KEY": "${env:SERVICE_KEY}" }
+    },
+    "docs": {
+      "type": "http",
+      "url": "https://example.com/mcp",
+      "headers": { "X-Team": "${TEAM:-development}" }
+    }
+  }
+}
+```
+
+Review a project's command, arguments, environment, endpoint and headers before running `tny mcp trust NAME`. A project server can run code with your permissions or send configured variables to a remote service. Tiny stores approval for that file, name and definition in your user profile. Editing the definition requires fresh approval. `add --project` approves the entry you supply. `untrust NAME` revokes approval and removes local credentials. Approval covers the configuration, not the contents of scripts or packages it runs.
+
+Local programs start in the project directory or the current workspace for user entries. Set `cwd` to override it. Tiny passes basic path, user, locale and XDG settings to the child. Supply extra variables with repeated `--env 'KEY=${VAR}'` flags. HTTP supports repeated `--header 'Name: ${VAR}'` flags and `--bearer-token-env-var NAME`. Keep references single-quoted to save the variable names. The client accepts JSON and event-stream responses on a Streamable HTTP endpoint.
+
+**OAuth.** Run `tny mcp login NAME` for an OAuth server. Tiny checks the initialize POST for a challenge, discovers the issuer, uses dynamic registration by default and opens a browser for authorization with S256 PKCE. OAuth, bearer tokens and Authorization headers require HTTPS except on loopback.
+
+For an existing registration, use `--client-id ID` on `add`. A confidential client also needs the exact issuer from the registration and the environment variable containing the client secret. In JSON use `oauth.clientId`, `oauth.issuer` and `oauth.clientSecretEnv`. Tiny checks the issuer before using the secret.
+
+```sh
+tny mcp add team --url https://tools.example.com/mcp --client-id tiny \
+  --issuer https://login.example.com --client-secret-env TEAM_CLIENT_SECRET
+tny mcp login team --scopes read,write
+```
+
+Set `--callback-port PORT` for a fixed `http://127.0.0.1:PORT/auth/callback` and `--scopes read,write` on `add` or `login`. With `--no-browser`, open the printed link yourself and paste the full callback URL into the terminal if needed. Tiny keeps tokens in private files under `~/.tny/mcp-state`, checks the server definition and resolved URL before use and refreshes expiring tokens. `logout` forgets local credentials. Use the provider to revoke its grant.
+
+**During a turn.** Tiny uses the same terminal commands for discovery and calls, with normal command permissions and journal receipts. Connections belong to one turn. Changes to the definition or credentials invalidate reuse. Check the server before repeating a tool with an unknown outcome. Server management and browser login are interactive CLI operations. Use a local workspace for MCP. Set a server's `timeout` in milliseconds to override the 60-second connection and request limits, up to ten minutes each.
+
 ### Call Tiny from another agent
 
 For Claude Code, Codex or Pi, run one command:

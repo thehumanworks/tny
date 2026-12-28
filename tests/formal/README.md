@@ -31,11 +31,15 @@ integration test probes the lock during the worker's actual Git command.
 | `verify-panel` | [Panel](Panel.tla) checks drag capture and one submission. [Live](Live.tla) checks focus and selections across streaming revisions. |
 | `verify-screen` | [Screen](Screen.tla) checks resizing, prompt visibility and preservation of scrollback. |
 | `verify-cache` | [Cache](Cache.tla) checks request routing, replay, usage accounting and displayed percentages. |
-| `verify-jobs` | [Jobs](Jobs.tla) checks interrupted apply and revert. [Witness](Witness.tla) checks repair selection, recombination, interruption and retry. |
+| `verify-jobs` | [Jobs](Jobs.tla) checks interrupted apply and revert. [Witness](Witness.tla) checks repair selection, recombination, interruption and retry. [MCP client](McpClient.tla) checks project approval, token binding and connection reuse. |
 
 Use TLA+ for interleavings and state transitions. Keep the independent
 contract in the model and export observations from the production path.
 Pair bounded checks with regression tests for the concrete failure.
+
+### MCP client
+
+The model interleaves configuration changes, trust, login, logout and commands for two endpoints sharing one project name. Each dispatch observes a fixed snapshot. Rust supplies the approval, credential lookup and connection identity tables. Six negative controls exercise name-only trust, skipped permission checks, token leakage across endpoints, stale connections, reuse after logout and replay after a lost response. The at-most-once property covers Tiny's dispatch of a single tool command. Transport behavior, server effects and OAuth callbacks are checked separately with local fixtures in `tests/mcp_client.py`.
 
 ### Repair selection
 

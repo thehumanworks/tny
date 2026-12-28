@@ -934,6 +934,7 @@ def test_arguments():
             ["--permission-mode", "maybe"],
             ["--agent"],
             ["--http"],
+            ["--url", "https://example.invalid/mcp"],
             ["--resume", "last"],
             ["--continue"],
             ["--ui"],
