@@ -234,7 +234,16 @@ def test_light_table():
         t.send("draft")
         t.expect("> draft")
         t.tmux("send-keys", "C-l")
-        t.expect_all("Light Table", "attempt 1", "attempt 3", "space flip")
+        t.expect_all(
+            "Light Table", "attempt 1", "attempt 3", "26 unchanged", "block 1/2"
+        )
+        t.send("]")
+        t.expect("block 2/2")
+        t.send("f")
+        expanded = t.expect_all("last 3", "f fold")
+        assert "26 unchanged" not in expanded and "attempt 1" not in expanded
+        t.send("[")
+        t.expect_all("attempt 1", "block 1/2")
         t.send(point(6, 43) + point(6, 43, release=True))
         t.expect_all("last 1", "last 3")
         t.tmux("send-keys", "Left")

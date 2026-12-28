@@ -34,6 +34,101 @@ fn alignment_preserves_both_inputs() {
 }
 
 #[test]
+fn insertion_does_not_turn_unchanged_tests_into_edits() {
+    let mut first = vec!["running 120 tests".to_string()];
+    first.extend((0..120).map(|i| format!("test module_{i} ... ok")));
+    let mut second = first.clone();
+    second.splice(1..1, (0..80).map(|i| format!("build: fetch object {i}")));
+    first.push("cache reads 17".into());
+    second.push("cache reads 23".into());
+    let pairs = align(&first, &second);
+    assert_eq!(pairs.iter().filter(|[a, b]| a != b).count(), 81);
+    assert!(pairs[1..81].iter().all(|[a, b]| a.is_none() && b.is_some()));
+}
+
+#[test]
+fn long_insertions_before_repeated_lines_keep_the_last_replacement_aligned() {
+    for duplicates in [false, true] {
+        let tests: Vec<String> = (0..300)
+            .map(|i| {
+                if duplicates && i % 8 != 0 {
+                    "ok".into()
+                } else {
+                    format!("test {i}")
+                }
+            })
+            .collect();
+        for size in [1, 8, 30, 31, 32, 33, 64, 80, 256, 1024] {
+            for position in [0, 10, 112, 240, 299] {
+                let mut first = tests.clone();
+                let mut second = tests.clone();
+                second.splice(position..position, (0..size).map(|i| format!("build {i}")));
+                first.push("cache: 17".into());
+                second.push("cache: 23".into());
+                for (a, b) in [(&first, &second), (&second, &first)] {
+                    let changed = align(a, b).into_iter().filter(|[x, y]| x != y).count();
+                    assert_eq!(changed, size + 1, "{duplicates} {size} {position}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn jump_targets_the_changed_grapheme_inside_a_wrapped_line() {
+    let mut runs = Runs::default();
+    for value in ["old", "new"] {
+        let text = format!("{} {value}", "界".repeat(500));
+        runs.record("check".into(), "exit: 0", &text, true);
+    }
+    let mut table = runs.open().unwrap();
+    for width in [99, 37, 83] {
+        let rows = table.rows(width, 16);
+        assert!(rows.iter().any(|row| row.contains("new")), "{rows:?}");
+    }
+}
+
+#[test]
+fn bounded_previews_keep_diagnostics_and_label_omissions() {
+    for filler in ["界".repeat(100_000), "line\n".repeat(9000)] {
+        let mut runs = Runs::default();
+        for value in ["17", "23"] {
+            let log = format!("start\n{filler}\nresult {value}");
+            runs.record("check".into(), "exit: 0", &log, true);
+        }
+        let mut table = runs.open().unwrap();
+        assert!(table.partial && table.pairs.len() <= 8193);
+        let frame = table.rows(37, 16).join("\n");
+        assert!(frame.contains("partial") && frame.contains("result "));
+        assert_eq!(table.changes.len(), 1);
+    }
+}
+
+#[test]
+fn folded_deletions_show_the_side_with_evidence() {
+    let mut runs = Runs::default();
+    runs.record("check".into(), "exit: 1", "start\nfailed\nfinish", false);
+    runs.record("check".into(), "exit: 0", "start\nfinish", true);
+    let mut table = runs.open().unwrap();
+    assert!(table.rows(37, 16).join("\n").contains("failed"));
+    table.navigate(&Key::Text(" ".into()));
+    let other = table.rows(37, 16).join("\n");
+    assert!(!other.contains("failed") && !other.contains('+'));
+}
+
+#[test]
+fn scrubbing_preserves_inserted_rows() {
+    let mut runs = Runs::default();
+    for value in ["A\nB", "A\nfirst\nsecond\nB", "A\nfirst\nsecond\nthird\nB"] {
+        runs.record("check".into(), "exit: 0", value, true);
+    }
+    let mut table = runs.open().unwrap();
+    table.navigate(&Key::Down);
+    table.navigate(&Key::Left);
+    assert_eq!(table.pairs[table.focus][1].as_deref(), Some("second"));
+}
+
+#[test]
 fn bounded_snapshot_and_exact_commands() {
     let mut runs = Runs::default();
     runs.record("check".into(), "exit: 1", "bad", false);

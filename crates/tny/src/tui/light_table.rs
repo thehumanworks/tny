@@ -5,7 +5,10 @@ mod render;
 mod tests;
 
 use crate::input::{Key, Pointer};
-use std::{collections::VecDeque, sync::Arc};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::Arc,
+};
 use tny_ui::single;
 
 #[derive(Default)]
@@ -23,16 +26,17 @@ struct Run {
 
 impl Runs {
     pub fn record(&mut self, command: String, status: &str, output: &str, ok: bool) {
-        self.bytes += command.len() + output.len();
+        let status = single(status);
+        self.bytes += command.len() + output.len() + status.len();
         self.entries.push_back(Arc::new(Run {
             command,
-            status: single(status),
+            status,
             ok,
             output: output.to_owned(),
         }));
         while self.entries.len() > 64 || self.bytes > 4 << 20 {
             let old = self.entries.pop_front().unwrap();
-            self.bytes -= old.command.len() + old.output.len();
+            self.bytes -= old.command.len() + old.output.len() + old.status.len();
         }
     }
 
@@ -67,6 +71,11 @@ impl Runs {
             side: 1,
             folded: false,
             pairs: vec![],
+            changes: vec![],
+            blocks: vec![],
+            compact: true,
+            partial: false,
+            map: render::Map::default(),
             focus: 0,
             offset: 0,
             width: 0,
@@ -86,6 +95,11 @@ pub(super) struct Table {
     side: usize,
     folded: bool,
     pairs: Vec<Pair>,
+    changes: Vec<usize>,
+    blocks: Vec<usize>,
+    compact: bool,
+    partial: bool,
+    map: render::Map,
     focus: usize,
     offset: isize,
     width: usize,
@@ -96,35 +110,114 @@ pub(super) struct Table {
 
 type Pair = [Option<String>; 2];
 
-fn lines(text: &str) -> Vec<String> {
-    // Avoid allocating a separate string for every newline of pathological logs.
-    let end = text.floor_char_boundary(256 * 1024);
-    let mut lines = text[..end].lines();
-    let mut rows: Vec<_> = lines
-        .by_ref()
-        .take(8192)
-        .map(|s| single(&s.replace('\t', "    ")))
-        .collect();
-    if lines.next().is_some() || end < text.len() {
-        rows.push("… preview truncated".into());
+fn preview(text: &str) -> (Vec<String>, bool) {
+    // A compiler's final diagnostic often matters more than its startup log.
+    const BYTES: usize = 256 * 1024;
+    const LINES: usize = 8192;
+    let clean = |s: &str| single(&s.replace('\t', "    "));
+    if text.len() <= BYTES && text.lines().nth(LINES).is_none() {
+        return (text.lines().map(clean).collect(), false);
     }
-    rows
+    let (head, tail) = if text.len() > BYTES {
+        (
+            &text[..text.floor_char_boundary(BYTES / 2)],
+            &text[text.ceil_char_boundary(text.len() - BYTES / 2)..],
+        )
+    } else {
+        (text, text)
+    };
+    let mut rows: Vec<_> = head.lines().take(LINES / 2).map(clean).collect();
+    rows.push("… middle omitted …".into());
+    let after = rows.len();
+    rows.extend(tail.lines().rev().take(LINES / 2).map(clean));
+    rows[after..].reverse();
+    (rows, true)
 }
 
-// Bounded resynchronization. Match nearby intact lines before pairing replacements.
-// Every input line appears once and in order, including repeated and empty lines.
-fn align(mut a: &[String], mut b: &[String]) -> Vec<Pair> {
+// One patience-diff pass gives us stable landmarks even across large insertions.
+// Keep the gaps bounded instead of recursively partitioning pathological logs.
+fn anchors(a: &[String], b: &[String]) -> Vec<(usize, usize)> {
+    fn unique(lines: &[String]) -> HashMap<&str, Option<usize>> {
+        let mut positions = HashMap::new();
+        for (i, line) in lines.iter().enumerate() {
+            positions
+                .entry(line.as_str())
+                .and_modify(|pos| *pos = None)
+                .or_insert(Some(i));
+        }
+        positions
+    }
+    let left = unique(a);
+    let right = unique(b);
+    // tails[k] ends the increasing chain of length k+1 with the lowest B index.
+    let mut tails: Vec<(usize, usize)> = vec![];
+    let mut previous = vec![None; a.len()];
+    for (i, line) in a.iter().enumerate() {
+        let Some(&Some(j)) = right.get(line.as_str()) else {
+            continue;
+        };
+        if left[line.as_str()].is_none() {
+            continue;
+        }
+        let k = tails.partition_point(|&(_, column)| column < j);
+        if k > 0 {
+            previous[i] = Some(tails[k - 1]);
+        }
+        if k == tails.len() {
+            tails.push((i, j));
+        } else {
+            tails[k] = (i, j);
+        }
+    }
+    let mut chain = Vec::with_capacity(tails.len());
+    let mut end = tails.pop();
+    while let Some(pair) = end {
+        chain.push(pair);
+        end = previous[pair.0];
+    }
+    chain.reverse();
+    chain
+}
+
+fn align(a: &[String], b: &[String]) -> Vec<Pair> {
     let mut pairs = vec![];
+    let (mut left, mut right) = (0, 0);
+    for (i, j) in anchors(a, b) {
+        gap(&mut pairs, &a[left..i], &b[right..j]);
+        pairs.push([Some(a[i].clone()), Some(b[j].clone())]);
+        left = i + 1;
+        right = j + 1;
+    }
+    gap(&mut pairs, &a[left..], &b[right..]);
+    pairs
+}
+
+// Match shared edges and nearby intact lines before pairing replacements.
+fn gap(pairs: &mut Vec<Pair>, a: &[String], b: &[String]) {
+    let suffix = a
+        .iter()
+        .rev()
+        .zip(b.iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    let (mut a, tail) = a.split_at(a.len() - suffix);
+    let mut b = &b[..b.len() - suffix];
     while let ([left, ..], [right, ..]) = (a, b) {
         if left != right {
-            let next = |rows: &[String], target: &str| {
+            let next = |rows: &[String], other: &[String]| {
                 rows.iter()
                     .take(32)
-                    .position(|line| line == target)
+                    .position(|line| line == &other[0])
+                    // A long insertion can end in a repeated line with no
+                    // unique anchor. Check its distance from the far edge too.
+                    .or_else(|| {
+                        let offset = rows.len().checked_sub(other.len())?;
+                        (rows[offset] == other[0]).then_some(offset)
+                    })
                     .unwrap_or(usize::MAX)
             };
-            let skip_left = next(a, right);
-            let skip_right = next(b, left);
+            let skip_left = next(a, b);
+            let skip_right = next(b, a);
             if skip_left < skip_right {
                 pairs.push([Some(left.clone()), None]);
                 a = &a[1..];
@@ -142,7 +235,7 @@ fn align(mut a: &[String], mut b: &[String]) -> Vec<Pair> {
     }
     pairs.extend(a.iter().map(|s| [Some(s.clone()), None]));
     pairs.extend(b.iter().map(|s| [None, Some(s.clone())]));
-    pairs
+    pairs.extend(tail.iter().map(|s| [Some(s.clone()), Some(s.clone())]));
 }
 
 impl Table {
@@ -152,13 +245,53 @@ impl Table {
 
     fn align(&mut self) {
         let runs = self.runs();
-        let left = lines(&runs[0].output);
-        self.pairs = align(&left, &lines(&runs[self.right].output));
-        self.focus = self.pairs.iter().position(|[a, b]| a != b).unwrap_or(0);
-        self.offset = 0;
+        let (left, partial_left) = preview(&runs[0].output);
+        let (right, partial_right) = preview(&runs[self.right].output);
+        self.partial = partial_left || partial_right;
+        self.pairs = align(&left, &right);
+        self.changes.clear();
+        self.blocks.clear();
+        for (i, [a, b]) in self.pairs.iter().enumerate() {
+            if a != b {
+                if self.changes.last().is_none_or(|&last| last + 1 != i) {
+                    self.blocks.push(i);
+                }
+                self.changes.push(i);
+            }
+        }
+        self.map = render::Map::measure(self);
         self.side = 1;
+        self.select(self.changes.first().copied().unwrap_or(0));
         self.layout = render::Layout::default();
         self.wing_origin = None;
+    }
+
+    fn select(&mut self, index: usize) {
+        self.focus = index;
+        self.offset = 0;
+        if let Some(pair) = self.pairs.get(index)
+            && pair[self.side].is_none()
+        {
+            self.side ^= 1;
+        }
+    }
+
+    fn jump(&mut self, by_block: bool, forward: bool) {
+        let stops = if by_block {
+            &self.blocks
+        } else {
+            &self.changes
+        };
+        if stops.is_empty() {
+            return;
+        }
+        let next = if forward {
+            stops.partition_point(|&i| i <= self.focus) % stops.len()
+        } else {
+            let before = stops.partition_point(|&i| i < self.focus);
+            before.checked_sub(1).unwrap_or(stops.len() - 1)
+        };
+        self.select(stops[next]);
     }
 
     fn split(&self) -> bool {
@@ -178,8 +311,7 @@ impl Table {
                         .into_iter()
                         .find(|&i| self.pairs[i][0] != self.pairs[i][1])
                     {
-                        self.focus = index;
-                        self.offset = 0;
+                        self.select(index);
                     }
                 }
             }
@@ -196,23 +328,28 @@ impl Table {
                     self.right.saturating_sub(1).max(1)
                 };
                 if next != self.right {
-                    let baseline = self
-                        .pairs
-                        .iter()
-                        .take(self.focus + 1)
-                        .filter(|pair| pair[0].is_some())
-                        .count();
+                    // Remember both the A line and the offset into an insertion
+                    // after it. A leading insertion has no preceding A line.
+                    let selected = self.pairs.iter().take(self.focus + 1);
+                    let baseline = selected.clone().filter(|pair| pair[0].is_some()).count();
+                    let inserted = selected.rev().take_while(|pair| pair[0].is_none()).count();
                     self.right = next;
                     self.align();
-                    if baseline > 0
-                        && let Some((i, _)) = self
+                    if baseline > 0 || inserted > 0 {
+                        let start = self
                             .pairs
                             .iter()
                             .enumerate()
                             .filter(|(_, pair)| pair[0].is_some())
-                            .nth(baseline - 1)
-                    {
-                        self.focus = i;
+                            .take(baseline)
+                            .last()
+                            .map_or(0, |(i, _)| i + 1);
+                        let available = self.pairs[start..]
+                            .iter()
+                            .take(inserted)
+                            .take_while(|pair| pair[0].is_none())
+                            .count();
+                        self.select((start + available).saturating_sub(1));
                     }
                 }
             }
@@ -221,26 +358,14 @@ impl Table {
                 self.folded = true;
             }
             Key::Enter => self.folded = false,
-            Key::Down | Key::Up => {
-                let n = self.pairs.len();
-                for step in 1..=n {
-                    let delta = if *key == Key::Down { step } else { n - step };
-                    let i = (self.focus + delta) % n;
-                    if self.pairs[i][0] != self.pairs[i][1] {
-                        self.focus = i;
-                        self.offset = 0;
-                        break;
-                    }
-                }
-            }
-            Key::Home => {
-                self.focus = 0;
+            Key::Down | Key::Up => self.jump(false, *key == Key::Down),
+            Key::Text(s) if s == "[" || s == "]" => self.jump(true, s == "]"),
+            Key::Text(s) if s == "f" => {
+                self.compact = !self.compact;
                 self.offset = 0;
             }
-            Key::End => {
-                self.focus = self.pairs.len().saturating_sub(1);
-                self.offset = 0;
-            }
+            Key::Home => self.select(0),
+            Key::End => self.select(self.pairs.len().saturating_sub(1)),
             Key::WheelDown | Key::PageDown => self.offset = self.offset.saturating_add(3),
             Key::WheelUp | Key::PageUp => self.offset = self.offset.saturating_sub(3),
             _ => {}

@@ -6,29 +6,101 @@ use unicode_width::UnicodeWidthStr;
 const COLORS: [&str; 2] = [LILAC, MINT];
 
 #[derive(Default)]
+pub(super) struct Map {
+    widths: [[usize; 2]; 5],
+    changed: [bool; 5],
+    peak: usize,
+}
+
+impl Map {
+    // Measure the full log once per comparison, never on a cursor move.
+    pub(super) fn measure(table: &Table) -> Self {
+        let mut map = Self {
+            peak: 1,
+            ..Self::default()
+        };
+        for band in 0..5 {
+            for pair in &table.pairs[table.band(band)] {
+                map.changed[band] |= pair[0] != pair[1];
+                for (side, line) in pair.iter().enumerate() {
+                    if let Some(line) = line {
+                        let width = line.width();
+                        map.widths[band][side] = map.widths[band][side].max(width);
+                        map.peak = map.peak.max(width);
+                    }
+                }
+            }
+        }
+        map
+    }
+}
+
+struct Row {
+    index: usize,
+    lines: [String; 2],
+    hidden: usize,
+}
+
+#[derive(Default)]
 pub(super) struct Layout {
     width: usize,
-    rows: Vec<(usize, [String; 2])>,
+    compact: bool,
+    gaps: bool,
+    rows: Vec<Row>,
+    anchors: Vec<usize>,
 }
 
 impl Layout {
-    fn reflow(&mut self, pairs: &[Pair], width: usize) {
-        if self.width == width {
+    fn reflow(&mut self, pairs: &[Pair], width: usize, compact: bool) {
+        if self.width == width && self.compact == compact {
             return;
         }
         self.width = width;
+        self.compact = compact;
+        self.gaps = false;
         self.rows.clear();
-        for (i, pair) in pairs.iter().enumerate() {
-            let mut left = pane(pair, 0, width).into_iter();
-            let mut right = pane(pair, 1, width).into_iter();
+        self.anchors.clear();
+        // Retain two lines on either edge of a folded span. Every hidden
+        // source line maps to its seam, so switching runs keeps a valid anchor.
+        let mut end = 0;
+        for group in pairs.chunk_by(|a, b| (a[0] == a[1]) == (b[0] == b[1])) {
+            let start = end;
+            end += group.len();
+            let fold = group.len() >= 7 && group[0][0] == group[0][1] && group.len() != pairs.len();
+            self.gaps |= fold;
+            if fold && compact {
+                self.append(&group[..2]);
+                let hidden = group.len() - 4;
+                self.anchors.resize(end - 2, self.rows.len());
+                self.rows.push(Row {
+                    index: start + 2,
+                    lines: Default::default(),
+                    hidden,
+                });
+                self.append(&group[group.len() - 2..]);
+            } else {
+                self.append(group);
+            }
+        }
+    }
+
+    fn append(&mut self, pairs: &[Pair]) {
+        for pair in pairs {
+            let (left, a) = pane(pair, 0, self.width);
+            let (right, b) = pane(pair, 1, self.width);
+            let index = self.anchors.len();
+            self.anchors.push(self.rows.len() + a.or(b).unwrap_or(0));
+            let mut left = left.into_iter();
+            let mut right = right.into_iter();
             for _ in 0..left.len().max(right.len()) {
-                self.rows.push((
-                    i,
-                    [
+                self.rows.push(Row {
+                    index,
+                    hidden: 0,
+                    lines: [
                         left.next().unwrap_or_default(),
                         right.next().unwrap_or_default(),
                     ],
-                ));
+                });
             }
         }
     }
@@ -60,18 +132,23 @@ fn span(text: &str, other: &str) -> std::ops::Range<usize> {
     common..text.len() - tail
 }
 
-fn pane(pair: &Pair, side: usize, width: usize) -> Vec<String> {
+fn pane(pair: &Pair, side: usize, width: usize) -> (Vec<String>, Option<usize>) {
     let Some(line) = &pair[side] else {
-        return vec![format!("{FAINT}·{CLEAR}")];
+        return (vec![format!("{FAINT}·{CLEAR}")], None);
     };
     let color = COLORS[side];
     let changed = pair[0] != pair[1];
-    let range = span(line, pair[1 - side].as_deref().unwrap_or_default());
+    let range = if changed {
+        span(line, pair[1 - side].as_deref().unwrap_or_default())
+    } else {
+        0..0
+    };
     let normal = if changed { INK } else { SOFT };
     let mut row = normal.to_owned();
     let mut used = 0;
     let mut rows = vec![];
     let mut highlighted = false;
+    let mut anchor = None;
     for (i, cluster) in line.grapheme_indices(true) {
         let len = cluster.width();
         if used + len > width {
@@ -84,6 +161,7 @@ fn pane(pair: &Pair, side: usize, width: usize) -> Vec<String> {
         if range.contains(&i) != highlighted {
             highlighted = !highlighted;
             if highlighted {
+                anchor.get_or_insert(rows.len());
                 row.push_str(&format!("{color}{BOLD}\x1b[7m"));
             } else {
                 row.push_str(CLEAR);
@@ -95,7 +173,7 @@ fn pane(pair: &Pair, side: usize, width: usize) -> Vec<String> {
     }
     row.push_str(CLEAR);
     rows.push(row);
-    rows
+    (rows, anchor)
 }
 
 fn center(text: &str, width: usize) -> String {
@@ -144,34 +222,19 @@ impl Table {
             "     ▀▀▀▀█▀    ",
         ];
         let body = ["   ", "╲●╱", "▐█▌", " ▉ ", " ▀ "];
-        let peak = self
-            .pairs
-            .iter()
-            .flatten()
-            .flatten()
-            .map(|s| s.width())
-            .max()
-            .unwrap_or(1)
-            .max(1);
         (0..5)
             .map(|i| {
                 let selected = self.band(i).contains(&self.focus);
-                let band = &self.pairs[self.band(i)];
-                let changed = band.iter().any(|[a, b]| a != b);
+                let changed = self.map.changed[i];
                 let wing = |side: usize, outline: &str| {
-                    let width = band
-                        .iter()
-                        .filter_map(|pair| pair[side].as_ref())
-                        .map(|s| s.width())
-                        .max()
-                        .unwrap_or(0);
+                    let width = self.map.widths[i][side];
                     let ink = COLORS[side];
                     let outer = if changed { ink } else { FAINT };
                     let mut result = format!("{outer}{outline}");
                     if changed {
                         let spot = if selected { "◆" } else { "●" };
                         let (inner, outer_edge) = [(7, 11), (5, 11), (2, 10), (4, 8), (6, 9)][i];
-                        let pos = inner + width * (outer_edge - inner) / peak;
+                        let pos = inner + width * (outer_edge - inner) / self.map.peak;
                         let at = if side == 0 { 14 - pos } else { pos };
                         let mut indexes = outline.char_indices().skip(at);
                         let start = indexes.next().unwrap().0;
@@ -202,13 +265,24 @@ impl Table {
         } else {
             String::new()
         };
-        let command = clip(&runs[0].command, width - 4 - cells(&title));
-        let mut rows = vec![format!(" {title}{SKY}›{CLEAR} {BOLD}{command}{CLEAR}")];
+        let note = if self.partial && width >= 25 {
+            format!("  {AMBER}partial{CLEAR}")
+        } else {
+            String::new()
+        };
+        let command = clip(&runs[0].command, width - 4 - cells(&title) - cells(&note));
+        let mut rows = vec![format!(
+            " {title}{SKY}›{CLEAR} {BOLD}{command}{CLEAR}{note}"
+        )];
         if height < 6 || width < 32 {
             return rows;
         }
-        let changes = self.pairs.iter().filter(|[a, b]| a != b).count();
-        let label = match changes {
+        let changes = self.changes.len();
+        let mut label = match changes {
+            0 if runs[0].status != runs[self.right].status || runs[0].ok != runs[self.right].ok => {
+                "Status changed".to_string()
+            }
+            0 if runs[0].output != runs[self.right].output => "Hidden difference".to_string(),
             0 => "Same preview".to_string(),
             1 => "1 changed line".to_string(),
             n => format!("{n} changed lines"),
@@ -217,6 +291,12 @@ impl Table {
         let first = status(&runs[0]);
         let last = status(&runs[self.right]);
         if width >= 67 && height >= 16 {
+            if self.blocks.len() > 1 && width >= 82 {
+                let current = self.blocks.partition_point(|&i| i <= self.focus);
+                if current > 0 {
+                    label.push_str(&format!("  ·  block {current}/{}", self.blocks.len()));
+                }
+            }
             let map = self.wings();
             let margin = (width - cells(&map[0])) / 2;
             let left = folio(1, 0, first);
@@ -229,7 +309,7 @@ impl Table {
                 ));
             }
             let mut strip = String::new();
-            if runs.len() * 3 + 30 <= width {
+            if runs.len() * 3 + 16 + cells(&label) <= width {
                 for (i, run) in runs.iter().enumerate() {
                     if i > 0 {
                         strip.push_str(&format!("{FAINT}──"));
@@ -295,33 +375,45 @@ impl Table {
             });
         }
         let visible = height - rows.len() - 1;
-        self.layout.reflow(&self.pairs, text_width);
+        self.layout.reflow(&self.pairs, text_width, self.compact);
         let body = &self.layout.rows;
-        let anchor = body.partition_point(|(i, _)| *i < self.focus);
+        let anchor = self
+            .layout
+            .anchors
+            .get(self.focus)
+            .copied()
+            .unwrap_or_default();
         let start = geometry::origin(anchor, visible, body.len().max(1));
         let top = start
             .saturating_add_signed(self.offset)
             .min(body.len().saturating_sub(visible));
         self.offset = top as isize - start as isize;
-        for (row, (i, lines)) in body.iter().enumerate().skip(top).take(visible) {
-            let pair = &self.pairs[*i];
-            let continued = row > 0 && body[row - 1].0 == *i;
+        for (row, item) in body.iter().enumerate().skip(top).take(visible) {
+            if item.hidden > 0 {
+                let text = clip(&format!("⋯  {} unchanged  ·  f expand", item.hidden), width);
+                rows.push(center(&format!("{SOFT}{text}{CLEAR}"), width));
+                continue;
+            }
+            let pair = &self.pairs[item.index];
+            let continued = row > 0 && body[row - 1].index == item.index;
             let column = |side: usize| {
-                let text = &lines[side];
-                let marker = if continued || pair[0] == pair[1] {
-                    " "
-                } else if side == 0 {
-                    "−"
-                } else {
-                    "+"
-                };
-                let color = if *i == self.focus {
-                    AMBER
-                } else {
-                    COLORS[side]
-                };
+                let text = &item.lines[side];
+                let marker =
+                    if pair[side].is_none() || pair[0] == pair[1] || (continued && row != anchor) {
+                        " "
+                    } else if side == 0 {
+                        "−"
+                    } else {
+                        "+"
+                    };
+                let color = if row == anchor { AMBER } else { COLORS[side] };
                 let prefix = if split {
-                    format!("  {color}{marker}{CLEAR}  ")
+                    let pointer = if row == anchor && pair[0] != pair[1] {
+                        "›"
+                    } else {
+                        " "
+                    };
+                    format!("{color}{pointer} {marker}{CLEAR}  ")
                 } else {
                     format!(" {color}{marker}{CLEAR} ")
                 };
@@ -336,7 +428,17 @@ impl Table {
             }
         }
         rows.resize(height - 1, String::new());
-        let mut hints = vec!["space flip", "↑↓ change", "esc"];
+        let mut hints = if width < 44 && self.blocks.len() > 1 {
+            vec!["space flip", "↑↓", "esc"]
+        } else {
+            vec!["space flip", "↑↓ change", "esc"]
+        };
+        if self.blocks.len() > 1 {
+            hints.push("[] block");
+        }
+        if self.layout.gaps {
+            hints.push(if self.compact { "f expand" } else { "f fold" });
+        }
         if self.runs().len() > 2 {
             hints.push("←→ run");
         }
