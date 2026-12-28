@@ -449,10 +449,11 @@ pub fn jobs(cfg: &Config, args: &[&str]) -> Result<Output> {
     if matches!(args, [] | ["list"]) {
         let mut list = Vec::new();
         for item in self::list(cfg)? {
-            let dir = root.join(item.id);
+            let dir = root.join(&item.id);
             match Job::inspect(&dir) {
+                Ok(job) => list.push(job.status()),
                 Err(_) if gone(&dir) => {}
-                job => list.push(job?.status()),
+                Err(_) => list.push(json!({"id":item.id,"state":item.state})),
             }
         }
         return Ok(Output::success(serde_json::to_string(&list)?));

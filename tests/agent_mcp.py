@@ -1138,16 +1138,18 @@ def test_list_unreadable():
                     # This says what is wrong with it.
                     assert job(client, item["id"])["isError"]
 
-            for name in broken:
-                shutil.rmtree(saved.jobs / name)
-                del found[name]
-
             def reported(name, expected):
-                """MCP lists the job, and both say what is wrong with it."""
-                assert states(listing(client)["items"]) == {**found, name: "unreadable"}
+                """Both list the job beside the others, and naming it says why."""
+                found[name] = "unreadable"
+                items = listing(client)["items"]
+                assert states(items) == found
+                jobs = {item["id"] for item in items if item["kind"] == "job"}
+                shown = json.loads(cli(root / "project", env, "jobs", "list").stdout)
+                assert states(shown) == {name: found[name] for name in jobs}
+                assert {"id": name, "state": "unreadable"} in shown, shown
                 assert expected in str(job(client, name)["content"])
-                error = cli(root / "project", env, "jobs", "list", status=1).stderr
-                assert f"{name}/job.json" in error.decode(), error
+                error = cli(root / "project", env, "jobs", "show", name, status=1)
+                assert expected in error.stderr.decode(), error
 
             # These cannot even be opened as a file.
             for i, name in enumerate(("folder", "loop")):
@@ -1158,10 +1160,8 @@ def test_list_unreadable():
                 else:
                     record.symlink_to(record)
                 reported(name, "job.json")
-                shutil.rmtree(saved.jobs / name)
             (saved.jobs / "ring").symlink_to("ring")
             reported("ring", "symbolic link")
-            found["ring"] = "unreadable"
 
             # Whose session this is cannot be known, so its ID stays out.
             for name in ("lost-text", "lost-file", "lost-folder"):
@@ -1188,7 +1188,7 @@ def test_list_unreadable():
             assert "unknown session" in unknown and "lost-" not in unknown, unknown
 
 
-def test_list_closed_journal():
+def test_list_without_permission():
     """A journal that may not be read is reported, as its state is not known."""
     if not (command := plain_user()):
         return
@@ -1203,6 +1203,13 @@ def test_list_closed_journal():
             assert "session" in page["warning"], page
             reason = str(ask(client, prompt="go on", session_id="closed"))
             assert "Permission denied" in reason, reason
+        # The worker of this job is gone, but nobody may record that here.
+        stuck = saved.job("stuck", 100, state="running")
+        stuck.chmod(0o500)
+        jobs = subprocess.check_output(
+            [*command, "jobs", "list"], cwd=root / "project", env=env
+        )
+        assert json.loads(jobs) == [{"id": "stuck", "state": "running"}]
 
 
 def test_list_copied_job():
@@ -1290,8 +1297,6 @@ def test_list_matches_cli():
         sessions = [item for item in items if item["kind"] == "session"]
         lines = "".join(f"{item['id']}  |  {item['title']}\n" for item in sessions)
         assert cli(cwd, env, "sessions").stdout.decode() == lines
-        if any(item["state"] == "unreadable" for item in items):
-            return
         # The CLI settles a running job whose worker is gone. Then both say so.
         listed = states(json.loads(cli(cwd, env, "jobs", "list").stdout))
         assert listed == {
@@ -1465,7 +1470,7 @@ if __name__ == "__main__":
     test_list_pages()
     test_list_only_reads()
     test_list_unreadable()
-    test_list_closed_journal()
+    test_list_without_permission()
     test_list_copied_job()
     test_list_while_changing()
     test_list_matches_cli()
