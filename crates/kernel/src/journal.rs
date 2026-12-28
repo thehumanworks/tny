@@ -802,6 +802,13 @@ mod tests {
         let recent = transcript(&root, "s")?;
         assert!(recent.len() > 15_000 && recent.len() <= 16_000);
         assert!(recent.ends_with("bbb\n"));
+        // A peer may read while the next record is still being written.
+        let path = root.join("runs/s/events.jsonl");
+        fs::OpenOptions::new()
+            .append(true)
+            .open(path)?
+            .write_all(b"{")?;
+        assert_eq!(transcript(&root, "s")?, recent);
         fs::remove_dir_all(root)?;
         Ok(())
     }
