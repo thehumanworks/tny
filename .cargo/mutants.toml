@@ -31,4 +31,16 @@ exclude_re = [
     'replace > with >= in Session::select',
     # The idle check then reads the ledger more often, or a second later.
     ':47: replace > with (==|>=) in Supervisor::claim',
+
+    # Wrong versions that no test here can show
+    # These are not harmless.
+    # Needs a job removed between two reads.
+    'replace match guard gone\(&dir\) with false in list$',
+    'replace match guard gone\(&dir\) with false in jobs$',
+    # Needs a file system that cannot swap names.
+    'replace match guard self\.to\.is_some\(\) with false in Edit::swap$',
+    # Whether a directory reached the disk only shows after a power cut.
+    'replace Edit::sync -> Result<\(\)> with Ok\(\(\)\)$',
+    # Needs a directory that fails to open or sync for another reason.
+    'replace match guard matches!\(e\.kind\(\), NotFound \| PermissionDenied\) with true in Edit::sync$',
 ]
