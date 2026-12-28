@@ -416,13 +416,16 @@ fn a_record_that_cannot_be_read_is_not_gone() {
         fs::rename(&record, &away).unwrap();
         std::os::unix::fs::symlink(&record, &record).unwrap();
         let refused = jobs(&fixture.cfg, &[action, "2"]);
-        // A list only informs, so it goes on without that job.
-        let list = jobs(&fixture.cfg, &["list"]).unwrap();
-        assert!(list.text.contains(r#""id":"2""#), "{}", list.text);
+        // A list does not leave it out silently either.
+        let listed = jobs(&fixture.cfg, &["list"]);
         fs::remove_file(&record).unwrap();
         fs::rename(&away, &record).unwrap();
         let Err(error) = refused else {
             panic!("{action} did not notice the first job");
+        };
+        assert!(format!("{error:#}").contains("job.json"), "{error:#}");
+        let Err(error) = listed else {
+            panic!("the list left out the first job");
         };
         assert!(format!("{error:#}").contains("job.json"), "{error:#}");
         assert_eq!(fixture.record(), tuple(start.0, [start.1[0], state]));
