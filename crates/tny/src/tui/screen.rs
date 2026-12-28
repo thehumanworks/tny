@@ -146,15 +146,24 @@ impl Screen {
     pub async fn navigation(
         &mut self,
         key: &Key,
-        confirming: bool,
+        agent: &super::Worker,
         tail: Option<Vec<String>>,
     ) -> bool {
         let (width, height) = self.dims;
         if self.reader.is_none() {
-            if !matches!(key, Key::PageUp | Key::WheelUp | Key::Ctrl('y')) {
-                return matches!(key, Key::PageDown | Key::WheelDown);
+            if !matches!(
+                key,
+                Key::PageUp | Key::WheelUp | Key::WheelDown | Key::Ctrl('y')
+            ) {
+                return matches!(key, Key::PageDown);
             }
-            if tail.as_ref().is_none_or(Vec::is_empty)
+            let card = &agent.streaming.card;
+            let interactive = card.controls() > 0;
+            if !interactive && *key == Key::WheelDown {
+                return true;
+            }
+            if !interactive
+                && tail.as_ref().is_none_or(Vec::is_empty)
                 && self.output.is_empty()
                 && !matches!(key, Key::Ctrl('y'))
                 && !self.history.has_buttons(16384)
@@ -169,6 +178,14 @@ impl Screen {
             let mut reader = self.history.reader(width, visible);
             let opened = if matches!(key, Key::Ctrl('y')) {
                 reader.latest()
+            } else if interactive {
+                let (mut view, start) = card.transcript(width - 1, &self.targets.hits);
+                view.rows.extend(tail.unwrap_or_default());
+                if let Some(label) = &agent.card_stats {
+                    view.rows.extend(stats(label, width));
+                }
+                reader.include_card(view, start);
+                reader.navigate(key, height)
             } else if let Some(tail) = tail {
                 reader.include_stream(tail, height);
                 true
@@ -185,12 +202,15 @@ impl Screen {
         }
         self.resume();
         // A request that arrived out of sight must be shown before it can be answered.
-        confirming
+        agent.confirm.is_some()
             || matches!(
                 key,
-                Key::PageDown
+                Key::PageUp
+                    | Key::PageDown
                     | Key::Ctrl('y')
+                    | Key::Up
                     | Key::Down
+                    | Key::WheelUp
                     | Key::WheelDown
                     | Key::End
                     | Key::Escape
@@ -494,7 +514,11 @@ impl Screen {
                 )
         };
         t.drag.reconcile(&hits);
-        t.hits = hits;
+        // A wheel burst can cross the live page before the next live paint.
+        // Keep its page offset. Clearing the owner still disables all taps.
+        if !reading {
+            t.hits = hits;
+        }
         t.dims = self.dims;
         t.owner = clickable.then_some(owner);
         if reading {

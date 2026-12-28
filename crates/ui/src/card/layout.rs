@@ -839,6 +839,22 @@ impl Canvas {
         self.arrange(width, height, self.surface(true), following)
     }
 
+    /// The complete, read-only chat and the first row of the displayed page.
+    /// Use the rendered offset because the last page can overlap its predecessor.
+    pub fn transcript(&self, width: usize, hits: &[Hit]) -> (Layout, usize) {
+        let start = match hits.last() {
+            Some(Hit {
+                target: Target::Page { start, .. },
+                revision,
+                ..
+            }) if *revision == self.revision => *start,
+            _ => 0,
+        };
+        let mut view = self.arrange(width, usize::MAX, Surface::Chat { copy: true }, 0);
+        view.hits.clear();
+        (view, start)
+    }
+
     fn surface(&self, copy: bool) -> Surface {
         if self.focused() {
             Surface::Controls { copy }
