@@ -1,0 +1,362 @@
+use super::{Pair, Run, Table, geometry};
+use tny_ui::*;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
+
+const COLORS: [&str; 2] = [LILAC, MINT];
+
+#[derive(Default)]
+pub(super) struct Layout {
+    width: usize,
+    rows: Vec<(usize, [String; 2])>,
+}
+
+impl Layout {
+    fn reflow(&mut self, pairs: &[Pair], width: usize) {
+        if self.width == width {
+            return;
+        }
+        self.width = width;
+        self.rows.clear();
+        for (i, pair) in pairs.iter().enumerate() {
+            let mut left = pane(pair, 0, width).into_iter();
+            let mut right = pane(pair, 1, width).into_iter();
+            for _ in 0..left.len().max(right.len()) {
+                self.rows.push((
+                    i,
+                    [
+                        left.next().unwrap_or_default(),
+                        right.next().unwrap_or_default(),
+                    ],
+                ));
+            }
+        }
+    }
+}
+
+fn status(run: &Run) -> String {
+    let mark = if run.ok {
+        format!("{MINT}✓")
+    } else {
+        format!("{ROSE}!")
+    };
+    format!("{mark} {}{CLEAR}", clip(&run.status, 10))
+}
+
+fn span(text: &str, other: &str) -> std::ops::Range<usize> {
+    let common = text
+        .graphemes(true)
+        .zip(other.graphemes(true))
+        .take_while(|(a, b)| a == b)
+        .map(|(a, _)| a.len())
+        .sum::<usize>();
+    let tail = text[common..]
+        .graphemes(true)
+        .rev()
+        .zip(other[common..].graphemes(true).rev())
+        .take_while(|(a, b)| a == b)
+        .map(|(a, _)| a.len())
+        .sum::<usize>();
+    common..text.len() - tail
+}
+
+fn pane(pair: &Pair, side: usize, width: usize) -> Vec<String> {
+    let Some(line) = &pair[side] else {
+        return vec![format!("{FAINT}·{CLEAR}")];
+    };
+    let color = COLORS[side];
+    let changed = pair[0] != pair[1];
+    let range = span(line, pair[1 - side].as_deref().unwrap_or_default());
+    let normal = if changed { INK } else { SOFT };
+    let mut row = normal.to_owned();
+    let mut used = 0;
+    let mut rows = vec![];
+    let mut highlighted = false;
+    for (i, cluster) in line.grapheme_indices(true) {
+        let len = cluster.width();
+        if used + len > width {
+            row.push_str(CLEAR);
+            rows.push(row);
+            row = normal.to_owned();
+            used = 0;
+            highlighted = false;
+        }
+        if range.contains(&i) != highlighted {
+            highlighted = !highlighted;
+            if highlighted {
+                row.push_str(&format!("{color}{BOLD}\x1b[7m"));
+            } else {
+                row.push_str(CLEAR);
+                row.push_str(normal);
+            }
+        }
+        row.push_str(cluster);
+        used += len;
+    }
+    row.push_str(CLEAR);
+    rows.push(row);
+    rows
+}
+
+fn center(text: &str, width: usize) -> String {
+    let gap = width.saturating_sub(cells(text));
+    format!("{}{text}{}", " ".repeat(gap / 2), " ".repeat(gap - gap / 2))
+}
+
+fn folio(run: usize, side: usize, status: String) -> Vec<String> {
+    let digits = [
+        ["▛▀▜", "▌ ▐", "▙▄▟"],
+        [" ▟ ", " ▐ ", "▄▟▄"],
+        ["▀▀▜", "▛▀▀", "▙▄▄"],
+        ["▀▀▜", " ▀▜", "▄▄▟"],
+        ["▌ ▐", "▙▄▟", "  ▐"],
+        ["▛▀▀", "▀▀▜", "▄▄▟"],
+        ["▛▀▀", "▛▀▜", "▙▄▟"],
+        ["▀▀▜", "  ▐", "  ▐"],
+        ["▛▀▜", "▛▀▜", "▙▄▟"],
+        ["▛▀▜", "▀▀▜", "▄▄▟"],
+    ];
+    let mut rows = vec![String::new()];
+    for (a, b) in digits[run / 10].into_iter().zip(digits[run % 10]) {
+        rows.push(format!("{}{a} {b}{CLEAR}", COLORS[side]));
+    }
+    let name = if side == 0 { "A" } else { "B" };
+    rows.push(format!("{}{name}  {status}", COLORS[side]));
+    rows
+}
+
+impl Table {
+    // The five veins partition the aligned output. An eyespot marks a changed
+    // band, a diamond the current line. Its position encodes relative line width.
+    fn wings(&self) -> Vec<String> {
+        let left = [
+            " ▄▟█████▄▄    ╲",
+            " ▜██░░░░░▀█▄   ",
+            "  ▀██▄▄░░░░▀██▄",
+            "     ▄█░░░░▄█▀ ",
+            "    ▀█▀▀▀▀     ",
+        ];
+        let right = [
+            "╱    ▄▄█████▙▄ ",
+            "   ▄█▀░░░░░██▛ ",
+            "▄██▀░░░░▄▄██▀  ",
+            " ▀█▄░░░░█▄     ",
+            "     ▀▀▀▀█▀    ",
+        ];
+        let body = ["   ", "╲●╱", "▐█▌", " ▉ ", " ▀ "];
+        let peak = self
+            .pairs
+            .iter()
+            .flatten()
+            .flatten()
+            .map(|s| s.width())
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        (0..5)
+            .map(|i| {
+                let selected = self.band(i).contains(&self.focus);
+                let band = &self.pairs[self.band(i)];
+                let changed = band.iter().any(|[a, b]| a != b);
+                let wing = |side: usize, outline: &str| {
+                    let width = band
+                        .iter()
+                        .filter_map(|pair| pair[side].as_ref())
+                        .map(|s| s.width())
+                        .max()
+                        .unwrap_or(0);
+                    let ink = COLORS[side];
+                    let outer = if changed { ink } else { FAINT };
+                    let mut result = format!("{outer}{outline}");
+                    if changed {
+                        let spot = if selected { "◆" } else { "●" };
+                        let (inner, outer_edge) = [(7, 11), (5, 11), (2, 10), (4, 8), (6, 9)][i];
+                        let pos = inner + width * (outer_edge - inner) / peak;
+                        let at = if side == 0 { 14 - pos } else { pos };
+                        let mut indexes = outline.char_indices().skip(at);
+                        let start = indexes.next().unwrap().0;
+                        let end = indexes.next().unwrap().0;
+                        result.replace_range(
+                            outer.len() + start..outer.len() + end,
+                            &format!("{AMBER}{spot}{outer}"),
+                        );
+                    }
+                    result
+                };
+                let spine = if selected { AMBER } else { SKY };
+                format!(
+                    "{}{spine}{}{}{CLEAR}",
+                    wing(0, left[i]),
+                    body[i],
+                    wing(1, right[i])
+                )
+            })
+            .collect()
+    }
+
+    fn heading(&self, height: usize) -> Vec<String> {
+        let width = self.width;
+        let runs = self.runs();
+        let title = if width >= 56 {
+            format!("{MINT}▞{SKY}▚ {INK}{BOLD}Light Table{CLEAR}   ")
+        } else {
+            String::new()
+        };
+        let command = clip(&runs[0].command, width - 4 - cells(&title));
+        let mut rows = vec![format!(" {title}{SKY}›{CLEAR} {BOLD}{command}{CLEAR}")];
+        if height < 6 || width < 32 {
+            return rows;
+        }
+        let changes = self.pairs.iter().filter(|[a, b]| a != b).count();
+        let label = match changes {
+            0 => "Same preview".to_string(),
+            1 => "1 changed line".to_string(),
+            n => format!("{n} changed lines"),
+        };
+        let right = self.right + 1;
+        let first = status(&runs[0]);
+        let last = status(&runs[self.right]);
+        if width >= 67 && height >= 16 {
+            let map = self.wings();
+            let margin = (width - cells(&map[0])) / 2;
+            let left = folio(1, 0, first);
+            let right = folio(right, 1, last);
+            for (i, line) in map.iter().enumerate() {
+                rows.push(format!(
+                    "{}{line}{}",
+                    center(&left[i], margin),
+                    center(&right[i], margin)
+                ));
+            }
+            let mut strip = String::new();
+            if runs.len() * 3 + 30 <= width {
+                for (i, run) in runs.iter().enumerate() {
+                    if i > 0 {
+                        strip.push_str(&format!("{FAINT}──"));
+                    }
+                    strip.push_str(if run.ok { MINT } else { ROSE });
+                    strip.push(if i == self.right { '◆' } else { '●' });
+                }
+            }
+            rows.push(center(
+                &format!(
+                    "{strip}  {SOFT}{} runs  {FAINT}·{CLEAR}  {SKY}{label}{CLEAR}",
+                    runs.len()
+                ),
+                width,
+            ));
+        } else {
+            rows.push(center(
+                &format!("{LILAC}A{CLEAR} {first}   {MINT}B{CLEAR} {last}"),
+                width,
+            ));
+            if height >= 15 && width >= 33 {
+                rows.extend(self.wings().iter().map(|line| center(line, width)));
+            }
+            if height >= 10 {
+                rows.push(center(
+                    &format!("{SOFT}{right}/{}  ·  {label}{CLEAR}", runs.len()),
+                    width,
+                ));
+            }
+        }
+        rows
+    }
+
+    pub fn rows(&mut self, width: usize, height: usize) -> Vec<String> {
+        if self.width != width || self.height != height {
+            self.offset = 0;
+        }
+        self.width = width;
+        self.height = height;
+        self.wing_origin = if width >= 67 && height >= 16 {
+            Some(((width - 33) / 2, 1))
+        } else if width >= 33 && height >= 15 {
+            Some(((width - 33) / 2, 2))
+        } else {
+            None
+        };
+        let split = self.split();
+        let mut rows = self.heading(height);
+        let gutter = if split { 5 } else { 3 };
+        let pane_width = if split { (width - 3) / 2 } else { width };
+        let text_width = pane_width - gutter;
+        if height >= 8 {
+            let rule = format!("{FAINT}{}{CLEAR}", "─".repeat(pane_width));
+            rows.push(if split {
+                format!("{rule}{FAINT}─┬─{CLEAR}{rule}")
+            } else {
+                let name = if self.side == 0 { " A " } else { " B " };
+                format!(
+                    "{}{BOLD}{name}{CLEAR}{FAINT}{}{CLEAR}",
+                    COLORS[self.side],
+                    "─".repeat(width - 3)
+                )
+            });
+        }
+        let visible = height - rows.len() - 1;
+        self.layout.reflow(&self.pairs, text_width);
+        let body = &self.layout.rows;
+        let anchor = body.partition_point(|(i, _)| *i < self.focus);
+        let start = geometry::origin(anchor, visible, body.len().max(1));
+        let top = start
+            .saturating_add_signed(self.offset)
+            .min(body.len().saturating_sub(visible));
+        self.offset = top as isize - start as isize;
+        for (row, (i, lines)) in body.iter().enumerate().skip(top).take(visible) {
+            let pair = &self.pairs[*i];
+            let continued = row > 0 && body[row - 1].0 == *i;
+            let column = |side: usize| {
+                let text = &lines[side];
+                let marker = if continued || pair[0] == pair[1] {
+                    " "
+                } else if side == 0 {
+                    "−"
+                } else {
+                    "+"
+                };
+                let color = if *i == self.focus {
+                    AMBER
+                } else {
+                    COLORS[side]
+                };
+                let prefix = if split {
+                    format!("  {color}{marker}{CLEAR}  ")
+                } else {
+                    format!(" {color}{marker}{CLEAR} ")
+                };
+                format!("{prefix}{text}")
+            };
+            if split {
+                let left = column(0);
+                let gap = " ".repeat(pane_width.saturating_sub(cells(&left)));
+                rows.push(format!("{left}{gap} {FAINT}│{CLEAR} {}", column(1)));
+            } else {
+                rows.push(column(self.side));
+            }
+        }
+        rows.resize(height - 1, String::new());
+        let mut hints = vec!["space flip", "↑↓ change", "esc"];
+        if self.runs().len() > 2 {
+            hints.push("←→ run");
+        }
+        if self.groups.len() > 1 {
+            hints.push("tab command");
+        }
+        if self.folded && width >= 83 {
+            hints.push("enter split");
+        }
+        hints.push("pgup/dn scroll");
+        let mut hint = String::new();
+        for key in hints {
+            if cells(&hint) + key.width() + 4 <= width {
+                if !hint.is_empty() {
+                    hint.push_str(" · ");
+                }
+                hint.push_str(key);
+            }
+        }
+        rows.push(format!(" {SOFT}{hint}{CLEAR}"));
+        rows
+    }
+}

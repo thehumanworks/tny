@@ -211,6 +211,53 @@ def test_host_sections_and_copy():
     print("ok  host sections, clipboard contents and draft preservation")
 
 
+def test_light_table():
+    requests = []
+
+    def respond(h):
+        requests.append(h.body())
+        index = len(requests)
+        if index <= 3:
+            (root / "result").write_text(
+                f"attempt {index}\n" + "stable\n" * 30 + f"last {index}\n"
+            )
+            call(h, "cat result", str(index))
+        else:
+            answer(h, "Inspection complete")
+
+    with (
+        service(respond) as (root, env),
+        terminal(BIN, root, env, cols=100, rows=22) as t,
+    ):
+        t.send("inspect\r")
+        t.expect_all("Inspection complete", "ctrl-l compare")
+        t.send("draft")
+        t.expect("> draft")
+        t.tmux("send-keys", "C-l")
+        t.expect_all("Light Table", "attempt 1", "attempt 3", "space flip")
+        t.send(point(6, 43) + point(6, 43, release=True))
+        t.expect_all("last 1", "last 3")
+        t.tmux("send-keys", "Left")
+        t.expect_all("last 1", "last 2")
+        t.size(38, 22)
+        narrow = t.expect_all("last 2", "space flip")
+        assert "last 1" not in narrow
+        t.tmux("send-keys", "Space")
+        first = t.expect("last 1")
+        assert first.splitlines().index(" − last 1") == narrow.splitlines().index(
+            " + last 2"
+        )
+        t.tmux("send-keys", "Up")
+        t.expect("attempt 1")
+        t.size(100, 22)
+        t.tmux("send-keys", "Enter")
+        t.expect_all("attempt 1", "attempt 2")
+        t.tmux("send-keys", "Escape")
+        t.expect("> draft")
+        assert len(requests) == 4
+    print("ok  Light Table flips aligned results and restores the draft")
+
+
 def test_edit():
     stream = Stream()
     with (
@@ -384,6 +431,7 @@ if __name__ == "__main__":
     test_native_client()
     test_native_interruption()
     test_host_sections_and_copy()
+    test_light_table()
     test_edit()
     test_series_draft()
     test_cancel_and_replay()

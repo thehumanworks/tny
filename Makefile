@@ -123,6 +123,7 @@ verify-cache: debug
 	sh tests/formal/cache.sh $(dir $(BIN))
 verify-verus:
 	verus --crate-type lib crates/ui/src/card/navigation.rs
+	verus --crate-type lib crates/tny/src/tui/light_table/geometry.rs
 
 test: debug
 	python3 tests/test_ui_checkpoint.py

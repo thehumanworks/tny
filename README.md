@@ -27,6 +27,7 @@ Run `tny --continue` (or `tny -c`) to resume the foreground conversation with th
 | Delegate a persistent goal | `/goal TEXT` then `/goals start` |
 | Interact with an answer | Ctrl-G |
 | Expand or collapse a terminal result or reasoning summary | Click its header, or Ctrl-Y for the latest section |
+| Compare repeated commands in Light Table | Ctrl-L, then Space to flip between runs |
 | Copy text, code, tables or a section | Click [Copy] on its frame |
 | Paste an image or attach media | Ctrl-V, `/attach` |
 | Talk with the agent | Ctrl-R |
@@ -41,6 +42,10 @@ A message you send while Tiny works joins the running turn before its next model
 You can interact with an answer while Tiny is still writing it. Tap a control to draft a reply, or press Ctrl-G, navigate with Tab or the arrows, toggle with Space and press Enter to return to the composer. Only you send the draft. Tiny keeps your selection when a control moves. If an option disappears or its reply changes, review the draft before sending.
 
 Write a message, then press **Tab** to choose where it goes. While Tiny works, Tab cycles through **Next turn**, **Parallel** and the default send action. When idle, Tab offers **Parallel** immediately. Parallel opens a fresh conversation in the same workspace and is available for plain text without attachments. Esc resets the destination and keeps the text. Enter submits. In a completion menu, Tab still fills the selection.
+
+**Light Table** opens a snapshot of repeated commands with **Ctrl-L**. A is the earliest retained run and B starts at the latest. Use ←→ to move B, Tab to switch commands, ↑↓ to jump between changed lines and Page Up/Down to scroll. Each row of the moth represents a fifth of the aligned output. Tap a gold spot to jump to a change there. Space flips A/B in place. Enter restores facing pages at 84 columns or wider. Esc returns to your draft.
+
+Tiny matches exact command text from agent and `!` shell results in the current conversation, in completion order. It keeps up to 64 results or 4 MiB in memory. Each preview shows up to 8,192 lines or 256 KiB of captured output with tabs expanded and control characters filtered. Use Ctrl-Y to inspect the latest agent result. Close and reopen Light Table for new runs.
 
 **Ctrl-G** focuses a card. On a selectable bar chart, Space stages a choice and ↑↓ compares it with another row. Enter puts the highlighted reply in the editor. You can edit it before sending. Tiny keeps measurements and reply previews visible when space allows and prioritizes the controls on shorter screens. Press Esc to return to the conversation.
 

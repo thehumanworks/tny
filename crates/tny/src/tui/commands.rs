@@ -68,6 +68,19 @@ impl App {
                 self.screen.alternate(active);
                 return Ok(());
             }
+            _ if self.screen.compare_key(&key) => return Ok(()),
+            Key::Ctrl('l')
+                if !self.screen.reading()
+                    && self.current().confirm.is_none()
+                    && self.current().reviews.active.is_none() =>
+            {
+                if let Some(table) = self.current().runs.open() {
+                    self.screen.compare(table);
+                } else {
+                    self.alert = Some("Run the same command twice to compare its output".into());
+                }
+                return Ok(());
+            }
             Key::Pointer(input::Pointer::Down, x, y) => {
                 let a = &mut self.work[self.active];
                 if let Some(text) = self.screen.frame_click(a.key, x, y) {
@@ -459,7 +472,7 @@ impl App {
                 _=rx=>Err(anyhow::anyhow!("interrupted")),
                 output=workspace.run(&cmd,1<<20,Duration::from_secs(1800))=>output
             };
-            let _ = tx.send(Update::Worker(key, Event::Shell(result)));
+            let _ = tx.send(Update::Worker(key, Event::Shell(cmd, result)));
         });
         Ok(())
     }
@@ -595,6 +608,8 @@ impl App {
                     .print(" ! runs in your workspace and attaches output · /clear discards it");
                 self.screen
                     .print(" ctrl-f fullscreen · pgup/pgdn scroll · end or esc back to live");
+                self.screen
+                    .print(" ctrl-l light table · compare repeated commands · space flips runs");
                 self.screen.print(
                     " ctrl-t agents · ctrl-n/p switch · ctrl-g card · ctrl-v image · ctrl-r voice",
                 );

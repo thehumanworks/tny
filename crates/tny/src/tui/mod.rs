@@ -2,6 +2,7 @@ mod commands;
 mod editor;
 mod goals;
 mod history;
+mod light_table;
 mod review;
 mod screen;
 mod terminal;
@@ -58,6 +59,7 @@ struct Worker {
     unread: bool,
     failed: bool,
     backlog: VecDeque<Entry>,
+    runs: light_table::Runs,
     streaming: Stream,
     reviews: review::Reviews,
     card_stats: Option<String>,
@@ -92,6 +94,7 @@ impl Worker {
             unread: false,
             failed: false,
             backlog: VecDeque::new(),
+            runs: light_table::Runs::default(),
             streaming: Stream::default(),
             card_stats: None,
             voice: None,
@@ -202,7 +205,7 @@ enum Update {
 enum Event {
     Agent(Notice),
     Finish(Box<Session>, Option<String>),
-    Shell(Result<tny_kernel::terminal::Output>),
+    Shell(String, Result<tny_kernel::terminal::Output>),
     Pasted(Result<Media>),
     Voice(u64, crate::voice::Event),
 }
@@ -633,7 +636,11 @@ impl App {
                 self.publish(i, State::Permission, "Approve terminal command");
             }
             Notice::Receipt { command, ok, text } => {
-                self.section(i, Section::terminal(&command, &text, ok))
+                let section = Section::terminal(&command, &text, ok);
+                if let Some((status, output)) = text.split_once('\n') {
+                    a.runs.record(command, status, output, ok);
+                }
+                self.section(i, section)
             }
             Notice::Stats(u) => {
                 // Retain visible partial text if the request was interrupted.
@@ -690,7 +697,7 @@ impl App {
                 }
                 self.start_waiting(i)?;
             }
-            Event::Shell(result) => {
+            Event::Shell(cmd, result) => {
                 let a = &mut self.work[i];
                 a.status.clear();
                 a.stop = None;
@@ -698,6 +705,8 @@ impl App {
                 match result {
                     Ok(out) => {
                         let label = format!("shell exit {}", out.code);
+                        a.runs
+                            .record(cmd, &format!("exit: {}", out.code), &out.text, out.ok);
                         let text = clean(&out.text);
                         self.work[i].attached = Some(text.clone());
                         self.line(i, text.trim_end());

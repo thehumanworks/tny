@@ -2,6 +2,7 @@ use super::{
     App, Destination, Key, WorkerId,
     editor::{Editor, Kind},
     history::{Entry, History, Reader},
+    light_table::Table,
 };
 use crate::input::Pointer;
 use std::io::{self, Write};
@@ -86,6 +87,7 @@ pub struct Screen {
     column: usize,
     history: History,
     reader: Option<Reader>,
+    table: Option<Table>,
     mouse: Option<u16>,
     targets: Targets,
     pub fullscreen: bool,
@@ -195,7 +197,30 @@ impl Screen {
                     | Key::Ctrl('c')
             )
     }
+    pub(super) fn compare(&mut self, table: Table) {
+        let (width, height) = self.dims;
+        let visible = match self.buffer {
+            Buffer::Card { visible } => visible,
+            _ => height.saturating_sub(self.height),
+        };
+        self.reader = Some(self.history.reader(width, visible));
+        self.table = Some(table);
+    }
+
+    pub(super) fn compare_key(&mut self, key: &Key) -> bool {
+        let Some(table) = &mut self.table else {
+            return false;
+        };
+        if matches!(key, Key::Escape | Key::Ctrl('l' | 'c')) {
+            self.resume();
+        } else {
+            table.navigate(key);
+        }
+        true
+    }
+
     fn resume(&mut self) {
+        self.table = None;
         if let Some(reader) = self.reader.take() {
             match self.buffer {
                 Buffer::Overlay => {
@@ -399,7 +424,14 @@ impl Screen {
         let mut col = col;
         let reading = self.reader.is_some();
         if let Some(reader) = &mut self.reader {
-            rows = reader.rows(width, height);
+            if let Some(table) = &mut self.table {
+                rows = table.rows(width - 1, height);
+                if let Some(message) = reader.notice {
+                    rows[height - 1] = format!("{AMBER}{}", clip(message, width - 1));
+                }
+            } else {
+                rows = reader.rows(width, height);
+            }
             // Keep the hidden cursor at the top. On a height reduction tmux can
             // then discard the bottom of this temporary view without saving it.
             cursor = 0;
@@ -804,6 +836,12 @@ impl App {
         self.screen.dims = size();
         self.screen.targets.copies.clear();
         if self.screen.reading() {
+            if self.screen.table.is_some() {
+                self.screen.reader.as_mut().unwrap().notice = self.work[self.active]
+                    .confirm
+                    .as_ref()
+                    .map(|_| "Approval waiting · esc to review");
+            }
             return self
                 .screen
                 .draw(Vec::new(), 0, 0, self.work[self.active].key, vec![]);
@@ -1027,6 +1065,9 @@ impl App {
                 footer = "ctrl-g form · enter send".into();
             } else if agent.attached.is_some() {
                 footer = "shell output attached · /clear discards it · @ files".into();
+                if agent.runs.repeated() {
+                    footer = "shell output attached · ctrl-l compare · /clear discards it".into();
+                }
             } else if agent.voice.is_some() {
                 footer = "◉ listening · ctrl-r stop · @ files".into();
             } else {
@@ -1060,6 +1101,13 @@ impl App {
                         "$ skills"
                     };
                     format!("@ files · {action} · {extra}")
+                } else if agent.runs.repeated() && !live_mic {
+                    let mode = if self.screen.fullscreen {
+                        "inline"
+                    } else {
+                        "fullscreen"
+                    };
+                    format!("ctrl-l compare · @ files · / commands · ctrl-t agents · ctrl-f {mode}")
                 } else if self.screen.fullscreen {
                     format!(
                         "@ files · $ skills · / commands · ctrl-f inline · {hint} · pgup history · ctrl-t agents"
