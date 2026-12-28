@@ -22,4 +22,5 @@ __pycache__/
 *.pyc
 
 /target/
+/mutants.out*/
 .direnv

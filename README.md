@@ -196,6 +196,8 @@ nix develop .#rex -c make test-rex
 nix develop -c make valgrind   # Linux
 ```
 
+After changing job, session or goal code, run `nix develop -c make mutants SINCE=main` to check that a test notices each small wrong change to your lines. Without `SINCE` it checks all of that code, which takes hours.
+
 ## Tiny releases
 
 After the native and workspace checks pass on main, CI publishes the tested

@@ -4,10 +4,12 @@ import fcntl
 import hashlib
 import json
 import os
+import pathlib
 import re
 import shutil
 import signal
 import subprocess
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -22,6 +24,7 @@ from programmable import (
     plain_user,
     service,
 )
+from terminal import terminal
 
 
 def wait(project, env, job_id):
@@ -359,13 +362,67 @@ def test_executable_bits():
         target = project / "run.sh"
         target.write_text("exit\n")
         # Everyone who may read the file may run it. The rest of the mode stays.
-        for change, before, after in [("-x", 0o750, 0o640), ("+x", 0o640, 0o750)]:
+        cases = [("-x", 0o750, 0o640), ("+x", 0o640, 0o750), ("+x", 0o654, 0o755)]
+        for change, before, after in cases:
             target.chmod(before)
             job = edit(project, env, f"chmod {change} run.sh")
             for action, mode in [("apply", after), ("revert", before)]:
                 cli(project, env, "jobs", action, job)
                 assert target.stat().st_mode & 0o777 == mode, (change, action)
     print("ok  a job can add and remove the executable bit")
+
+
+def test_refused_edits():
+    with service(None) as (root, env):
+        project = root / "project"
+        (project / "sub").mkdir(parents=True)
+        (project / "sub/file").write_text("original\n")
+        # A copy of the workspace must not reach files outside it.
+        (project / "out").symlink_to(root)
+        cli(project, env, "agent", "define", "worker", "Review", "--global")
+        result = cli(project, env, "delegate", "worker", "--background", "review")
+        failed = wait(project, env, json.loads(result.stdout)["id"])
+        assert "link outside job workspace: out" in failed["result"], failed
+        (project / "out").unlink()
+
+        job = edit(project, env, "rm sub/file")
+        if command := plain_user():
+            (project / "sub").chmod(0o555)
+            run = subprocess.run(
+                [*command, "jobs", "apply", job],
+                cwd=project,
+                env=env,
+                capture_output=True,
+                timeout=15,
+                check=False,
+            )
+            (project / "sub").chmod(0o755)
+            assert run.returncode == 1 and b"Permission denied" in run.stderr
+            assert b"conflicting" not in run.stderr
+        assert (project / "sub/file").exists()
+    print("ok  links out of the workspace and refused edits are reported")
+
+
+def test_delegate_asks():
+    def fixture(h):
+        items = h.body()["input"]
+        done = any(item.get("type") == "function_call_output" for item in items)
+        child = "child task" in str([i for i in items if i.get("role") == "user"])
+        if done:
+            answer(h, "child done" if child else "parent done")
+        else:
+            call(h, "touch made" if child else "tny delegate worker 'child task'")
+
+    with service(fixture) as (root, env):
+        cli(root, env, "agent", "define", "worker", "Work")
+        with terminal(BIN, root, env, "--permission-mode", "ask") as t:
+            t.send("go\r")
+            for command in ["tny delegate worker", "touch made"]:
+                t.expect(f"Allow?  {command}", 20)
+                t.send("y")
+            t.expect("parent done", 20)
+        assert (root / "made").exists()
+    print("ok  a delegate asks the user before it runs a command")
 
 
 def test_two_partway_jobs():
@@ -1144,6 +1201,24 @@ def test_remove_waits():
         assert json.loads(cli(project, env, "jobs", "list").stdout) == []
         cli(project, env, "jobs", "remove", job)
         assert not directory.exists()
+
+        # Two removals that meet both succeed. Only Linux can show that both wait.
+        if sys.platform == "linux":
+            directory.mkdir()
+            save(data)
+            path = directory / "lock"
+            with path.open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                command = [BIN, "jobs", "remove", job]
+                quiet = {"cwd": project, "env": env, "stdout": subprocess.DEVNULL}
+                both = [subprocess.Popen(command, **quiet) for _ in "12"]
+                for process in both:
+                    fds = pathlib.Path(f"/proc/{process.pid}/fd")
+                    while not any(fd.resolve() == path for fd in fds.iterdir()):
+                        assert process.poll() is None
+                        time.sleep(0.01)
+                fcntl.flock(lock, fcntl.LOCK_UN)
+                assert [process.wait(10) for process in both] == [0, 0]
     print("ok  job removal waits for a finishing worker but not for a new run")
 
 
@@ -1253,6 +1328,8 @@ if __name__ == "__main__":
     test_recovery()
     test_overlapping_jobs()
     test_executable_bits()
+    test_refused_edits()
+    test_delegate_asks()
     test_two_partway_jobs()
     test_renamed_partway_job()
     test_partway_conflict()

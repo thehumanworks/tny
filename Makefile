@@ -7,7 +7,7 @@ UI = $(CARGO_TARGET_DIR)/debug/tny-ui
 .PHONY: all debug size install format lint test verify-dispatch verify-help test-ssh quality pre-commit hooks
 .PHONY: verify-panel verify-screen verify-steer verify-jobs verify-cache verify-concurrency verify-verus test-ssh-pty test-rex test-intent test-media valgrind bench-composer
 .PHONY: ui-preflight ui-fast ui-host-prepare ui-host-check ui-emulators ui-cross ui-bench
-.PHONY: ui-package-check ui-release ui-release-resume ui-publish ui-publish-dry-run
+.PHONY: ui-package-check ui-release ui-release-resume ui-publish ui-publish-dry-run mutants
 
 # Keep the standalone loop independent of Tiny, credentials and live models.
 ui-preflight:
@@ -173,6 +173,20 @@ valgrind: debug
 		python3 tests/workspace.py $(BIN); \
 		python3 tests/streaming.py $(BIN); \
 		python3 tests/steering.py $(BIN)
+
+# Takes hours, so no other target runs it. SINCE=main tests only changed code.
+# A mutated program can delete or write anywhere, hence the throwaway HOME,
+# which also holds the copies that cargo-mutants builds and removes. It stays
+# behind in /tmp: under target/ the tests would find this repository around
+# their own temporary folders and fail.
+MUTANTS_JOBS ?= 4
+mutants:
+	@set -eu; dir=$$(mktemp -d /tmp/tny-mutants.XXXXXX); \
+		$(if $(SINCE),cp -p "$$(git rev-parse --git-path index)" "$$dir/index"; GIT_INDEX_FILE="$$dir/index" git add -N .; \
+			GIT_INDEX_FILE="$$dir/index" git -c core.quotePath=false diff --merge-base $(SINCE) --default-prefix --no-color --no-ext-diff --no-textconv >"$$dir/diff";) \
+		export CARGO_HOME="$${CARGO_HOME:-$$HOME/.cargo}" HOME="$$dir" TMPDIR="$$dir" CARGO_INCREMENTAL=1; \
+		unset CARGO_TARGET_DIR; \
+		cargo mutants --workspace --jobs $(MUTANTS_JOBS) $(if $(SINCE),--in-diff "$$dir/diff")
 
 pre-commit: lint verify-dispatch verify-help verify-panel verify-screen verify-steer verify-jobs verify-cache verify-concurrency test
 quality: pre-commit test-ssh
