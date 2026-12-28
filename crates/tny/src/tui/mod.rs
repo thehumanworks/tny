@@ -627,6 +627,8 @@ impl App {
                 a.status = format!("Running {line}");
                 self.publish(i, State::Working, "Running a command");
             }
+            // The status keeps naming the parent's delegate command.
+            Notice::Delegated(_) => {}
             Notice::Confirm(cmd, tx) => {
                 let details = single(&cmd).len() + 11 >= self.screen.dims.0 || cmd.contains('\n');
                 a.confirm = Some((cmd.clone(), tx));

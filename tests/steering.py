@@ -398,6 +398,36 @@ def test_controller():
     print("ok  steering a controller ignores is answered in the next turn")
 
 
+def test_delegate_status():
+    """The status names the parent's running command, not those of its delegate."""
+
+    def setup(root, env):
+        cli(root, env, "agent", "define", "worker", "Work")
+        return []
+
+    with tiny(setup=setup) as (model, t, root):
+        t.send("begin\r")
+        model.next().call("tny delegate worker 'child task'", "delegate")
+        child = model.next()
+        assert child.said() == ["child task"], child.flow()
+        child.call(gate(root, "child"), "child")
+        started(root, "child")
+        t.expect("Running tny delegate worker")
+        release(root, "child")
+        child = model.next()
+        time.sleep(0.2)
+        view = t.screen()
+        assert "Running tny delegate worker" in view, view
+        child.answer("child done")
+        model.next().call(gate(root, "parent"), "parent")
+        t.expect("Running touch parent.up")
+        release(root, "parent")
+        model.next().answer("All finished")
+        t.expect_all("All finished", "@ files")
+        assert "Running" not in t.screen(), t.screen()
+    print("ok  a delegate leaves its parent's command in the status")
+
+
 def test_step_limit():
     with tiny("--max-steps", "1") as (model, t, root):
         t.send("measure\r")
@@ -644,6 +674,7 @@ if __name__ == "__main__":
         test_final_answer()
         test_stop()
         test_controller()
+        test_delegate_status()
         test_step_limit()
         test_skills()
         test_media()

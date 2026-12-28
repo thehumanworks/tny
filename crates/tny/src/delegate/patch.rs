@@ -1,11 +1,11 @@
 // Each attempt has its own Git database and index. Never touch the caller's
 // index or run a reset in their checkout, including on failure or retry.
 use crate::{config::Config, host::Host};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Component, Path, PathBuf},
 };
 use tny_kernel::store;
@@ -188,6 +188,13 @@ struct Version {
     mode: u32,
 }
 
+impl Version {
+    fn read(&self, blobs: &Path) -> Result<Vec<u8>> {
+        let blob = blobs.join(&self.blob);
+        fs::read(&blob).with_context(|| format!("read {}", blob.display()))
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct Change {
     path: PathBuf,
@@ -294,28 +301,275 @@ pub(super) async fn publish_tree(
     Ok(!changes.is_empty())
 }
 
-fn matches_file(path: &Path, blobs: &Path, version: Option<&Version>) -> Result<bool> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(version.is_none()),
-        Err(e) => return Err(e.into()),
-    };
-    let Some(version) = version else {
-        return Ok(false);
-    };
-    Ok(meta.is_file()
-        && meta.permissions().mode() & 0o777 == version.mode
-        && fs::read(path)? == fs::read(blobs.join(&version.blob))?)
+// A save replaces the file or touches its times.
+fn stamp(meta: &fs::Metadata) -> [i64; 5] {
+    [
+        meta.ino().cast_signed(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+        meta.ctime(),
+        meta.ctime_nsec(),
+    ]
 }
 
-type Edit = (PathBuf, Option<Version>, Option<Version>);
+/// Whether an error says that there is nothing at a path.
+pub fn missing(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    matches!(error.kind(), NotFound | NotADirectory)
+}
 
-// Preflight the whole set. An interrupted job may hold either version of each file.
-fn plan(cfg: &Config, dir: &Path, reverse: bool, interrupted: bool) -> Result<Vec<Edit>> {
+/// Whether a file could not be looked at. It may still be fine, so this is no
+/// conflict.
+pub fn unreadable(error: &anyhow::Error) -> bool {
+    let cause = error.root_cause().downcast_ref();
+    cause.is_some_and(|e| !missing(e))
+}
+
+/// How to clear the first file that keeps a partway job from being finished or
+/// undone. The saved copies are whole files, unlike the diff. Fails if that
+/// file cannot be read, because it may not be in the way.
+pub fn restore(cfg: &Config, dir: &Path) -> Result<Option<String>> {
     let changes: Vec<Change> = serde_json::from_slice(&fs::read(dir.join("files.json"))?)?;
     let blobs = dir.join("blobs");
-    let mut pending = Vec::new();
-    for change in changes {
+    for Change {
+        path,
+        before,
+        after,
+    } in changes
+    {
+        let path = cfg.cwd.join(path);
+        let below = || path.ancestors().take_while(|p| *p != cfg.cwd);
+        if !below().any(Path::is_symlink) {
+            match matches_file(&path, &blobs, &[before.as_ref(), after.as_ref()]) {
+                Ok(true) => continue,
+                Err(e) if unreadable(&e) => return Err(e),
+                _ => {}
+            }
+        }
+        // The file itself, or a file or link where its folder was.
+        let blocker = below()
+            .filter(|p| p.is_symlink() || p.exists() && (*p == path || !p.is_dir()))
+            .last();
+        let away = blocker.map(|p| format!("Move {} away.", p.display()));
+        // Without the file, a job that added or deleted it can go on.
+        let (Some(before), Some(after)) = (before, after) else {
+            return Ok(away);
+        };
+        return Ok(Some(format!(
+            "{} Copy {} (original, mode {:o}) or {} (job's version, mode {:o}) to {}.",
+            away.unwrap_or_default(),
+            blobs.join(before.blob).display(),
+            before.mode,
+            blobs.join(after.blob).display(),
+            after.mode,
+            path.display()
+        )));
+    }
+    Ok(None)
+}
+
+/// Nothing there is None. Any other failure says nothing about the file.
+fn stat(path: &Path) -> Result<Option<fs::Metadata>> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        meta => meta
+            .map(Some)
+            .with_context(|| format!("read {}", path.display())),
+    }
+}
+
+/// Whether `accept` takes what a file holds. It gets a single read, and the last
+/// look comes after it, because an edit can land while a large file is read or
+/// compared.
+fn judge(path: &Path, accept: impl FnOnce(u32, &[u8]) -> Result<bool>) -> Result<bool> {
+    let Some(meta) = stat(path)?.filter(fs::Metadata::is_file) else {
+        return Ok(false);
+    };
+    let accepted = fs::read(path)
+        .with_context(|| format!("read {}", path.display()))
+        .and_then(|found| accept(meta.permissions().mode() & 0o777, &found));
+    if stat(path)?.is_none_or(|now| stamp(&now) != stamp(&meta)) {
+        return Ok(false);
+    }
+    accepted
+}
+
+/// Whether a file holds one of these versions. None is no file.
+fn matches_file(path: &Path, blobs: &Path, versions: &[Option<&Version>]) -> Result<bool> {
+    if stat(path)?.is_none() {
+        return Ok(versions.iter().any(Option::is_none));
+    }
+    judge(path, |mode, found| {
+        for version in versions.iter().flatten() {
+            if version.mode == mode && version.read(blobs)? == found {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    })
+}
+
+pub struct Edit {
+    path: PathBuf,
+    // The new version waits here, beside the file it replaces, and the old one
+    // stays here until every file is replaced. The name holds the job's random
+    // ID, so a later run finds what a killed one left.
+    stage: PathBuf,
+    from: Option<Version>,
+    to: Option<Version>,
+    pending: bool,
+    // The new version was put in place, and the stage has what came out.
+    done: bool,
+}
+
+impl Edit {
+    fn conflict(&self) -> String {
+        format!("conflicting changes in {}", self.path.display())
+    }
+
+    /// Where a copy is written before it is complete. It is never swapped, so
+    /// only here can Tiny's own copy be cut short.
+    fn part(&self) -> PathBuf {
+        self.stage.with_extension("part")
+    }
+
+    /// Prepare the new version. Adds the directories it had to create to `made`.
+    pub fn stage(&self, blobs: &Path, made: &mut Vec<PathBuf>) -> Result<()> {
+        let Some(version) = &self.to else {
+            return Ok(());
+        };
+        let dir = self.path.parent().unwrap();
+        let mut missing = Vec::new();
+        for dir in dir.ancestors() {
+            if stat(dir)?.is_some() {
+                break;
+            }
+            missing.push(dir.to_owned());
+        }
+        made.extend(missing.into_iter().rev());
+        fs::create_dir_all(dir).with_context(|| dir.display().to_string())?;
+        let bytes = version.read(blobs)?;
+        store::publish_via(&self.part(), &self.stage, bytes, Some(version.mode))
+    }
+
+    fn check(&self, blobs: &Path) -> Result<bool> {
+        matches_file(&self.path, blobs, &[self.from.as_ref()])
+    }
+
+    /// Put the new version in place. Returns false if the file did not hold the
+    /// old one, which can have changed since it was checked. If that shows only
+    /// in what came out, `done` is set and `put_back` has to follow.
+    pub fn swap(&mut self, blobs: &Path) -> Result<bool> {
+        use std::io::ErrorKind::{AlreadyExists, NotFound};
+        let (a, b) = if self.to.is_some() {
+            (&self.stage, &self.path)
+        } else {
+            (&self.path, &self.stage)
+        };
+        let both = self.from.is_some() && self.to.is_some();
+        let kept = match store::rename_keeping(a, b, both) {
+            // Some filesystems cannot swap. An edit saved since the check is
+            // lost there.
+            Ok(false) if self.to.is_some() => fs::rename(a, b).map(|()| false),
+            Ok(false) => fs::remove_file(a).map(|()| false),
+            kept => kept,
+        };
+        let kept = match kept {
+            Err(e) if matches!(e.kind(), AlreadyExists | NotFound) => return Ok(false),
+            kept => kept.with_context(|| self.path.display().to_string())?,
+        };
+        self.done = true;
+        Ok(!kept || matches_file(&self.stage, blobs, &[self.from.as_ref()])?)
+    }
+
+    /// Restore the old version if the new one is still in place, and delete the
+    /// copies. A save by the user stays in place, and any other text of the user
+    /// gets a name of its own, as `notes` says. If two saves land around the swap
+    /// here, the earlier one stays in place.
+    pub fn put_back(
+        &mut self,
+        blobs: &Path,
+        made: &mut Vec<PathBuf>,
+        notes: &mut Vec<String>,
+    ) -> Result<()> {
+        let path = self.path.display().to_string();
+        if std::mem::take(&mut self.done) {
+            std::mem::swap(&mut self.from, &mut self.to);
+            if stat(&self.stage)?.is_none() {
+                self.stage(blobs, made)?;
+            }
+            if !(self.check(blobs)? && self.swap(blobs)?) {
+                if self.done {
+                    // A save landed after the check. It goes in place again.
+                    std::mem::swap(&mut self.from, &mut self.to);
+                    self.swap(blobs)?;
+                }
+                notes.push(format!(
+                    "You changed {path} after it was replaced, so it keeps your \
+                     change and may include the job's changes"
+                ));
+            }
+        }
+        while let Some(copy) = self.clear(blobs)? {
+            let id = tny_kernel::journal::id()?;
+            let saved = self.path.with_added_extension(format!("saved-{id}"));
+            fs::rename(&copy, &saved).with_context(|| copy.display().to_string())?;
+            notes.push(format!(
+                "Another edit of {path} is now in {}",
+                saved.display()
+            ));
+        }
+        self.sync()
+    }
+
+    // A directory that is gone or cannot be read cannot be synced.
+    fn sync(&self) -> Result<()> {
+        use std::io::ErrorKind::{NotFound, PermissionDenied};
+        let dir = self.path.parent().unwrap();
+        match fs::File::open(dir) {
+            Err(e) if matches!(e.kind(), NotFound | PermissionDenied) => Ok(()),
+            file => file
+                .and_then(|file| file.sync_all())
+                .with_context(|| format!("sync {}", dir.display())),
+        }
+    }
+
+    /// Delete this job's copies. Anything else under their names belongs to the
+    /// user, like an edit that was swapped out. Stops there and returns it.
+    pub fn clear(&self, blobs: &Path) -> Result<Option<PathBuf>> {
+        let versions = [self.from.as_ref(), self.to.as_ref()];
+        for copy in [self.stage.clone(), self.part()] {
+            if stat(&copy)?.is_none() {
+                continue;
+            }
+            let ours = if copy == self.stage {
+                matches_file(&copy, blobs, &versions)?
+            } else {
+                judge(&copy, |_, found| {
+                    for version in versions.into_iter().flatten() {
+                        if version.read(blobs)?.starts_with(found) {
+                            return Ok(true);
+                        }
+                    }
+                    Ok(false)
+                })?
+            };
+            if !ours {
+                return Ok(Some(copy));
+            }
+            fs::remove_file(&copy).with_context(|| copy.display().to_string())?;
+        }
+        Ok(None)
+    }
+}
+
+// Preflight the whole set. An interrupted job may hold either version of each file.
+pub fn plan(cfg: &Config, dir: &Path, reverse: bool, interrupted: bool) -> Result<Vec<Edit>> {
+    let changes: Vec<Change> = serde_json::from_slice(&fs::read(dir.join("files.json"))?)?;
+    let id = dir.file_name().unwrap().display();
+    let blobs = dir.join("blobs");
+    let mut edits = Vec::new();
+    for (index, change) in changes.into_iter().enumerate() {
         let mut path = cfg.cwd.clone();
         for part in change.path.components() {
             ensure!(
@@ -324,7 +578,7 @@ fn plan(cfg: &Config, dir: &Path, reverse: bool, interrupted: bool) -> Result<Ve
             );
             path.push(part);
             ensure!(
-                !path.is_symlink(),
+                stat(&path)?.is_none_or(|meta| !meta.is_symlink()),
                 "symlink in job path: {}",
                 path.display()
             );
@@ -335,55 +589,98 @@ fn plan(cfg: &Config, dir: &Path, reverse: bool, interrupted: bool) -> Result<Ve
         } else {
             (change.before, change.after)
         };
-        if interrupted && matches_file(&path, &blobs, to.as_ref())? {
-            continue;
-        }
-        ensure!(
-            matches_file(&path, &blobs, from.as_ref())?,
-            "conflicting changes in {}",
-            path.display()
-        );
-        pending.push((path, from, to));
+        let edit = Edit {
+            pending: !(interrupted && matches_file(&path, &blobs, &[to.as_ref()])?),
+            stage: path.with_file_name(format!(".stage-{id}-{index}")),
+            path,
+            from,
+            to,
+            done: false,
+        };
+        ensure!(!edit.pending || edit.check(&blobs)?, edit.conflict());
+        edits.push(edit);
     }
-    Ok(pending)
+    Ok(edits)
 }
 
-/// Whether an interrupted job can still be finished or undone. Both directions
-/// accept the same files.
-pub fn resolvable(cfg: &Config, dir: &Path) -> bool {
-    plan(cfg, dir, false, true).is_ok()
+/// Whether an interrupted job can still be finished or undone, or what stops
+/// it. Both directions accept the same files.
+pub fn resolvable(cfg: &Config, dir: &Path) -> Result<()> {
+    plan(cfg, dir, false, true).map(drop)
 }
 
+/// Replace every file or none. `partway(true)` must save that the job is
+/// partway before the first change, `partway(false)` that it is as before.
 pub fn apply(
     cfg: &Config,
     dir: &Path,
     reverse: bool,
     interrupted: bool,
-    begin: impl FnOnce() -> Result<()>,
+    mut partway: impl FnMut(bool) -> Result<()>,
 ) -> Result<()> {
-    let pending = plan(cfg, dir, reverse, interrupted)?;
+    let mut edits = plan(cfg, dir, reverse, interrupted)?;
     let blobs = dir.join("blobs");
-    // Record intent only after the preflight. Each atomic replacement then
-    // leaves exactly one of the two known versions for recovery.
-    begin()?;
-    for (path, from, to) in pending {
-        ensure!(
-            matches_file(&path, &blobs, from.as_ref())?,
-            "concurrent change in {}",
-            path.display()
-        );
-        if let Some(version) = to {
-            store::publish_mode(
-                &path,
-                fs::read(blobs.join(version.blob))?,
-                Some(version.mode),
-            )?;
-        } else {
-            fs::remove_file(&path)?;
-            fs::File::open(path.parent().unwrap())?.sync_all()?;
+    for edit in &edits {
+        if let Some(copy) = edit.clear(&blobs)? {
+            bail!(
+                "{} is not Tiny's copy and may be your edit of {}. \
+                 Move it, then run the command again",
+                copy.display(),
+                edit.path.display()
+            );
         }
     }
-    Ok(())
+    edits.retain(|edit| edit.pending);
+    let mut made = Vec::new();
+    let result = (|| -> Result<()> {
+        // Each atomic replacement leaves exactly one of the two known versions
+        // for recovery. Staged copies exist only while the job is partway.
+        partway(true)?;
+        // Writing is slow. Do all of it before the first replacement, then
+        // look for edits saved meanwhile.
+        for edit in &edits {
+            edit.stage(&blobs, &mut made)?;
+        }
+        for edit in &edits {
+            ensure!(edit.check(&blobs)?, edit.conflict());
+        }
+        for edit in &mut edits {
+            ensure!(edit.check(&blobs)? && edit.swap(&blobs)?, edit.conflict());
+        }
+        for edit in &edits {
+            // A program that had the old file open may have written to it.
+            ensure!(edit.clear(&blobs)?.is_none(), edit.conflict());
+        }
+        edits.iter().try_for_each(Edit::sync)
+    })();
+    let Err(error) = result else {
+        return Ok(());
+    };
+    let mut message = vec![format!("{error:#}")];
+    let undone = undo(&mut edits, &blobs, made, &mut message);
+    if let Err(error) = undone.and_then(|()| partway(false)) {
+        message.push(format!(
+            "Undoing that failed too, so the job may have stopped partway: {error:#}"
+        ));
+    }
+    bail!(message.join(". "))
+}
+
+/// Put every file back. Goes on after a failure and returns the first one.
+pub fn undo(
+    edits: &mut [Edit],
+    blobs: &Path,
+    mut made: Vec<PathBuf>,
+    notes: &mut Vec<String>,
+) -> Result<()> {
+    let mut result = Ok(());
+    for edit in edits.iter_mut().rev() {
+        result = result.and(edit.put_back(blobs, &mut made, notes));
+    }
+    for dir in made.iter().rev() {
+        let _ = fs::remove_dir(dir);
+    }
+    result
 }
 
 #[test]

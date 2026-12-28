@@ -15,7 +15,7 @@ use axum::{
 use rmcp::{
     RoleServer, ServiceExt,
     handler::server::wrapper::Parameters,
-    model::CallToolResult,
+    model::{CallToolResult, ProgressNotificationParam},
     schemars,
     service::RequestContext,
     tool, tool_router,
@@ -26,15 +26,16 @@ use rmcp::{
         },
     },
 };
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer, Serialize, de::IntoDeserializer};
 use serde_json::json;
 use std::sync::Arc;
 use tny_kernel::store;
-use tokio::net::TcpListener;
+use tokio::{net::TcpListener, sync::mpsc};
 
 #[derive(Clone)]
 struct Server {
     cfg: Arc<Config>,
+    http: bool,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -64,6 +65,40 @@ struct Ask {
 struct Job {
     /// Job ID returned by tny_ask with background=true.
     id: String,
+    /// show returns status and witness evidence. diff returns the patch. apply writes it to the
+    /// workspace and revert undoes that. retry reruns a failed job with the same witnesses.
+    /// Review the diff before you apply.
+    #[serde(default, deserialize_with = "action")]
+    action: Action,
+}
+
+/// The derived form alone also accepts {"apply":null}.
+fn action<'de, D: Deserializer<'de>>(word: D) -> Result<Action, D::Error> {
+    Action::deserialize(String::deserialize(word)?.into_deserializer())
+}
+
+#[derive(Clone, Copy, Default, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "lowercase")]
+#[schemars(inline)]
+enum Action {
+    #[default]
+    Show,
+    Diff,
+    Apply,
+    Revert,
+    Retry,
+}
+
+impl Action {
+    fn word(self) -> &'static str {
+        match self {
+            Self::Show => "show",
+            Self::Diff => "diff",
+            Self::Apply => "apply",
+            Self::Revert => "revert",
+            Self::Retry => "retry",
+        }
+    }
 }
 
 #[tool_router(server_handler)]
@@ -80,12 +115,10 @@ impl Server {
         self.ask(ask, context).await.map_err(|e| format!("{e:#}"))
     }
 
-    /// Check a background job's state, result, witness evidence and whether it produced changes. Review changes with tny jobs diff ID before applying them.
+    /// Check a background job's state, result, witness evidence and whether it produced changes, or act on it. Review the patch with action=diff before action=apply.
     #[tool]
-    fn tny_job(&self, Parameters(job): Parameters<Job>) -> Result<CallToolResult, String> {
-        delegate::jobs(&self.cfg, &["show", &job.id])
-            .and_then(job_result)
-            .map_err(|e| format!("{e:#}"))
+    async fn tny_job(&self, Parameters(job): Parameters<Job>) -> Result<CallToolResult, String> {
+        self.job(job).await.map_err(|e| format!("{e:#}"))
     }
 }
 
@@ -98,7 +131,35 @@ fn job_result(output: delegate::Output) -> Result<CallToolResult> {
     })
 }
 
+/// One bounded line naming a command, without control characters.
+fn running(command: &str) -> String {
+    let end = command.floor_char_boundary(200);
+    let cut = if end < command.len() { "…" } else { "" };
+    // single() leaves the Unicode line and paragraph separators in place.
+    let line = tny_ui::single(&command[..end]).replace(['\u{2028}', '\u{2029}'], " ");
+    format!("$ {line}{cut}")
+}
+
 impl Server {
+    async fn job(&self, Job { id, action }: Job) -> Result<CallToolResult> {
+        ensure!(
+            !self.cfg.confirm || matches!(action, Action::Show | Action::Diff),
+            "--permission-mode ask refuses job {}: nobody can confirm it over MCP",
+            action.word()
+        );
+        let cfg = self.cfg.clone();
+        // Job actions read, write and sync files. Keep them off the async workers.
+        tokio::task::spawn_blocking(move || {
+            let output = delegate::jobs(&cfg, &[action.word(), &id])?;
+            if matches!(action, Action::Diff) {
+                let result = json!({"id":id, "patch":output.text});
+                return Ok(CallToolResult::structured(result));
+            }
+            job_result(output)
+        })
+        .await?
+    }
+
     async fn ask(&self, ask: Ask, context: RequestContext<RoleServer>) -> Result<CallToolResult> {
         ensure!(
             !ask.prompt.trim().is_empty() && ask.prompt.len() <= 4 << 20,
@@ -130,21 +191,50 @@ impl Server {
         );
 
         let mut session = control::open(&cfg, ask.session_id.as_deref())?;
+        // Over HTTP a notification would turn the JSON response into an event stream.
+        let token = context.meta.get_progress_token().filter(|_| !self.http);
+        // Room for a burst of 128 full batches, under 2 MB of short lines. A turn never
+        // waits, so a client that stops reading misses the rest. So can one that keeps
+        // up, if several asks at once each start more instant commands than this.
+        let (updates, mut queued) = mpsc::channel(4096);
         // MCP owns stdin and stdout. A caller cannot approve its own commands.
-        let notify: Notify = Arc::new(|notice| {
-            if let Notice::Confirm(_, response) = notice {
+        let notify: Notify = Arc::new(move |notice| match notice {
+            Notice::Confirm(_, response) => {
                 let _ = response.send(false);
             }
+            Notice::Running(command) | Notice::Delegated(command) => {
+                let _ = updates.try_send(running(&command));
+            }
+            _ => {}
         });
-        let report = Box::pin(agent::turn(
-            &cfg,
-            &mut session,
-            Prompt::new(&cfg, ask.prompt, vec![]),
-            &agent::Inputs::default(),
-            &notify,
-            context.ct.cancelled(),
-        ))
-        .await;
+        // The turn owns the session and the sender. Its end releases the session and
+        // closes the queue, even if the client has stopped reading. It runs as its own
+        // task because built-in commands never yield to a forwarder sharing theirs.
+        let turn = tokio::spawn(async move {
+            Box::pin(agent::turn(
+                &cfg,
+                &mut session,
+                Prompt::new(&cfg, ask.prompt, vec![]),
+                &agent::Inputs::default(),
+                &notify,
+                context.ct.cancelled(),
+            ))
+            .await
+        });
+        // Each send is awaited here, so no progress can follow the response.
+        let forward = async move {
+            let Some(token) = token else { return };
+            let mut progress = 0.0;
+            while let Some(message) = queued.recv().await {
+                progress += 1.0;
+                let update =
+                    ProgressNotificationParam::new(token.clone(), progress).with_message(message);
+                // Progress is advisory: a cancelled request or a closed client is fine.
+                let _ = context.peer.notify_progress(update).await;
+            }
+        };
+        let (report, ()) = tokio::join!(turn, forward);
+        let report = report?;
         let mut result = json!({"session_id":report.session_id, "output":report.output});
         if let Some(error) = report.error {
             result["error"] = json!(error);
@@ -160,7 +250,10 @@ pub async fn serve(cfg: Config, args: &Args) -> Result<()> {
         args.resume.is_none() && args.harness.is_none() && args.attach.is_empty(),
         "use tny mcp --help for supported options"
     );
-    let server = Server { cfg: Arc::new(cfg) };
+    let server = Server {
+        cfg: Arc::new(cfg),
+        http: args.http,
+    };
     if !args.http {
         server.serve(stdio_pipes()).await?.waiting().await?;
         return Ok(());

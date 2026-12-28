@@ -1,0 +1,26 @@
+id: kept-lock
+language: Rust
+severity: error
+message: Bind the lock to a named variable. Otherwise it is released at once.
+files:
+  - crates/**/*.rs
+rule:
+  kind: call_expression
+  has:
+    field: function
+    regex: '^(\w+::)*(private|lock|wait_lock|snapshot_lock|open_journal)$'
+  any:
+    - inside:
+        kind: let_declaration
+        regex: '^let\s+_\s*[:=]'
+        stopBy: end
+    - not:
+        inside:
+          any:
+            - kind: let_declaration
+            - kind: let_condition
+            - kind: return_expression
+          stopBy:
+            any:
+              - kind: closure_expression
+              - kind: function_item

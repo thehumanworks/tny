@@ -6,7 +6,13 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{fs, os::unix::fs::DirBuilderExt, path::Path, sync::Arc};
+use std::{
+    fs,
+    os::unix::fs::{DirBuilderExt, PermissionsExt},
+    path::Path,
+    sync::Arc,
+    time::Duration,
+};
 use tny_kernel::{
     controller,
     journal::{self, Session},
@@ -55,10 +61,10 @@ async fn run(
     session.install(source)?;
     // A child's text belongs in the terminal receipt, not the parent's stream.
     let parent = parent.clone();
-    let notify: Notify = Arc::new(move |notice| {
-        if matches!(notice, Notice::Confirm(..)) {
-            parent(notice);
-        }
+    let notify: Notify = Arc::new(move |notice| match notice {
+        Notice::Confirm(..) => parent(notice),
+        Notice::Running(command) => parent(Notice::Delegated(command)),
+        _ => {}
     });
     let report = Box::pin(agent::turn(
         &cfg,
@@ -127,7 +133,10 @@ pub async fn command(
             }
             submit(cfg, name, source, task, witnesses)
         }
-        ["jobs", rest @ ..] => jobs(cfg, rest),
+        // This can wait for a lock or copy large files, so other tasks move to
+        // another thread. A cancelled turn still ends after the command, not
+        // during it, which spawn_blocking would not guarantee.
+        ["jobs", rest @ ..] => tokio::task::block_in_place(|| jobs(cfg, rest)),
         _ => bail!("use delegate NAME [--background] TEXT or jobs list"),
     }
 }
@@ -189,7 +198,7 @@ fn unattended(cfg: &Config) -> Result<()> {
     Ok(())
 }
 
-#[derive(Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 enum State {
     Queued,
@@ -229,6 +238,25 @@ fn lock(dir: &Path) -> Result<fs::File> {
     Ok(file)
 }
 
+/// Take a job's lock from a worker that is letting go of it, which it does just
+/// after it reports its result. Anything longer is refused, and so is a job
+/// that no longer passes `check`.
+fn wait_lock(dir: &Path, check: impl Fn() -> Result<()>) -> Result<fs::File> {
+    let file = store::private(&dir.join("lock"))?;
+    for _ in 0..40 {
+        if file.try_lock().is_ok() {
+            return Ok(file);
+        }
+        check()?;
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    file.try_lock().context(
+        "job busy, another Tiny process is using it. \
+         Let that finish, or resume or end it if it is suspended, then try again",
+    )?;
+    Ok(file)
+}
+
 impl Job {
     fn read(dir: &Path) -> Result<Self> {
         let bytes = store::read(&dir.join("job.json"))?.context("unknown job")?;
@@ -242,6 +270,19 @@ impl Job {
     fn status(&self) -> Value {
         json!({"id":self.id,"agent":self.agent,"attempt":self.attempt,"state":self.state,
                "changes":self.changes,"result":self.result})
+    }
+
+    fn removable(&self, cfg: &Config, dir: &Path) -> Result<()> {
+        let id = &self.id;
+        match self.state {
+            State::Queued => bail!(
+                "job {id} is queued and its worker may still start. Remove it once it has ended. \
+                 If it stays queued, retry it in auto permission mode first."
+            ),
+            State::Running => bail!("job {id} is running. Remove it once it has ended."),
+            State::Applying | State::Reverting => bail!(settle(cfg, dir, id)),
+            State::Failed | State::Done | State::Applied => Ok(()),
+        }
     }
 
     fn launch(&mut self, cfg: &Config, dir: &Path) -> Result<Output> {
@@ -289,21 +330,122 @@ impl Job {
     }
 }
 
+/// The other jobs whose edits stopped partway.
+fn partway(root: &Path, id: &str) -> Result<Vec<String>> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(root)? {
+        let dir = entry?.path();
+        if dir.ends_with(id) {
+            continue;
+        }
+        let record = dir.join("job.json");
+        match fs::metadata(&record) {
+            // Not a job, or one that is still being created or deleted.
+            Err(e) if patch::missing(&e) => continue,
+            meta => meta.with_context(|| format!("read {}", record.display()))?,
+        };
+        let job = Job::read(&dir)?;
+        if job.state.partial() {
+            found.push(job.id);
+        }
+    }
+    Ok(found)
+}
+
 /// Another job's edit that stopped partway and can still be finished or undone.
 /// Changing its files now could make both impossible. A job that already
 /// conflicts holds nothing back, so reverting another one can release it.
 fn unfinished(cfg: &Config, root: &Path, id: &str) -> Result<Option<String>> {
-    for entry in fs::read_dir(root)? {
-        let dir = entry?.path();
-        if dir.ends_with(id) || !dir.join("job.json").is_file() {
-            continue;
-        }
-        let job = Job::read(&dir)?;
-        if job.state.partial() && patch::resolvable(cfg, &dir) {
-            return Ok(Some(job.id));
+    for other in partway(root, id)? {
+        let Err(error) = patch::resolvable(cfg, &root.join(&other)) else {
+            return Ok(Some(other));
+        };
+        if patch::unreadable(&error) {
+            return Err(error.context(format!("cannot check job {other}, which stopped partway")));
         }
     }
     Ok(None)
+}
+
+/// Say that a job stopped partway and how to get it out of that state. This
+/// names no command, because the workspace may not be the reader's own.
+fn settle(cfg: &Config, dir: &Path, id: &str) -> String {
+    let stopped = format!("job {id} stopped partway in {}", cfg.cwd.display());
+    match patch::resolvable(cfg, dir) {
+        Ok(()) => format!("{stopped}. Apply or revert it first."),
+        Err(e) => {
+            let fix = patch::restore(cfg, dir).ok().flatten();
+            let fix = fix.unwrap_or("Fix that.".into());
+            let fix = fix.trim_start();
+            format!("{stopped}: {e:#}. {fix} Then run this command again.")
+        }
+    }
+}
+
+// A worker can leave directories that their owner may not list or change.
+// Links are skipped, so nothing outside the job changes.
+fn open_dirs(path: &Path) -> std::io::Result<()> {
+    if fs::symlink_metadata(path)?.is_dir() {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+        for entry in fs::read_dir(path)? {
+            open_dirs(&entry?.path())?;
+        }
+    }
+    Ok(())
+}
+
+// Every command reads job.json after taking the job's lock, so one that opened
+// the lock file before it was unlinked finds no job.
+fn remove(cfg: &Config, root: &Path, dir: &Path) -> Result<()> {
+    // Listing skips a job without its record, so that goes first. What is left
+    // of an interrupted deletion has none and can go.
+    let record = dir.join("job.json");
+    let check = || {
+        if record.try_exists()? {
+            let job = Job::inspect(dir)?;
+            // Another process may be in the middle of this edit. Only the lock
+            // tells that it stopped.
+            if !job.state.partial() {
+                job.removable(cfg, dir)?;
+            }
+        }
+        Ok(())
+    };
+    // A live worker holds the lock, so name the state before asking for it.
+    check()?;
+    let _lock = wait_lock(dir, check)?;
+    let _writer =
+        lock(root).context("another job here is starting, changing or being removed, try again")?;
+    if record.try_exists()? {
+        let job = Job::read(dir)?;
+        job.removable(cfg, dir)?;
+        // Reverting this job, or one applied on top of it, can be the only way
+        // to release one that stopped partway. Its originals stay until then.
+        if job.state == State::Applied
+            && let Some(other) = partway(root, &job.id)?.first()
+        {
+            bail!(settle(cfg, &root.join(other), other));
+        }
+        fs::remove_file(record)?;
+        fs::File::open(dir)?.sync_all()?;
+    }
+    fs::remove_dir_all(dir)
+        .or_else(|e| match e.kind() {
+            // Another removal that held the lock first got here too.
+            std::io::ErrorKind::NotFound => Ok(()),
+            std::io::ErrorKind::PermissionDenied => {
+                open_dirs(dir)?;
+                fs::remove_dir_all(dir)
+            }
+            _ => Err(e),
+        })
+        .with_context(|| {
+            format!(
+                "could not delete all of {}. A command of the job may still be running there. \
+                 Wait for it or fix the cause, then run this command again",
+                dir.display()
+            )
+        })
 }
 
 pub fn jobs(cfg: &Config, args: &[&str]) -> Result<Output> {
@@ -314,15 +456,22 @@ pub fn jobs(cfg: &Config, args: &[&str]) -> Result<Output> {
         if root.try_exists()? {
             for entry in fs::read_dir(root)? {
                 let dir = entry?.path();
-                if dir.join("job.json").is_file() {
-                    list.push(Job::inspect(&dir)?.status());
+                let record = dir.join("job.json");
+                // Skip what is not a job, one that another process is still
+                // creating, and one that it removes just now.
+                if !record.is_file() {
+                    continue;
+                }
+                match Job::inspect(&dir) {
+                    Err(_) if !record.is_file() => {}
+                    job => list.push(job?.status()),
                 }
             }
         }
         return Ok(Output::success(serde_json::to_string(&list)?));
     }
     let [action, id] = args else {
-        bail!("use jobs list, show, proof, diff, retry, apply or revert ID")
+        bail!("use jobs list, show, proof, diff, retry, apply, revert or remove ID")
     };
     let dir = root.join(store::name(id)?);
     ensure!(dir.is_dir(), "unknown job");
@@ -346,9 +495,28 @@ pub fn jobs(cfg: &Config, args: &[&str]) -> Result<Output> {
         }
         return Ok(Output::success(status.to_string()));
     }
-    let _lock = lock(&dir)?;
+    if *action == "remove" {
+        control::not_link(&dir)?;
+        remove(cfg, &root, &dir)?;
+        return Ok(Output::success(format!("removed job {id}")));
+    }
+    let edits = matches!(*action, "diff" | "apply" | "revert");
+    // Changes are published once and stay as they are, so reading them needs
+    // no lock.
+    if edits {
+        ensure!(Job::read(&dir)?.changes, "job has no published changes");
+    }
+    if *action == "diff" {
+        // The patch is for review. Apply uses the exact bytes in blobs.
+        let text = fs::read(dir.join("changes.patch"))?;
+        return Ok(Output::success(String::from_utf8_lossy(&text).into_owned()));
+    }
+    let _lock = if edits {
+        wait_lock(&dir, || Ok(()))?
+    } else {
+        lock(&dir)?
+    };
     let mut job = Job::read(&dir)?;
-    let patch = dir.join("changes.patch");
     match *action {
         "retry" => {
             unattended(cfg)?;
@@ -372,8 +540,7 @@ pub fn jobs(cfg: &Config, args: &[&str]) -> Result<Output> {
             let _ = fs::remove_dir_all(dir.join(format!("work-{}", job.attempt)));
             return job.launch(cfg, &dir);
         }
-        "diff" if job.changes => return Ok(Output::success(fs::read_to_string(patch)?)),
-        "apply" | "revert" if job.changes => {
+        "apply" | "revert" => {
             let _writer = lock(&root)?;
             let reverse = *action == "revert";
             let interrupted = job.state.partial();
@@ -386,19 +553,24 @@ pub fn jobs(cfg: &Config, args: &[&str]) -> Result<Output> {
                     "job {other} stopped partway, run tny jobs apply {other} or tny jobs revert {other} first"
                 );
             }
-            patch::apply(cfg, &dir, reverse, interrupted, || {
-                job.state = if reverse {
-                    State::Reverting
-                } else {
-                    State::Applying
+            let earlier = job.state;
+            patch::apply(cfg, &dir, reverse, interrupted, |partway| {
+                job.state = match (partway, reverse) {
+                    (false, _) => earlier,
+                    (true, true) => State::Reverting,
+                    (true, false) => State::Applying,
                 };
                 job.save(&dir)
             })?;
             job.state = if reverse { State::Done } else { State::Applied };
-            job.save(&dir)?;
+            job.save(&dir).with_context(|| {
+                format!(
+                    "every file is in place, but job {id} may still be recorded as partway. \
+                     Run tny jobs {action} {id} again to finish"
+                )
+            })?;
         }
-        "diff" | "apply" | "revert" => bail!("job has no published changes"),
-        _ => bail!("use jobs list, show, proof, diff, retry, apply or revert ID"),
+        _ => bail!("use jobs list, show, proof, diff, retry, apply, revert or remove ID"),
     }
     Ok(Output::success(job.status().to_string()))
 }

@@ -13,6 +13,8 @@ Run `tny --help` to list commands. Add `--help` or `-h` at any level to see the 
 
 Run `tny --continue` (or `tny -c`) to resume the foreground conversation with the most recent user message in this workspace. Like `tny --resume last`, it fails if there is no saved conversation or the latest one is in use. Use `tny --resume ID` to choose a specific session.
 
+`tny sessions` lists the saved conversations in this workspace. `tny sessions remove ID` deletes one by its whole ID. Tiny refuses while the session is in use or a goal still depends on it.
+
 **Commands run with your permissions on the selected host.** Use a trusted workspace. Add `--permission-mode ask` to review each agent call. Ephemeral runs can still change files.
 
 | Action | Shortcut |
@@ -113,13 +115,16 @@ tny jobs show ID
 tny jobs diff ID
 tny jobs apply ID
 tny jobs revert ID
+tny jobs remove ID
 ```
 
-Background jobs require Git, a local workspace, saved state and auto permissions. Each attempt starts in a private Git snapshot of the current directory, including uncommitted files and excluding ignored files and Tiny state. Snapshots can run together. While Git reads the workspace, a competing apply or revert reports “job busy”. Retry it once the snapshot finishes. Review the result and diff before applying. Tiny checks all affected regular files for conflicts and records both versions before replacing files individually. If interrupted, repeat `apply` to finish or `revert` to restore the originals. While that edit can still be finished or undone, Tiny refuses to apply or revert other jobs. Run job commands from the same workspace.
+Background jobs require Git, a local workspace, saved state and auto permissions. Each attempt starts in a private Git snapshot of the current directory, including uncommitted files and excluding ignored files and Tiny state. Snapshots can run together. While Git reads the workspace, a competing apply or revert reports “job busy”. Retry it once the snapshot finishes. Review the result and diff before applying. Tiny checks all affected regular files for conflicts, writes the new versions beside them as `.stage-*` files, then checks again and replaces the files individually. If you save one of them before its turn, Tiny keeps your edit, restores the files it had replaced and reports the conflict. If you save it after it was replaced, it stays as you left it and Tiny goes on. An edit that cannot go back into its file is saved beside it as `NAME.saved-*`, and the message names it. If interrupted, repeat `apply` to finish or `revert` to restore the originals. Either one also deletes leftover `.stage-*` files of that job. If one of them may hold an edit of yours, Tiny keeps it and names it instead. While that edit can still be finished or undone, Tiny refuses to apply or revert other jobs. Run job commands from the same workspace.
 
 `tny delegate NAME --background TASK` and `tny jobs retry ID` print one JSON status to stdout and exit 1 if the worker cannot start. Exit 0 means the worker launched, not that the task succeeded. Neither command waits for completion. `tny jobs show ID` exits 0 when it reads the job, even if the job failed.
 
 Use `tny jobs retry ID` after a failed or interrupted attempt. Tiny reuses the submitted task and controller with a fresh copy of the workspace. Workers run with your account’s permissions. Check for external effects first. Reverting only covers the job’s applied project files.
+
+`tny jobs remove ID` deletes a finished or failed job. Tiny refuses while the job is queued or running, or while its changes are partly applied or reverted. It also keeps every applied job while another job in that workspace is partway. Removing an applied job leaves its changes in your project, and Tiny can no longer revert them.
 
 ### Repair with independent checks
 
@@ -159,9 +164,13 @@ Register `tny mcp` as a stdio server in your MCP client. Choose the workspace an
 | `tny_ask` | `{"prompt":"Review the staged changes"}` | Wait for `output` and a `session_id`. Pass that ID as `session_id` to continue. |
 | `tny_ask` | `{"prompt":"Add a regression test","background":true}` | Get an `id` immediately. The job runs in a private snapshot and survives client and server exit. |
 | `tny_ask` | `{"prompt":"Repair parsing","background":true,"witnesses":["python3 test_minutes.py","python3 test_seconds.py"]}` | Run a [repair with independent checks](#repair-with-independent-checks). Read `evidence` with `tny_job`. |
-| `tny_job` | `{"id":"JOB_ID"}` | Check `state`, `result` and `changes` from the same workspace. Use `tny jobs diff ID` and `tny jobs apply ID` to review and apply edits. |
+| `tny_job` | `{"id":"JOB_ID"}` | Check `state`, `result`, `changes` and any `evidence` from the same workspace. |
+| `tny_job` | `{"id":"JOB_ID","action":"diff"}` | Read the job's `patch` before applying it. |
+| `tny_job` | `{"id":"JOB_ID","action":"apply"}` | Write the changes to the workspace. `revert` undoes them and `retry` reruns a failed job. |
 
-New turns and jobs use Tiny's default controller or the server's `--agent`. Pass an `agent` name to choose a saved specialist. The [background job requirements](#delegate-a-task) apply. With `--permission-mode ask`, Tiny denies commands that need confirmation. Use `--ephemeral` for foreground calls without saved sessions.
+A foreground `tny_ask` can take many steps. Over stdio, a client that sends a `progressToken` gets a progress notification naming each command as it starts, including those of a foreground `tny delegate`. A client that falls thousands of commands behind misses some. HTTP replies stay plain JSON, so a `progressToken` has no effect there.
+
+New turns and jobs use Tiny's default controller or the server's `--agent`. Pass an `agent` name to choose a saved specialist. The [background job requirements](#delegate-a-task) apply. With `--permission-mode ask`, Tiny denies commands that need confirmation and refuses `apply`, `revert` and `retry`. Use `--ephemeral` for foreground calls without saved sessions.
 
 For Streamable HTTP, run `tny mcp --http` and connect to `http://127.0.0.1:8080/mcp`. Override either setting with `--host` or `--port`. Port `0` selects a free port and Tiny prints the endpoint on stderr. Set `TNY_MCP_TOKEN` to require an `Authorization: Bearer <token>` header. A non-loopback bind requires this token. Use a trusted network or a TLS proxy for remote access.
 
@@ -203,7 +212,7 @@ downloads. Re-run the failed release job to resume an interrupted upload.
 
 ## Checking the interactive UI
 
-`nix develop -c make quality` runs the terminal and MCP tests, reproducible input sequences and bounded TLA+ models against transitions generated by the Rust implementation. The live model interleaves input and partial revisions of two checks and a choice. The panel model covers dragging, redraws, resize, loss of focus, cancellation and submission. The screen model runs the renderer's output on a terminal that changes height like Ghostty or tmux, as a phone keyboard does. It checks that the input box and cursor stay visible and that each line appears exactly once in history or on screen. `make verify-steer` checks how a user, the UI and a turn race to send, stop and finish. `make verify-jobs` checks that a background job whose edits stopped partway can always be finished or reverted.
+`nix develop -c make quality` runs the terminal and MCP tests, reproducible input sequences and bounded TLA+ models against transitions generated by the Rust implementation. The live model interleaves input and partial revisions of two checks and a choice. The panel model covers dragging, redraws, resize, loss of focus, cancellation and submission. The screen model runs the renderer's output on a terminal that changes height like Ghostty or tmux, as a phone keyboard does. It checks that the input box and cursor stay visible and that each line appears exactly once in history or on screen. `make verify-steer` checks how a user, the UI and a turn race to send, stop and finish. `make verify-jobs` checks that a background job whose edits stopped partway can always be finished or reverted, and that an edit saved while they run is kept.
 
 `nix develop -c make verify-concurrency` checks goal cancellation during scheduling, peer inbox publication and workspace snapshots during patch application or recovery. See [verification coverage and assumptions](tests/formal/README.md).
 

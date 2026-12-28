@@ -221,6 +221,70 @@ fn blocked_worker_stops_dependents_and_preserves_previous_answers() {
 }
 
 #[test]
+fn open_and_interrupted_goals_hold_their_sessions() {
+    fixture(|ledger| {
+        let held = |session: &str| ledger.holder(session).unwrap().map(|(id, _)| id);
+        ledger.request(add("a")).unwrap();
+        ledger
+            .edit(|board, _| {
+                board.goal("a")?.every = Some(60);
+                Ok(())
+            })
+            .unwrap();
+        let mut owner = ledger.supervise().unwrap();
+        let planner = finish(&mut owner, PLAN).runs[0].session.clone();
+        assert_eq!(held(&planner).as_deref(), Some("a"));
+        assert_eq!(held("other"), None);
+        // A passed cycle of a routine needs none of its sessions.
+        finish(&mut owner, WORK);
+        let asleep = finish(&mut owner, PASS);
+        assert_eq!(asleep.phase, Phase::Sleeping);
+        assert!(asleep.runs.iter().all(|r| held(&r.session).is_none()));
+        ledger
+            .edit(|board, _| {
+                board.goal("a")?.due = 0;
+                Ok(())
+            })
+            .unwrap();
+        // Cancelled mid-turn, the run is held until the turn settles.
+        let job = owner.claim().unwrap().unwrap();
+        let running = job.session().to_owned();
+        ledger.request(Command::Cancel { id: "a".into() }).unwrap();
+        assert_eq!(held(&running).as_deref(), Some("a"));
+        // An unknown outcome holds it until the goal is cancelled again.
+        job.unresolved(None).unwrap();
+        assert_eq!(held(&running).as_deref(), Some("a"));
+        ledger.request(Command::Cancel { id: "a".into() }).unwrap();
+        assert_eq!(held(&running), None);
+    });
+}
+
+#[test]
+fn a_waiting_goal_holds_every_session_since_its_last_pass() {
+    fixture(|ledger| {
+        ledger.request(add("a")).unwrap();
+        let mut owner = ledger.supervise().unwrap();
+        finish(&mut owner, PLAN);
+        let goal = finish(&mut owner, r#"{"status":"blocked","question":"Which?"}"#);
+        assert_eq!((goal.phase, goal.runs.len()), (Phase::Blocked, 2));
+        let holders = || {
+            let held = |r: &Run| ledger.holder(&r.session).unwrap().map(|(_, phase)| phase);
+            goal.runs.iter().map(held).collect::<Vec<_>>()
+        };
+        assert_eq!(holders(), [Some(Phase::Blocked); 2]);
+        ledger
+            .request(Command::Resume {
+                id: "a".into(),
+                guidance: "The last one.".into(),
+            })
+            .unwrap();
+        assert_eq!(holders(), [Some(Phase::Queued); 2]);
+        ledger.request(Command::Cancel { id: "a".into() }).unwrap();
+        assert_eq!(holders(), [None; 2]);
+    });
+}
+
+#[test]
 fn single_drain_excludes_later_goals_and_new_cycles() {
     fixture(|ledger| {
         let mut owner = ledger.supervise().unwrap();

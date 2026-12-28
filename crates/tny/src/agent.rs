@@ -23,6 +23,8 @@ pub enum Notice {
     Text(String),
     Message(String),
     Running(String),
+    /// A command started by a foreground delegate, while the parent's own still runs.
+    Delegated(String),
     Receipt {
         command: String,
         ok: bool,
@@ -436,7 +438,10 @@ impl Runner<'_> {
         }
         let (tx, rx) = oneshot::channel();
         (self.notify)(Notice::Confirm(command.into(), tx));
-        rx.await.unwrap_or(false)
+        let approved = rx.await.unwrap_or(false);
+        // The CLI answers without a wait, even after Ctrl-C at the prompt.
+        tokio::task::yield_now().await;
+        approved
     }
 
     fn receive(&mut self, id: &str, command: &str, result: Output) -> Result<String> {
@@ -539,6 +544,9 @@ impl Runner<'_> {
                 invocation.shell(&workspace).await
             };
             results[i] = self.receive(&call.id, cmd, result)?;
+            // A built-in command never yields. Let the turn see a stop before
+            // the next command starts.
+            tokio::task::yield_now().await;
         }
         while let Some((i, result)) = pending.next().await {
             results[i] = self.receive(&calls[i].id, &commands[i], result)?;

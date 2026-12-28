@@ -93,6 +93,7 @@ async fn start(mut args: Args) -> Result<u8> {
             }
             let notify = cli_notify(args.json);
             let result = tokio::select! {
+                biased;
                 _ = tokio::signal::ctrl_c() => return Ok(130),
                 result = delegate::command(&cfg, &words, &notify, args.witnesses) => result?,
             };
@@ -124,6 +125,11 @@ async fn start(mut args: Args) -> Result<u8> {
             let status = cfg.status()?;
             ensure!(!status.starts_with("set "), "{status}");
             println!("{}", safe(&status));
+        }
+        Some("sessions") if args.words.get(1).is_some_and(|w| w == "remove") => {
+            ensure!(args.words.len() == 3, "use tny sessions remove ID");
+            control::remove(&cfg, &args.words[2])?;
+            println!("removed session {}", args.words[2]);
         }
         Some("sessions") => {
             let list = control::sessions(&cfg)?;

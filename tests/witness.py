@@ -1,11 +1,15 @@
 """Black-box verification of the host's decisions, including dishonest answers."""
 
 import json
+import os
 import shlex
+import signal
 import subprocess
+import time
 
 from agent_mcp import ask as mcp_ask
-from agent_mcp import connect, server
+from agent_mcp import connect, refused, server
+from agent_mcp import job as mcp_job
 from delegation import test_interrupted_worker, wait
 from programmable import answer, ask, call, cli, service
 
@@ -254,10 +258,58 @@ def test_mcp_and_retry():
         assert done["evidence"][0]["tree"] != failed["evidence"][0]["tree"]
         with server(root, env) as process:
             client = connect(process)
-            status = client.reply(
-                client.send("tools/call", name="tny_job", arguments={"id": job["id"]})
-            )
-            assert status["structuredContent"] == done
+            assert mcp_job(client, job["id"])["structuredContent"] == done
+            patch = mcp_job(client, job["id"], action="diff")["structuredContent"]
+            assert "b/repaired" in patch["patch"] and "unrelated" not in patch["patch"]
+            applied = mcp_job(client, job["id"], action="apply")["structuredContent"]
+            assert applied["state"] == "applied" and (root / "repaired").exists()
+        # Nobody can approve a witness over MCP, so ask mode only reads.
+        with server(root, env, "--permission-mode", "ask") as process:
+            client = connect(process)
+            status = mcp_job(client, job["id"])["structuredContent"]
+            assert status == {**done, "state": "applied"}
+            for action in ("apply", "revert", "retry"):
+                result = mcp_job(client, job["id"], action=action)
+                refused(result, f"--permission-mode ask refuses job {action}")
+            result = mcp_ask(client, prompt="fix", background=True, witnesses=[check])
+            refused(result, "auto permission mode")
+        # Removal takes the evidence of every attempt with it.
+        directory = next((root / ".tny").glob(f"workspaces/*/jobs/{job['id']}"))
+        assert (directory / "attempt-1.json").exists()
+        cli(root, env, "jobs", "remove", job["id"])
+        assert not directory.exists() and (root / "repaired").exists()
+
+
+def test_busy_while_checking():
+    with service(None) as (root, env):
+        started, release = root / "started", root / "release"
+        # The shell's parent is the worker.
+        check = (
+            f"echo $PPID > {shlex.quote(str(started))}; "
+            f"until test -e {shlex.quote(str(release))}; do sleep 0.05; done; exit 1"
+        )
+        job = ask(root, env, "--background", "--witness", check, "fix")["id"]
+        try:
+            deadline = time.monotonic() + 15
+            while not started.exists() or not started.read_text().strip():
+                assert time.monotonic() < deadline
+                time.sleep(0.02)
+            for action, reason in (
+                ("remove", b"is running"),
+                ("retry", b"job busy"),
+                ("apply", b"no published changes"),
+            ):
+                run = cli(root, env, "jobs", action, job, status=1)
+                assert reason in run.stderr, run.stderr
+            os.kill(int(started.read_text()), signal.SIGKILL)
+            failed = wait(root, env, job)
+            assert failed["state"] == "failed" and "interrupted" in failed["result"]
+        finally:
+            release.touch()
+        directory = next((root / ".tny").glob(f"workspaces/*/jobs/{job}"))
+        assert (directory / "work-1/probe").is_dir()
+        cli(root, env, "jobs", "remove", job)
+        assert not directory.exists()
 
 
 def test_internal_and_budget():
@@ -294,6 +346,7 @@ if __name__ == "__main__":
     test_false_repair_from_shared_state()
     test_interrupted_worker(witnessed=True)
     test_mcp_and_retry()
+    test_busy_while_checking()
     test_internal_and_budget()
     print(
         "ok  isolated witnesses, monotone repairs, bounded retries and exact publication"

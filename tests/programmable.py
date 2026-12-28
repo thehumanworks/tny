@@ -2,16 +2,20 @@
 
 import base64
 import contextlib
+import fcntl
 import hashlib
 import json
 import os
 import pathlib
 import shlex
+import shutil
 import struct
 import subprocess
 import sys
 import tempfile
 import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from terminal import tap, terminal
@@ -112,11 +116,40 @@ def cli(root, env, *args, data=b"", status=0):
         cwd=root,
         input=data,
         capture_output=True,
-        timeout=120 if check else 15,
+        # Only stops a hang. A busy machine can take long for a large file.
+        timeout=120,
         check=False,
     )
     assert r.returncode == status, (r.returncode, r.stdout[:150], r.stderr[:500])
     return r
+
+
+def plain_user():
+    """The command that runs Tiny under normal permission checks, if any."""
+    if os.geteuid() != 0:
+        return [BIN]
+    # Root passes every permission check unless it gives that up.
+    if sys.platform == "linux" and shutil.which("setpriv"):
+        drop = "-dac_override,-dac_read_search"
+        return ["setpriv", "--bounding-set", drop, BIN]
+    print("skip  permission checks, run as a regular user or add setpriv")
+    return None
+
+
+def fail_deletion(root, env, directory, *args):
+    """Run Tiny on a tree that is too deep for its limit of open files."""
+    (directory / ("d/" * 64)).mkdir(parents=True)
+    run = subprocess.run(
+        ["sh", "-c", 'ulimit -n 40; exec "$@"', "sh", BIN, *args],
+        env=env,
+        cwd=root,
+        capture_output=True,
+        timeout=15,
+        check=False,
+    )
+    assert run.returncode == 1 and b"Too many open files" in run.stderr, run.stderr
+    assert directory.exists()
+    return run.stderr.decode()
 
 
 def ask(root, env, *args):
@@ -175,6 +208,271 @@ def test_continue():
             busy = cli(root, env, "ask", "--continue", "more", status=1)
             assert b"session busy" in busy.stderr
     print("ok  continue most recently used foreground session")
+
+
+def test_remove_session():
+    with service(lambda h: answer(h, "ok")) as (root, env):
+        first = ask(root, env, "first")["session_id"]
+        second = ask(root, env, "second")["session_id"]
+        other = root / "other"
+        other.mkdir()
+        foreign = ask(other, env, "another workspace")["session_id"]
+        runs = root / ".tny/runs"
+
+        def listed(cwd=root):
+            return json.loads(cli(cwd, env, "sessions", "--json").stdout)
+
+        def refused(expected, *args):
+            run = cli(root, env, "sessions", "remove", *args, status=1)
+            assert expected.encode() in run.stderr, run.stderr
+            assert not run.stdout
+            assert listed() == [second, first] and listed(other) == [foreign]
+
+        names = ["missing", foreign, first[:8], "*", "all", "last", f"../runs/{first}"]
+        for name in names:
+            refused("unknown session", name)
+        refused("use tny sessions remove ID")
+        refused("use tny sessions remove ID", first, second)
+        with terminal(BIN, root, env, "--resume", first):
+            refused("session busy", first)
+            refused("close it first", first)
+        run = cli(root, env, "sessions", "remove", first)
+        assert run.stdout == f"removed session {first}\n".encode()
+        assert not (runs / first).exists()
+        assert listed() == [second] and listed(other) == [foreign]
+        cli(root, env, "session", first, status=1)
+        cli(root, env, "ask", "--resume", first, "again", status=1)
+        assert not (runs / first).exists()
+        # A deletion that stopped partway does not break listing or resuming,
+        # and running it again finishes it.
+        (runs / second / "events.jsonl").unlink()
+        assert listed() == []
+        cli(root, env, "ask", "--resume", second, "again", status=1)
+        third = ask(root, env, "third")["session_id"]
+        assert ask(root, env, "--continue", "more")["session_id"] == third
+        cli(root, env, "sessions", "remove", second)
+        assert not (runs / second).exists()
+        # Nor does a session without its metadata.
+        (runs / third / "session.json").unlink()
+        assert listed() == []
+        # A turn that failed before its first message still named its session,
+        # and so did a goal that could not start.
+        nokey = {k: v for k, v in env.items() if k != "OPENAI_API_KEY"}
+        failed = cli(root, nokey, "ask", "--json", "hello", status=1)
+        unsent = json.loads(failed.stdout)["session_id"]
+        goal = json.loads(cli(root, nokey, "goals", "--json", "add", "G").stdout)["id"]
+        cli(root, nokey, "goals", "run")
+        shown = cli(root, nokey, "goals", "--json", "show", goal).stdout
+        planner = json.loads(shown)["runs"][0]["session"]
+        cli(root, env, "sessions", "remove", planner, status=1)
+        cli(root, env, "goals", "cancel", goal)
+        for session in [unsent, planner]:
+            cli(other, env, "sessions", "remove", session, status=1)
+            assert (runs / session / "events.jsonl").exists()
+            assert listed() == []
+            cli(root, env, "sessions", "remove", session)
+            assert not (runs / session).exists()
+    print("ok  remove one saved session of this workspace, never one in use")
+
+
+def test_interrupted_session_removal():
+    commands = []
+
+    def fixture(h):
+        h.body()
+        if commands:
+            call(h, commands.pop())
+        else:
+            answer(h, "ok")
+
+    with service(fixture) as (root, env):
+        other = root / "other"
+        other.mkdir()
+        victim = ask(root, env, "victim")["session_id"]
+        directory = root / ".tny/runs" / victim
+        info = (directory / "session.json").read_text()
+
+        def send(*args):
+            commands.append(f"tny peer send {victim} 'private text'")
+            return ask(root, env, *args)["tool_calls"][0]["output"]
+
+        def remove(cwd=root, status=0):
+            return cli(cwd, env, "sessions", "remove", victim, status=status)
+
+        assert "sent" in send("send")
+        (letter,) = (root / ".tny").glob(f"workspaces/*/mail/{victim}/*.json")
+        mail, text = letter.parent, letter.read_text()
+
+        # Unread mail does not turn a path into the name of a stopped removal.
+        jobs = mail.parent.parent / "jobs"
+        jobs.mkdir()
+        run = cli(root, env, "sessions", "remove", "../jobs", status=1)
+        assert b"unknown session" in run.stderr and jobs.exists()
+
+        # Deleting a link would leave the data that it leads to.
+        for path in [directory, mail]:
+            path.rename(root / "moved")
+            path.symlink_to(root / "moved")
+            refused = remove(status=1).stderr
+            assert b"is a link" in refused and b"with its folder, then" in refused
+            assert (directory / "events.jsonl").exists() and letter.exists()
+            path.unlink()
+            (root / "moved").rename(path)
+
+        # A session in use loses nothing, not even its mail and attachments.
+        blob = directory / "blobs/attachment"
+        blob.parent.mkdir(exist_ok=True)
+        blob.write_text("kept")
+        with (directory / "events.jsonl").open("a") as log:
+            fcntl.flock(log, fcntl.LOCK_EX)
+            assert b"session busy" in remove(status=1).stderr
+        assert blob.exists() and letter.exists()
+        shutil.rmtree(blob.parent)
+
+        # Stopped before the last step on the session, then on its mail.
+        for name in ["events.jsonl", "session.json"]:
+            (directory / name).unlink()
+        assert not list(directory.iterdir())
+        if command := plain_user():
+            directory.parent.chmod(0o555)
+            run = subprocess.run(
+                [*command, "sessions", "remove", victim],
+                env=env,
+                cwd=root,
+                capture_output=True,
+                timeout=15,
+                check=False,
+            )
+            directory.parent.chmod(0o700)
+            assert run.returncode == 1 and b"Permission denied" in run.stderr
+            assert b"unknown session" not in run.stderr
+        remove()
+        assert not directory.exists() and not mail.exists()
+        for left in [[], [letter]]:
+            mail.mkdir()
+            for path in left:
+                path.write_text(text)
+            assert b"unknown session" in remove(other, 1).stderr
+            assert mail.exists()
+            remove()
+            assert not mail.exists()
+        assert b"unknown session" in remove(status=1).stderr
+
+        # Mail that cannot be deleted is reported, and a later run finishes.
+        mail.write_text("not a directory")
+        assert b"peer mail" in remove(status=1).stderr
+        mail.unlink()
+        mail.mkdir()
+        remove()
+        assert not mail.exists()
+
+        # Senders can add letters while the removal deletes the others. One in
+        # the way of the last step is likely, so a few rounds meet it.
+        for _ in range(5):
+            mail.mkdir()
+            for n in range(1000):
+                (mail / f"{n}.json").write_text(text)
+            directory.mkdir()
+            (directory / "session.json").write_text(info)
+            with subprocess.Popen(
+                [BIN, "sessions", "remove", victim], cwd=root, env=env
+            ) as process:
+                while directory.exists() and process.poll() is None:
+                    pass
+                with contextlib.suppress(FileNotFoundError):
+                    for n in range(90):
+                        (mail / f"late-{n}.json").write_text(text)
+            assert process.returncode == 0
+            assert not directory.exists() and not mail.exists()
+
+        # Hold a sender at each read of the session list with a pipe.
+        directory.mkdir()
+        (directory / "events.jsonl").touch()
+        pipe = root / "pipe"
+        os.mkfifo(pipe)
+        os.link(pipe, directory / "session.json")
+
+        def reader():
+            """Open the pipe for writing once a sender waits to read it."""
+            deadline = time.monotonic() + 10
+            while True:
+                try:
+                    return open(os.open(pipe, os.O_WRONLY | os.O_NONBLOCK), "w")
+                except OSError:
+                    assert time.monotonic() < deadline, "the list was not read"
+                    time.sleep(0.02)
+
+        with ThreadPoolExecutor(1) as pool:
+            sender = pool.submit(send, "late")
+            with reader() as file:
+                file.write(info)
+            deadline = time.monotonic() + 10
+            while not list(mail.glob("*.json")):
+                assert time.monotonic() < deadline
+                time.sleep(0.02)
+            with reader() as file:
+                (directory / "session.json").unlink()
+                (directory / "session.json").write_text(info)
+                remove()
+                # As if the message had been written just after the removal.
+                mail.mkdir()
+                letter.write_text(text)
+                file.write(info)
+            assert "just removed" in sender.result()
+        assert not directory.exists() and not mail.exists()
+
+        # Remove a session after `--resume` has found it. The list goes on to
+        # another one behind it, where the pipe holds it.
+        directory.mkdir()
+        (directory / "session.json").write_text(info)
+        (directory / "events.jsonl").touch()
+        extra = 0
+        while (
+            last := [entry.name for entry in os.scandir(directory.parent)][-1]
+        ) == victim:
+            (directory.parent / f"z{extra}").mkdir()
+            extra += 1
+        held = directory.parent / last / "session.json"
+        held.unlink(missing_ok=True)
+        os.link(pipe, held)
+        with ThreadPoolExecutor(1) as pool:
+            resumed = pool.submit(
+                cli, root, env, "ask", "--resume", victim, "more", status=1
+            )
+            with reader() as file:
+                remove()
+                file.write(info)
+            assert b"unknown session" in resumed.result().stderr
+        assert not directory.exists()
+    print(
+        "ok  an interrupted session removal can be finished, leaves no peer mail and is not undone by a resume"
+    )
+
+
+def test_failed_session_removal():
+    with service(lambda h: answer(h, "ok")) as (root, env):
+        session = ask(root, env, "hello")["session_id"]
+        directory = root / ".tny/runs" / session
+        info = directory / "session.json"
+        text = info.read_text()
+        # Try to fail on a folder that is listed after the metadata, so deleting
+        # in that order would lose the metadata first. File systems list by
+        # name, by age or by hash, so vary all of them.
+        for n in range(100):
+            stuck = directory / f"x{n}"
+            stuck.mkdir()
+            if n % 2:
+                info.unlink()
+                info.write_text(text)
+            names = os.listdir(directory)
+            if names.index(info.name) < names.index(stuck.name):
+                break
+        fail_deletion(root, env, stuck, "sessions", "remove", session)
+        assert info.read_text() == text
+        assert json.loads(cli(root, env, "sessions", "--json").stdout) == []
+        cli(root, env, "sessions", "remove", session)
+        assert not directory.exists()
+    print("ok  a session removal that fails is reported and can be run again")
 
 
 def test_controller():
@@ -995,6 +1293,9 @@ if __name__ == "__main__":
     if "--valgrind" in sys.argv:
         sys.exit(0)
     test_continue()
+    test_remove_session()
+    test_interrupted_session_removal()
+    test_failed_session_removal()
     test_controller_steps()
     test_definitions()
     test_chat_usage()

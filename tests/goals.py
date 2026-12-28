@@ -188,6 +188,8 @@ def test_delegation():
         replies.append("foreground again")
         continued = ask(root, env, "--continue", "back to normal")
         assert continued["session_id"] == foreground["session_id"]
+        # A finished goal no longer needs its sessions.
+        cli(root, env, "sessions", "remove", result["runs"][0]["session"])
         memory = goals(root, env, "memory")
         assert not memory["saved"]
         candidate = memory["pending"][0]["id"]
@@ -290,11 +292,25 @@ def test_interrupted_worker(cancel=False):
         second = goals(root, env, "add", "wait for reconciliation")
         if cancel:
             goals(root, env, "cancel", goal["id"])
+            session = goals(root, env, "show", goal["id"])["runs"][-1]["session"]
+            kept = cli(root, env, "sessions", "remove", session, status=1)
+            assert b"start it if it is not running" in kept.stderr, kept.stderr
         restart = cli(root, env, "goals", "run")
         assert goals(root, env, "list")["reconcile"] == goal["id"]
         assert goals(root, env, "show", second["id"])["phase"] == "queued"
         recovered = goals(root, env, "show", goal["id"])
         check_pause(root, env, recovered, restart.stderr)
+        # The pause keeps the interrupted run, even once the goal is cancelled.
+        session = recovered["runs"][-1]["session"]
+        kept = cli(root, env, "sessions", "remove", session, status=1)
+        action = b"cancel it again" if cancel else b"the user has cancelled it"
+        assert goal["id"].encode() in kept.stderr, kept.stderr
+        assert action in kept.stderr, kept.stderr
+        # Cancelling is enough now, and works while a supervisor is running.
+        assert b"start it" not in kept.stderr, kept.stderr
+        # An agent can see this too, and it may not cancel or run goals.
+        assert b"tny goals" not in kept.stderr, kept.stderr
+        assert (root / ".tny/runs" / session / "session.json").exists()
         if cancel:
             assert recovered["phase"] == "cancelled"
         else:
@@ -305,6 +321,12 @@ def test_interrupted_worker(cancel=False):
         assert (root / "deliveries").read_text() == "delivered\n"
         goals(root, env, "cancel", goal["id"])
         assert goals(root, env, "list")["reconcile"] is None
+        if cancel:
+            cli(root, env, "sessions", "remove", session)
+        else:
+            # The blocked case moved its journal away above.
+            planner = recovered["runs"][0]["session"]
+            cli(root, env, "sessions", "remove", planner)
     print("ok  killing a supervisor after a terminal effect blocks replay on restart")
 
 

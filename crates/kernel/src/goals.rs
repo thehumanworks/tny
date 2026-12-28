@@ -588,6 +588,31 @@ impl Ledger {
         })
     }
 
+    /// The goal that still needs a session's journal. An open goal needs the
+    /// runs since its last pass. A turn that has not settled, or was
+    /// interrupted and not yet acknowledged, needs its latest run.
+    pub fn holder(&self, session: &str) -> Result<Option<(String, Phase)>> {
+        let board = self.read()?;
+        let held = |g: &&Goal| {
+            let unsettled = [&board.executing, &board.reconcile]
+                .into_iter()
+                .any(|id| id.as_ref() == Some(&g.id));
+            let open = !matches!(g.phase, Phase::Done | Phase::Cancelled);
+            unsettled && g.runs.last().is_some_and(|r| r.session == session)
+                || open
+                    && g.runs
+                        .iter()
+                        .rev()
+                        .take_while(|r| !r.passed)
+                        .any(|r| r.session == session)
+        };
+        Ok(board
+            .goals
+            .iter()
+            .find(held)
+            .map(|g| (g.id.clone(), g.phase)))
+    }
+
     pub fn supervise(&self) -> Result<Supervisor> {
         let owner = store::private(&self.0.join("owner.lock"))?;
         owner
