@@ -40,7 +40,9 @@ A message you send while Tiny works joins the running turn before its next model
 
 You can interact with an answer while Tiny is still writing it. Tap a control to draft a reply, or press Ctrl-G, navigate with Tab or the arrows, toggle with Space and press Enter to return to the composer. Only you send the draft. Tiny keeps your selection when a control moves. If an option disappears or its reply changes, review the draft before sending.
 
-The prompt shows the model, reasoning effort and command permissions when space allows. **Ctrl-G** keeps the focused card’s measurements visible and previews the reply under each choice when it differs from the label. On shorter screens Tiny prioritizes the controls. Press Esc to see the full card again.
+Write a message, then press **Tab** to choose where it goes. While Tiny works, Tab cycles through **Next turn**, **Parallel** and the default send action. When idle, Tab offers **Parallel** immediately. Parallel opens a fresh conversation in the same workspace and is available for plain text without attachments. Esc resets the destination and keeps the text. Enter submits. In a completion menu, Tab still fills the selection.
+
+**Ctrl-G** focuses a card. On a selectable bar chart, Space stages a choice and ↑↓ compares it with another row. Enter puts the highlighted reply in the editor. You can edit it before sending. Tiny keeps measurements and reply previews visible when space allows and prioritizes the controls on shorter screens. Press Esc to return to the conversation.
 
 Use **Ctrl-F** or `--fullscreen` on a phone. In Rex and other terminals with an alternate screen, interactive cards resize above the bottom prompt and the keyboard can follow the cursor in your draft. Sending your reply returns the card to the transcript. In tmux, keep `alternate-screen` enabled for keyboards that overlay the pane without resizing it.
 

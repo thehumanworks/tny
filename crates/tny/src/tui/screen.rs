@@ -1,5 +1,5 @@
 use super::{
-    App, Key, WorkerId,
+    App, Destination, Key, WorkerId,
     editor::{Editor, Kind},
     history::{Entry, History, Reader},
 };
@@ -601,9 +601,15 @@ fn shortcuts(text: &str, width: usize) -> String {
         if gap > 0 {
             row.push_str(&format!("{FAINT} · "));
         }
-        let color = if row.is_empty() { SKY } else { SOFT };
-        row.push_str(color);
-        row.push_str(action);
+        if row.is_empty() {
+            row.push_str(SKY);
+            row.push_str(action);
+        } else if let Some((key, label)) = action.split_once(' ') {
+            row.push_str(&format!("{INK}{key} {SOFT}{label}"));
+        } else {
+            row.push_str(SOFT);
+            row.push_str(action);
+        }
         left -= needed;
     }
     row
@@ -648,6 +654,16 @@ fn menu(e: &Editor, width: usize, height: usize) -> (Vec<String>, String) {
                 } else {
                     ("", " ", INK)
                 };
+                if m.kind != Kind::Command {
+                    let label = if help.is_empty() {
+                        name.clone()
+                    } else {
+                        format!("{name}  ·  {help}")
+                    };
+                    let text = clip(&label, width.saturating_sub(5));
+                    rows.push(format!(" {bg}{color} {marker} {text} {CLEAR}"));
+                    continue;
+                }
                 let name = pad(
                     name,
                     if align {
@@ -666,14 +682,46 @@ fn menu(e: &Editor, width: usize, height: usize) -> (Vec<String>, String) {
                     " {bg}{color} {marker} {BOLD}{name}{CLEAR}{bg}{SOFT}{description} {CLEAR}"
                 ));
             }
-            footer = format!(
-                "{}/{} · ↑↓  enter apply  ·  tab fill  ·  esc close",
-                m.index + 1,
-                n
-            );
+            let keys = match m.kind {
+                Kind::File | Kind::Skill if e.destination != Destination::Here => {
+                    "tab insert · enter insert"
+                }
+                Kind::File | Kind::Skill => "tab insert · enter send",
+                Kind::Command => "↑↓ choose · enter select · tab fill",
+                _ => "↑↓  enter apply · tab fill",
+            };
+            footer = format!("{}/{n} · {keys} · esc close", m.index + 1);
         }
     }
     (rows, footer)
+}
+
+fn destination(agent: &super::Worker, width: usize) -> (String, String) {
+    let active = agent.editor.destination;
+    let (label, context, verb) = match active {
+        Destination::Parallel => ("Parallel", "new agent · same workspace", "spawn"),
+        Destination::Next if agent.busy() => ("Next turn", "same conversation", "queue"),
+        _ => ("Send now", "same conversation", "send"),
+    };
+    let selected = format!("{FOCUS}{LILAC}{BOLD} › {} {CLEAR}", clip(label, width - 9));
+    let mut row = format!(" {LILAC}╭─ {selected}");
+    if width >= 48 && agent.can_spawn_draft() && agent.busy() {
+        let (next, parallel) = if active == Destination::Next {
+            (selected, format!("{SOFT}  Parallel"))
+        } else {
+            (format!("{SOFT}   Next turn "), selected)
+        };
+        row = format!(" {LILAC}╭─ {SOFT}Now   {next} {parallel}");
+    }
+    if cells(&row) + context.len() + 5 <= width {
+        row.push_str(&format!("   {SOFT}{context}"));
+    }
+    let hints = if active == Destination::Parallel && !agent.can_spawn_draft() {
+        "esc reset · attachments need this agent".into()
+    } else {
+        format!("enter {verb} · tab change · esc reset")
+    };
+    (format!("{row}{CLEAR}"), hints)
 }
 
 fn draft(e: &Editor, width: usize, parked: bool) -> (Vec<String>, usize, usize) {
@@ -842,7 +890,22 @@ impl App {
             && agent.draft.is_none()
             && e.form.is_none()
             && e.menu.kind == Kind::None;
-        let (draft, dy, dx) = draft(e, w, showing && self.screen.park_cursor());
+        let (mut draft, dy, dx) = draft(e, w, showing && self.screen.park_cursor());
+        if e.text.is_empty()
+            && !agent.busy()
+            && !interactive
+            && agent.session.is_none()
+            && agent.attached.is_none()
+            && agent.media.is_empty()
+            && agent.voice.is_none()
+            && agent.draft.is_none()
+            && e.form.is_none()
+            && agent.reviews.ready.is_empty()
+            && w >= 34
+            && h >= 8
+        {
+            draft[0].push_str(&format!("{SOFT} What would you like to change?{CLEAR}"));
+        }
         let budget = h.saturating_sub(rows.len() + draft.len() + options.len() + 2);
         if let Some((command, _)) = &agent.confirm
             && agent.draft.is_none()
@@ -884,7 +947,15 @@ impl App {
             );
             rows.push(format!(" {LILAC}{}{CLEAR}", clip(&field, w - 2)));
         }
-        if h >= 7 && options.is_empty() && !agent.busy() && !card.focused() {
+        let routing = e.destination != Destination::Here
+            && e.menu.kind == Kind::None
+            && agent.confirm.is_none()
+            && !card.focused();
+        if routing {
+            let (row, hints) = destination(agent, w);
+            rows.push(row);
+            footer = hints;
+        } else if h >= 7 && options.is_empty() && !agent.busy() && !card.focused() {
             let badge = if agent.media.is_empty() {
                 String::new()
             } else {
@@ -893,11 +964,10 @@ impl App {
             let mode = if cfg.confirm { "ask first" } else { "auto" };
             let effort = cfg.effort.as_deref().unwrap_or("default");
             let available = w - 6;
-            let mut details = format!("  ·  {effort}{badge}");
-            if cfg.model.width() + details.width() + mode.len() + 5 <= available {
-                details.push_str(&format!("  ·  {mode}"));
-            }
-            if details.width() + 8 > available {
+            let mut details = format!("  ·  {mode}{badge}");
+            if cfg.model.width() + details.width() + effort.width() + 5 <= available {
+                details.insert_str(0, &format!("  ·  {effort}"));
+            } else if details.width() + 5 > available {
                 details = badge;
             }
             let model = clip(&cfg.model, available.saturating_sub(details.width()));
@@ -950,6 +1020,20 @@ impl App {
         let cursor = rows.len() + dy;
         rows.extend(draft);
         rows.extend(options);
+        if !routing
+            && agent.confirm.is_none()
+            && !card.focused()
+            && agent.next_destination().is_some()
+            && !showing
+        {
+            footer = if agent.busy() {
+                "tab route · enter send · ctrl-c clear".into()
+            } else if self.screen.fullscreen {
+                "@ files · tab route · ctrl-f inline · enter send".into()
+            } else {
+                "@ files · tab route · $ skills · enter send".into()
+            };
+        }
         if footer.is_empty() {
             if !agent.reviews.ready.is_empty() && e.form.is_none() {
                 footer = "ctrl-g form · enter send".into();

@@ -87,8 +87,17 @@ struct HistoryCursor {
     literal: bool,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum Destination {
+    #[default]
+    Here,
+    Next,
+    Parallel,
+}
+
 #[derive(Default)]
 pub struct Editor {
+    pub(super) destination: Destination,
     pub text: String,
     pub at: usize,
     pub literal: bool,
@@ -104,7 +113,18 @@ pub struct Editor {
 }
 
 impl Editor {
+    pub(super) fn plain_message(&self) -> bool {
+        let text = self.text.trim_start();
+        !text.is_empty()
+            && !text.starts_with(['/', '!'])
+            && !self.literal
+            && self.form.is_none()
+            && self.review.is_none()
+            && self.card_reply.is_none()
+    }
+
     pub fn set(&mut self, text: impl Into<String>) {
+        self.destination = Destination::Here;
         self.pasted_goal = None;
         self.browsing = None;
         self.review = None;
@@ -172,6 +192,7 @@ impl Editor {
     }
 
     pub fn reply(&mut self, value: &str) {
+        self.destination = Destination::Here;
         let mut mark = self.card_reply.clone().unwrap_or_else(|| CardReply {
             span: self.at..self.at,
             literal: self.literal,
@@ -325,6 +346,7 @@ impl Editor {
                 }
             }
             Key::Escape => {
+                self.destination = Destination::Here;
                 self.hidden = true;
                 self.menu = Menu::default();
                 return false;

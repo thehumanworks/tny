@@ -248,6 +248,11 @@ impl App {
         } else {
             format!("…{}", ui::clip(path, room - 1))
         };
+        let path = if let Some((parent, name)) = path.rsplit_once('/') {
+            format!("{parent}/{BOLD}{name}{CLEAR}")
+        } else {
+            format!("{BOLD}{path}{CLEAR}")
+        };
         // This text reaches scrollback before the OSC 11 reply. Inherit
         // the terminal foreground so it's readable on either background.
         let brand = format!("{BOLD}tny{CLEAR}  {version}");

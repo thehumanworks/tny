@@ -114,6 +114,14 @@ impl Canvas {
     /// Show only the keys that operate on the current control.
     pub fn focus_hint(&self) -> &'static str {
         match self.anchor() {
+            Some((id, Control::Choice(..)))
+                if self
+                    .blocks
+                    .iter()
+                    .any(|b| matches!(b, Block::Card(c) if c.id == id && c.comparison())) =>
+            {
+                "↑↓ compare · enter draft · space select · esc close"
+            }
             Some((_, Control::Slider(_))) => "↑↓ choose · ←→ adjust · enter draft · esc close",
             _ => "↑↓ choose · space toggle · enter draft · esc close",
         }

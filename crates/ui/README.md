@@ -246,6 +246,7 @@ Mobile terminals must forward taps as SGR mouse events. Dragging needs motion re
 
 * Use a short unique `id` and `title`. Add a `badge` and one `accent` from `sky`, `mint`, `lilac`, `amber` or `rose`. The viewer adapts its colors to terminals that answer the background query.
 * Compare same-unit numbers in `bars`. Negative values extend left of zero. Use `metrics` for label/value pairs and `units` to map metric labels to units. Use `trend` for an ordered series with optional `"units":{"trend":"ms"}` and `progress` for a known percentage from 0 through 100.
+* For a selectable chart, give two or more bars and choices identical labels in the same order, with no checks or slider. Each bar becomes the corresponding button. Space stages a selection. Move focus to compare another value and preview its reply. Integer comparisons show a difference where exact, and fractional comparisons show both measurements.
 * Show a sequence with `"steps":[["Compile","done"],["Test","active"],["Ship","pending"]]`. Use `blocked` to mark a problem. Put headers first in `table`. Use `text` for a short Markdown explanation.
 * Use `choices` for a single reply, `checks` for independent options and `slider` for a bounded integer. Use distinct labels and short literal replies.
 * Supply 1–12 cards of at most 32 KiB each. For an existing PNG, the host can add a sibling `image` object with `alt` text and a base64 `png` string up to 2 MiB. The tool accepts no image paths or URLs. The viewer shows the caption without graphics support.

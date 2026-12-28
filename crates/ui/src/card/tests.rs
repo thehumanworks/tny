@@ -1,4 +1,39 @@
 use super::*;
+
+#[test]
+fn comparison_bars_follow_their_choices_and_keep_the_original_measurements() {
+    let mut ui = Canvas::default();
+    let data = r#"~~~tny-ui
+{"id":"ci","title":"Minutes","bars":[["Mac",12],["Linux",7]],"choices":[["Mac","Use macOS"],["Linux","Use Linux"]]}
+~~~"#;
+    ui.update(data, true);
+    for width in 12..=100 {
+        let layout = ui.chat_copyable(width, 50, 0);
+        assert!(layout.rows.iter().all(|row| cells(row) == width));
+        assert!(layout.copies[0].text.contains("Linux\t7"));
+    }
+    ui.focus();
+    assert!(ui.focus_hint().contains("compare"));
+    assert_eq!(ui.action(Action::Toggle).as_deref(), Some("Use macOS"));
+    let before = ui.layout(36, 10);
+    ui.action(Action::Next);
+    let view = ui.layout(36, 10);
+    let text = view.rows.join("\n");
+    assert!(text.contains("-5 vs Mac") && text.contains("Use Linux"));
+    assert!(before.hits == view.hits);
+    assert_eq!(view.hits.len(), 2);
+    let second = view.hits[1];
+    assert!(view.rows[second.row].contains("━"));
+    assert_eq!(ui.touch(second, 19, false).as_deref(), Some("Use Linux"));
+    ui.update(
+        &data.replace("[\"Mac\",12],[\"Linux\",7]", "[\"Linux\",7],[\"Mac\",12]"),
+        true,
+    );
+    assert!(ui.touch(second, 19, false).is_none());
+    let view = ui.layout(36, 10);
+    assert!(!view.rows[view.hits[0].row].contains("━"));
+}
+
 #[test]
 fn a_short_viewport_tracks_the_selected_control_and_stays_in_bounds() {
     let mut ui = Canvas::default();

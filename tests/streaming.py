@@ -892,6 +892,29 @@ def test_live_slider():
     )
 
 
+def test_comparison():
+    reply = Stream()
+    with service(reply) as (root, env), terminal(BIN, root, env, cols=84, rows=21) as t:
+        t.send("compare times\r")
+        card = {
+            "id": "ci",
+            "title": "Build time · seconds",
+            "bars": [["Mac", 12.25], ["Linux", 7.125]],
+            "choices": [["Mac", "Keep Mac"], ["Linux", "Use Linux"]],
+        }
+        reply.data.put("~~~tny-ui\n" + json.dumps(card) + "\n~~~\n")
+        reply.data.put(None)
+        t.expect("ctrl-g card")
+        t.tmux("send-keys", "C-g", "Space", "Down")
+        t.expect_all("12.25 → 7.125", "Enter → Use Linux", "> Keep Mac")
+        t.size(36, 14)
+        t.expect_all("12.25 → 7.125", "Enter → Use Linux", "> Keep Mac")
+        t.send("\r")
+        t.expect_all("> Use Linux", "ctrl-g card")
+        assert len(reply.requests) == 1
+    print("ok  fractional comparison survives resize and Enter only stages the reply")
+
+
 def test_card_keys():
     reply = Stream()
     with service(reply) as (root, env), terminal(BIN, root, env, cols=35, rows=16) as t:
@@ -929,6 +952,7 @@ if __name__ == "__main__":
     test_card_order()
     test_live_invalidation()
     test_live_slider()
+    test_comparison()
     test_card_keys()
     test_paragraph()
     test_fullscreen()

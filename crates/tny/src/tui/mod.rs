@@ -16,7 +16,7 @@ use crate::{
     provider::{self, Model},
 };
 use anyhow::Result;
-use editor::{Catalog, Editor, Kind};
+use editor::{Catalog, Destination, Editor, Kind};
 use history::Entry;
 use screen::Screen;
 use std::{
@@ -141,6 +141,25 @@ impl Worker {
 
     fn busy(&self) -> bool {
         !self.status.is_empty()
+    }
+
+    fn can_spawn_draft(&self) -> bool {
+        self.media.is_empty() && self.attached.is_none()
+    }
+
+    fn next_destination(&self) -> Option<Destination> {
+        let e = &self.editor;
+        if self.draft.is_some() || e.menu.kind != Kind::None || !e.plain_message() {
+            return None;
+        }
+        match e.destination {
+            Destination::Here if self.busy() => Some(Destination::Next),
+            Destination::Here | Destination::Next if self.can_spawn_draft() => {
+                Some(Destination::Parallel)
+            }
+            Destination::Here => None,
+            _ => Some(Destination::Here),
+        }
     }
     /// While a turn runs, a message steers it unless it asks to be queued or
     /// needs a turn of its own.
@@ -422,6 +441,9 @@ impl App {
             vec![]
         };
         let a = &mut self.work[self.active];
+        if !a.editor.plain_message() {
+            a.editor.destination = Destination::Here;
+        }
         a.editor.menu(Catalog {
             cfg: &a.cfg,
             assets: &self.assets,
