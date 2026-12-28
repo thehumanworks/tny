@@ -300,12 +300,18 @@ impl Request<'_> {
             start.elapsed(),
             result.as_ref().map_or(&V::Null, |r| &r.usage),
         );
-        // A provider can quote the key in its refusal.
-        let mut reply = result.map_err(|e| match format!("{e:#}") {
-            text if !token.is_empty() && text.contains(&token) => {
-                anyhow::anyhow!(text.replace(&token, "[key]"))
+        // A provider can quote the key in its refusal, without the space around it.
+        // The Anthropic SDK marks where it cut a long text, maybe inside the key.
+        let key = token.trim();
+        let mut reply = result.map_err(|e| {
+            let mut text = format!("{e:#}");
+            if !key.is_empty() {
+                text = text.replace(key, "[key]");
             }
-            _ => e,
+            for part in (8..key.len()).rev().filter_map(|n| key.get(..n)) {
+                text = text.replace(&format!("{part}… ["), "[key]… [");
+            }
+            anyhow::anyhow!(text)
         })?;
         if self.uploads.hosted() {
             #[derive(serde::Deserialize)]
@@ -334,6 +340,7 @@ impl Request<'_> {
 }
 
 /// The efforts of the selected model, from its listing if the provider gives one.
+/// The list that starts with none is a guess for models that Tiny does not know.
 pub fn efforts<'a>(cfg: &Config, models: &'a [Model]) -> Vec<&'a str> {
     let mut values = vec!["default"];
     if let Some(m) = models

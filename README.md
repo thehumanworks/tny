@@ -142,7 +142,7 @@ A `tny_ask` call can also set these options, which mean the same as the flags of
 | Option | What a call may choose |
 | --- | --- |
 | `model` | A model ID of the server's provider, which refuses one that it does not know. |
-| `effort` | A level that Tiny offers for the model, or `default` for the provider's own. |
+| `effort` | A level of the model, or `default` for the provider's own. Tiny refuses a wrong one where it knows the model's levels, and otherwise the provider does. |
 | `max_steps` | At most the server's `--max-steps`. `0` means unlimited, if the server is. |
 | `context_window` | At most the window that you set by flag, environment or settings file, if any. |
 | `permission_mode` | `ask` denies every command, because nobody can confirm over MCP. `auto` needs a server in auto mode. |

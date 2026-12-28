@@ -61,13 +61,15 @@ struct Ask {
     session_id: Option<String>,
     /// Model ID of the server's provider.
     model: Option<String>,
-    /// Reasoning effort such as low or high, or default for the provider's own. A refusal lists the model's levels.
+    /// Reasoning effort such as low or high, or default for the provider's own. Tiny or the provider refuses one that the model lacks.
     effort: Option<String>,
     /// Limit on model requests in the turn, at most the server's. 0 means unlimited, if the server is.
     #[serde(default, deserialize_with = "count")]
+    #[schemars(transform = plain)]
     max_steps: Option<usize>,
     /// Context budget in tokens, at most the server's if its operator set one.
     #[serde(default, deserialize_with = "count")]
+    #[schemars(transform = plain)]
     context_window: Option<usize>,
     /// ask denies every command, because nobody can confirm over MCP. auto needs a server in auto mode.
     #[schemars(extend("enum" = ["ask", "auto", null]))]
@@ -125,6 +127,11 @@ impl Action {
             Self::Retry => "retry",
         }
     }
+}
+
+/// Strict clients refuse a schema with a format that JSON Schema does not define.
+fn plain(schema: &mut schemars::Schema) {
+    schema.remove("format");
 }
 
 #[tool_router]
@@ -236,19 +243,21 @@ impl Server {
             context_window: ask.context_window,
         };
         let mut cfg = self.cfg.with(&options)?;
+        let word =
+            |s: &str| !s.is_empty() && !s.contains(|c: char| c.is_whitespace() || c.is_control());
         if let Some(model) = &options.model {
-            ensure!(
-                !model.is_empty() && !model.contains(|c: char| c.is_whitespace() || c.is_control()),
-                "model must be one nonblank ID without spaces"
-            );
+            ensure!(word(model), "model must be one nonblank ID without spaces");
         }
         // Only what a call changes is judged, never the server's own settings.
-        if (options.model.is_some() || options.effort.is_some())
+        if (&cfg.model, &cfg.effort) != (&self.cfg.model, &self.cfg.effort)
             && let Some(effort) = &cfg.effort
         {
             let offered = provider::efforts(&cfg, &[]);
+            // Elsewhere the provider decides, as for `tny ask`.
+            let known = matches!(&*cfg.provider, "openai" | "anthropic" | "openrouter")
+                && !offered.contains(&"none");
             ensure!(
-                offered.contains(&effort.as_str()),
+                offered.contains(&effort.as_str()) || !known && word(effort),
                 "effort {effort:?} is not offered for model {}. Choose one of {}",
                 cfg.model,
                 offered.join(", ")

@@ -342,11 +342,12 @@ impl Config {
     }
     /// All that a job started now has to keep.
     pub fn options(&self) -> Options {
+        // No job runs with a blank value or a NUL, so a retry uses the setting of its time.
+        let usable =
+            |s: &str| Some(s.to_owned()).filter(|s| !s.trim().is_empty() && !s.contains('\0'));
         Options {
-            // A settings file can hold a NUL. No worker starts with one, so a
-            // retry gets the model of its time.
-            model: Some(self.model.clone()).filter(|m| !m.contains('\0')),
-            effort: self.effort.clone().or_else(|| Some("default".into())),
+            model: usable(&self.model),
+            effort: usable(self.effort.as_deref().unwrap_or("default")),
             max_steps: Some(self.max_steps),
             context_window: Some(self.window),
         }

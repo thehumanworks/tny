@@ -1003,6 +1003,9 @@ def test_option_schema():
         assert 0 < len(props[name]["description"]) <= 300, name
     mode = json.dumps(props["permission_mode"])
     assert "ask" in mode and "auto" in mode
+    assert None in props["permission_mode"]["enum"]
+    # Strict validators refuse formats that they do not know, such as uint.
+    assert "format" not in str(schema)
     # A caller can only choose a model if it knows whose models these are.
     assert "local" in hello["instructions"] and "next-mini" in hello["instructions"]
 
@@ -1180,20 +1183,46 @@ def test_options_only_tighten():
                     assert saved_state(env) == before, case
 
         # The server's own settings are never judged, only what a call changes.
-        # A saved setting allows as much as a flag.
+        # A saved setting or a variable allows as much as a flag.
         settings = Path(env["HOME"], ".tny/settings.json")
         settings.write_text(json.dumps({"openai": {"context_window": 9000}}))
         odd = ("--effort", "minimal", "--max-steps", "2")
-        with server(project, env, *odd) as process:
-            client = connect(process)
-            result = patient(client, prompt="do 1", context_window=9001)
-            refused(result, "context_window")
-            for call in ({}, {"max_steps": 2, "context_window": 9000}):
-                result = patient(client, prompt="do 1", **call)
-                assert not result.get("isError"), (call, result)
-                for *_, body in provider.take():
-                    assert body["reasoning"]["effort"] == "minimal", call
-                    assert "/9000 tokens" in str(body["input"]), call
+        for window, extra in ((9000, {}), (8000, {"OPENAI_CONTEXT_WINDOW": "8000"})):
+            with server(project, env | extra, *odd) as process:
+                client = connect(process)
+                result = patient(client, prompt="do 1", context_window=window + 1)
+                refused(result, "context_window")
+                for call in (
+                    {},
+                    {"max_steps": 2, "context_window": window},
+                    {"model": "gpt-6.3-astra"},
+                    {"effort": "minimal"},
+                ):
+                    result = patient(client, prompt="do 1", **call)
+                    assert not result.get("isError"), (call, result)
+                    for *_, body in provider.take():
+                        assert body["reasoning"]["effort"] == "minimal", call
+                        assert f"/{window} tokens" in str(body["input"]), call
+
+        # Tiny refuses a level only where it knows them all, as for these models.
+        custom = ("--provider", "custom", "--base-url", env["OPENAI_BASE_URL"])
+        custom += ("--wire-api", "responses")
+        messages = ("--provider", "anthropic")
+        for server_flags, call in (
+            ((), {"model": "odd-model", "effort": "ultra"}),
+            (custom, {"model": "gpt-6.3-astra", "effort": "ultra"}),
+            (messages, {"effort": "xhigh"}),
+        ):
+            allowed = env | {"CUSTOM_API_KEY": "test-custom"}
+            with server(project, allowed, *server_flags) as process:
+                patient(connect(process), prompt="do 0", **call)
+            ((*_, body),) = provider.take()
+            sent = body.get("reasoning") or body["output_config"]
+            assert sent["effort"] == call["effort"], (call, body)
+        with server(project, allowed, *custom, "--model", "odd-model") as process:
+            result = patient(connect(process), prompt="do 0", effort="bad\0level")
+            refused(result, "effort")
+            assert not provider.take()
 
         settings.unlink()
         (project / "log").unlink()
@@ -1262,10 +1291,12 @@ def test_key_stays():
 
 def test_key_is_not_quoted():
     """A provider that repeats the key in its refusal does not reveal it to a caller."""
+    padding = ""
 
     def reject(h):
         h.body()
-        error = {"type": "authentication_error", "message": "bad key test-claude"}
+        message = f"{padding}bad key test-claude"
+        error = {"type": "authentication_error", "message": message}
         data = json.dumps({"type": "error", "error": error}).encode()
         h.send_response(401)
         h.send_header("Content-Type", "application/json")
@@ -1274,9 +1305,18 @@ def test_key_is_not_quoted():
         h.wfile.write(data)
 
     chosen = ("--provider", "anthropic")
-    with service(reject) as (root, env), server(root, env, *chosen) as process:
-        text = str(ask(connect(process), prompt="hello"))
-    assert "bad key [key]" in text and "test-claude" not in text, text
+    with service(reject) as (root, env):
+        # A key that was read from a file often ends in a newline.
+        for end in ("", "\n", "\t"):
+            changed = env | {"ANTHROPIC_API_KEY": "test-claude" + end}
+            with server(root, changed, *chosen) as process:
+                text = str(ask(connect(process), prompt="hello"))
+            assert "bad key [key]" in text and "test-claude" not in text, text
+        # The SDK shows 1000 characters, here all but the last one of the key.
+        padding = "x" * (1001 - len("bad key test-claude"))
+        with server(root, env, *chosen) as process:
+            text = str(ask(connect(process), prompt="hello"))
+        assert "bad key [key]…" in text and "test-claud" not in text, text
 
 
 def test_job_options():
@@ -1405,6 +1445,10 @@ def test_cli_retry_keeps_flags():
             cli(project, env, "jobs", "retry", ident)
             settle(project, env, ident)
             assert provider.take() == [first], starter
+            # Zero is a flag like any other.
+            cli(project, env, "jobs", "retry", ident, "--max-steps", "0")
+            assert settle(project, env, ident)["state"] == "done"
+            assert len(provider.take()) == 2, starter
 
             # The flags of a turn are not those of a retry that its agent runs.
             ident, first = start(starter)
@@ -1420,11 +1464,46 @@ def test_cli_retry_keeps_flags():
             assert [body["model"] for *_, body in requests] == ["turn-model"] * 2
 
 
+def test_job_without_usable_settings():
+    """A job that could not run without a setting takes it from the retry."""
+    with workspace() as (provider, project, env):
+        env |= {"TNY_PROVIDER": "local", "LOCAL_BASE_URL": env["OPENAI_BASE_URL"]}
+        settings = Path(env["HOME"], ".tny/settings.json")
+        for bad in (
+            {},
+            {"model": "m", "effort": "hi\0gh"},
+            {"model": "m", "effort": " "},
+        ):
+            provider.broken = True
+            settings.write_text(json.dumps({"local": bad}))
+            line = ["delegate", "worker", "--background", "do 0"]
+            # The worker of a value with a NUL cannot start.
+            status = int("\0" in bad.get("effort", ""))
+            ident = json.loads(cli(project, env, *line, status=status).stdout)["id"]
+            assert settle(project, env, ident)["state"] == "failed"
+            provider.take()
+            provider.broken = False
+            settings.write_text(
+                json.dumps({"local": {"model": "good", "effort": "low"}})
+            )
+            with server(project, env) as process:
+                assert not job(connect(process), ident, action="retry").get("isError")
+            assert settle(project, env, ident)["state"] == "done", bad
+            ((*_, body),) = provider.take()
+            # The provider's own effort is a setting too, and stays.
+            sent = (body["model"], body.get("reasoning_effort"))
+            assert sent == (("m", "low") if bad else ("good", None)), (bad, sent)
+
+
 def test_attach():
     """A caller can attach only files that a command of its turn could read."""
     with workspace() as (provider, project, env):
         outside = project.parent / "secret.png"
         outside.write_bytes(PNG)
+        # A folder beside the workspace whose name only starts like it.
+        beside = Path(f"{project}-private")
+        beside.mkdir()
+        (beside / "secret.png").write_bytes(PNG)
         (project / "link.png").symlink_to(outside)
         (project / "inside.png").symlink_to("one.png")
         (project / "notes.txt").write_text("text")
@@ -1444,7 +1523,12 @@ def test_attach():
             assert [part["type"] for part in content].count("input_image") == 3
 
             before = saved_state(env)
-            for path in (str(outside), "../secret.png", "link.png"):
+            for path in (
+                str(outside),
+                "../secret.png",
+                "link.png",
+                "../project-private/secret.png",
+            ):
                 result = patient(client, prompt="do 0", attach=["one.png", path])
                 refused(result, "workspace")
             for path in ("missing.png", "notes.txt", "shots", "pipe.png", ""):
@@ -1546,6 +1630,7 @@ if __name__ == "__main__":
     test_key_is_not_quoted()
     test_job_options()
     test_cli_retry_keeps_flags()
+    test_job_without_usable_settings()
     test_attach()
     print(
         "ok  MCP stdio, session resume, progress, delegates, full queues, stuck clients, cancelled batches, permissions, job review and apply, detached job recovery, HTTP and the options of one call"
