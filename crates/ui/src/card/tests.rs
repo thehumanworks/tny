@@ -10,6 +10,18 @@ fn a_short_viewport_tracks_the_selected_control_and_stays_in_bounds() {
     }
     ui.focus();
     ui.action(Action::Previous);
+    let full = ui.chat_copyable(24, 18, 0);
+    assert!(full.rows.join("").contains("all"));
+    assert!(full.rows.join("").contains("three"));
+    assert!(full.copies[0].text.contains("three"));
+    let compact = ui.chat_copyable(24, full.rows.len() - 1, 0);
+    assert!(!compact.rows.join("").contains("all"));
+    for page in [full, compact] {
+        let hit = page.hits.last().unwrap();
+        assert!(page.rows[hit.row].contains("last") || page.rows[hit.row].contains("three"));
+        assert_eq!(page.copies[0].row, page.rows.len() - 1);
+        assert!(page.copies[0].text.contains("last"));
+    }
     let view = ui.viewport(24, 2);
     assert_eq!(view.len(), 2);
     assert!(view.join("").contains("last"));
@@ -45,8 +57,10 @@ fn quoted_chart_values_keep_the_controls_usable() {
     assert!(view.contains("╭─") && view.contains("100%") && view.contains("█▅▁"));
     assert_eq!(ui.controls(), 2);
     ui.focus();
+    assert!(ui.focus_hint().contains("adjust"));
     ui.action(Action::Right);
     ui.action(Action::Next);
+    assert!(!ui.focus_hint().contains("adjust"));
     assert_eq!(
         ui.action(Action::Accept).as_deref(),
         Some("Rerun test (Workers = 4)")

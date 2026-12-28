@@ -584,6 +584,31 @@ fn card_space(
     (room - info.len(), info)
 }
 
+// Keep shortcuts whole. In particular a clipped key can suggest a different
+// action. Alerts and free-form status messages still use ordinary clipping.
+fn shortcuts(text: &str, width: usize) -> String {
+    let mut row = String::new();
+    let mut left = width;
+    for action in text.split(" · ").map(str::trim) {
+        let gap = if row.is_empty() { 0 } else { 3 };
+        let needed = gap + action.width();
+        if needed > left {
+            if row.is_empty() {
+                return format!("{SOFT}{}", clip(action, width));
+            }
+            break;
+        }
+        if gap > 0 {
+            row.push_str(&format!("{FAINT} · "));
+        }
+        let color = if row.is_empty() { SKY } else { SOFT };
+        row.push_str(color);
+        row.push_str(action);
+        left -= needed;
+    }
+    row
+}
+
 fn menu(e: &Editor, width: usize, height: usize) -> (Vec<String>, String) {
     let m = &e.menu;
     let mut rows = Vec::new();
@@ -604,18 +629,42 @@ fn menu(e: &Editor, width: usize, height: usize) -> (Vec<String>, String) {
             footer = "no matches".into();
         } else {
             let start = m.index.saturating_sub(visible - 1);
-            for (i, (name, help)) in m.items.iter().enumerate().skip(start).take(visible) {
-                let label = if help.is_empty() {
-                    name.clone()
+            let page = &m.items[start..(start + visible).min(n)];
+            let available = width.saturating_sub(6);
+            let column = page.iter().map(|(name, _)| name.width()).max().unwrap_or(0);
+            let align = column + 10 <= available;
+            let span = page
+                .iter()
+                .map(|(name, help)| {
+                    let label = if align { column } else { name.width() };
+                    label + if help.is_empty() { 0 } else { 2 + help.width() }
+                })
+                .max()
+                .unwrap_or(0)
+                .min(available);
+            for (i, (name, help)) in page.iter().enumerate() {
+                let (bg, marker, color) = if start + i == m.index {
+                    (FOCUS, "›", MINT)
                 } else {
-                    format!("{name}  ·  {help}")
+                    ("", " ", INK)
                 };
-                let text = clip(&label, width.saturating_sub(5));
-                if i == m.index {
-                    rows.push(format!(" {FOCUS}{MINT} › {text} {CLEAR}"));
+                let name = pad(
+                    name,
+                    if align {
+                        column
+                    } else {
+                        name.width().min(span)
+                    },
+                );
+                let room = span - name.width();
+                let description = if room > 2 {
+                    format!("  {}", pad(help, room - 2))
                 } else {
-                    rows.push(format!(" {SOFT}   {text}{CLEAR}"));
-                }
+                    " ".repeat(room)
+                };
+                rows.push(format!(
+                    " {bg}{color} {marker} {BOLD}{name}{CLEAR}{bg}{SOFT}{description} {CLEAR}"
+                ));
             }
             footer = format!(
                 "{}/{} · ↑↓  enter apply  ·  tab fill  ·  esc close",
@@ -722,7 +771,13 @@ impl App {
         }
         let agent = &mut self.work[index];
         if let Some(form) = &mut agent.reviews.active {
-            let frame = form.render_copyable(w - 1, h - 1, &ui::Theme::default(), ui::Images::Text);
+            let preset = if self.screen.light {
+                "cobalt"
+            } else {
+                "spruce"
+            };
+            let theme = ui::Theme::preset(preset).expect("built-in review theme");
+            let frame = form.render_copyable(w - 1, h - 1, &theme, ui::Images::Text);
             let (x, y) = frame.cursor.unwrap_or_default();
             let mut rows = frame.ansi();
             self.screen.targets.copies = frame.copies;
@@ -793,25 +848,19 @@ impl App {
             && agent.draft.is_none()
         {
             rows.push(format!(
-                " {AMBER}{}{}",
-                clip(&format!("Allow?  {command}"), w - 2),
-                CLEAR
+                " {PANEL}{AMBER}{BOLD} Allow? {CLEAR} {INK}{}{CLEAR}",
+                clip(command, w - 11)
             ));
             footer = "y allow · n deny · ctrl-c stop".into();
         } else if card.focused() {
-            footer = if w >= 64 {
-                "↑↓ choose · ←→ adjust · space toggle · enter draft · esc close"
-            } else {
-                "↑↓ choose · ←→ · space · enter"
-            }
-            .into();
+            footer = card.focus_hint().into();
         } else if agent.busy() && e.menu.kind != Kind::Agent {
             if budget > 0 && agent.streaming.is_empty() {
                 let status = match agent.waiting_since {
                     Some(t) => format!("Waiting for model · {}s", t.elapsed().as_secs()),
                     None => agent.status.clone(),
                 };
-                rows.push(format!(" {SOFT}{}{CLEAR}", clip(&status, w - 2)));
+                rows.push(format!(" {MINT}◌  {SOFT}{}{CLEAR}", clip(&status, w - 5)));
             }
             if footer.is_empty() {
                 footer = if showing && w < 54 {
@@ -841,17 +890,21 @@ impl App {
             } else {
                 format!("  ◈ {}", agent.media.len())
             };
-            let label = format!(
-                "{}  ·  {}{}",
-                cfg.model,
-                cfg.effort.as_deref().unwrap_or("default"),
-                badge
-            );
-            let text = clip(&label, w.saturating_sub(8));
-            // A full-width decorative rule wraps in the terminal before a
-            // resize notification. Keep the label, end the rule beside it.
-            let rule = "─".repeat(w.saturating_sub(text.width() + 6).min(3));
-            rows.push(format!(" {FAINT}╭─ {SOFT}{text} {FAINT}{rule}{CLEAR}"));
+            let mode = if cfg.confirm { "ask first" } else { "auto" };
+            let effort = cfg.effort.as_deref().unwrap_or("default");
+            let available = w - 6;
+            let mut details = format!("  ·  {effort}{badge}");
+            if cfg.model.width() + details.width() + mode.len() + 5 <= available {
+                details.push_str(&format!("  ·  {mode}"));
+            }
+            if details.width() + 8 > available {
+                details = badge;
+            }
+            let model = clip(&cfg.model, available.saturating_sub(details.width()));
+            rows.push(format!(
+                " {MINT}╭─ {INK}{BOLD}{model}{CLEAR}{SOFT}{}{CLEAR}",
+                single(&details)
+            ));
         }
         let room = h.saturating_sub(rows.len() + draft.len() + options.len() + 1);
         let (height, info) = if showing {
@@ -950,18 +1003,17 @@ impl App {
                     && e.menu.kind == Kind::None
             })
             .map(|label| format!("{label} · ctrl-c stops and clears"));
-        let style = if self.alert.is_some() || review.is_some() || waiting.is_some() {
-            AMBER
-        } else {
-            SOFT
-        };
-        let footer = self
+        let notice = self
             .alert
             .as_deref()
             .or(review)
             .or(waiting.as_deref())
-            .unwrap_or(&footer);
-        rows.push(format!(" {style}{}{CLEAR}", clip(footer, w - 2)));
+            .or(e.menu.error.as_deref());
+        let hint = match notice {
+            Some(message) => format!("{AMBER}{}", clip(message, w - 2)),
+            None => shortcuts(&footer, w - 2),
+        };
+        rows.push(format!(" {hint}{CLEAR}"));
         self.screen.draw(rows, cursor, dx, agent.key, hits)
     }
 }

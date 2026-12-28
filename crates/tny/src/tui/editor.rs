@@ -11,17 +11,11 @@ use unicode_segmentation::UnicodeSegmentation;
 pub const COMMANDS: &[(&str, &str)] = &[
     ("/model", "choose a model"),
     ("/effort", "choose reasoning effort"),
-    (
-        "/agent",
-        "show · save/define NAME [--project] · sync · extend · list · load · reset",
-    ),
-    ("/agents", "switch between running agents"),
-    ("/spawn", "work on another task in parallel"),
-    ("/goal", "queue an outcome for Tiny"),
-    (
-        "/goals",
-        "list goals · start, stop, every, show, cancel, resume, memory, eval",
-    ),
+    ("/agent", "manage saved agents"),
+    ("/agents", "switch running agents"),
+    ("/spawn", "start a parallel task"),
+    ("/goal", "queue a goal"),
+    ("/goals", "manage persistent goals"),
     ("/queue", "send a message after the current turn"),
     ("/new", "start a clean conversation"),
     ("/resume", "continue a saved chat"),

@@ -168,7 +168,8 @@ def test_fullscreen():
         # The intro starts at the top and the input box follows it. Blank rows
         # stay below, where a shorter pane removes them before the transcript.
         view = position(t, 5, True)
-        assert view.splitlines()[1].startswith(" ▞▚  tny"), view
+        assert view.splitlines()[0].startswith("   ▄██▄    tny"), view
+        assert "openai  ·  API key" in view and "  ·  auto" in view
         t.tmux("set-option", "-w", "alternate-screen", "off")
         t.send("draft")
         t.tmux("send-keys", "C-f")
@@ -196,8 +197,8 @@ def test_fullscreen():
         for rows in [9, 24, 9, 22]:
             t.size(120, rows)
             view = position(t, 5, True)
-            assert view.splitlines()[1].startswith(" ▞▚  tny"), view
-            assert history(t).count("▞▚  tny") == 1, history(t)
+            assert view.splitlines()[0].startswith("   ▄██▄    tny"), view
+            assert history(t).count("▄██▄    tny") == 1, history(t)
         # A pane can show the previous frame after a resize. Move the caret
         # to a different column to confirm a fresh redraw without editing.
         # Repeated width changes must leave only one copy in the entire grid.
@@ -212,7 +213,10 @@ def test_fullscreen():
                 view,
                 entire,
             )
-            assert entire.count("▞▚  tny") == 1, entire
+            assert entire.count("▄██▄    tny") == 1, entire
+            assert "…" not in next(
+                row for row in view.splitlines() if " @ files" in row
+            )
             assert entire.count("╭─") == entire.count(" @ files") == 1, entire
     print(
         "ok  primary-screen fullscreen keeps the intro and input box visible, toggles and keeps tmux keys and drafts"

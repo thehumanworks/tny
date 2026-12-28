@@ -382,7 +382,10 @@ impl App {
     fn send(&mut self, mut text: String, queue: bool) -> Result<()> {
         let i = self.active;
         self.archive_card(i);
-        self.line(i, format!("\n{MINT}> {}{CLEAR}", clean(&text)));
+        self.line(
+            i,
+            format!("\n{PANEL}{MINT}> {CLEAR}{BOLD}{}{CLEAR}", clean(&text)),
+        );
         let a = self.current();
         a.editor.reset();
         if let Some(output) = a.attached.take() {
