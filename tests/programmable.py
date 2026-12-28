@@ -861,6 +861,18 @@ def test_messages():
             and u["output_tokens"] == 18
             and u["cache_hit_percent"] == 50
         ), u
+        # An attachment that the wire cannot carry is refused before it is saved.
+        saved = cli(root, env, "sessions", "--json").stdout
+        (root / "clip.wav").write_bytes(b"mock audio")
+        line = ["ask", "--provider", "anthropic", "--attach", "clip.wav", "hear"]
+        refused = cli(root, env, *line, status=1)
+        assert b"unsupported audio/wav" in refused.stderr
+        # Nor does a pipe without a writer hold it up.
+        os.mkfifo(root / "pipe.png")
+        line = ["ask", "--provider", "anthropic", "--attach", "pipe.png", "look"]
+        refused = cli(root, env, *line, status=1)
+        assert b"expected a regular file" in refused.stderr
+        assert cli(root, env, "sessions", "--json").stdout == saved and len(rounds) == 2
     print("ok  Anthropic Rust SDK stream, image, tool exchange and cache accounting")
 
 

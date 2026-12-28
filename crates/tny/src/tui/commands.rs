@@ -1,7 +1,4 @@
-use super::{
-    App, Event, Key, Kind, Update, Worker,
-    editor::{COMMANDS, efforts},
-};
+use super::{App, Event, Key, Kind, Update, Worker, editor::COMMANDS};
 use crate::rex::State;
 use crate::{
     agent::Prompt,
@@ -9,6 +6,7 @@ use crate::{
     control, definitions,
     input::Mode,
     media,
+    provider::efforts,
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{path::Path, time::Duration};
@@ -705,7 +703,10 @@ impl App {
                 let answer = control::peer(self.cfg(), &self.work[i].id, &cmd[1..], id, text)?;
                 self.screen.print(format!(" {SKY}{}", clean(&answer)));
             }
-            "/attach" => self.attach(i, media::read(Path::new(args.trim_matches(['\'', '"'])))?)?,
+            "/attach" => {
+                let path = Path::new(args.trim_matches(['\'', '"']));
+                self.attach(i, media::read(self.cfg().wire, path, None)?)?;
+            }
             "/view" => self.focus_card()?,
             "/voice" => self.voice()?,
             "/agent" | "/harness" if args == "list" => {

@@ -217,7 +217,7 @@ async fn start(mut args: Args) -> Result<u8> {
             let media = args
                 .attach
                 .iter()
-                .map(|p| media::read(p))
+                .map(|p| media::read(cfg.wire, p, None))
                 .collect::<Result<Vec<_>>>()?;
             let mut session =
                 control::open_with(&cfg, args.resume.as_deref(), args.harness.as_deref())?;

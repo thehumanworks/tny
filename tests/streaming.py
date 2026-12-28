@@ -888,6 +888,15 @@ def test_live_slider():
     )
 
 
+def test_attach():
+    """A file that no request can carry is refused before a message holds it."""
+    with service(Stream()) as (root, env):
+        (root / "clip.wav").write_bytes(b"mock audio")
+        with terminal(BIN, root, env, "--provider", "anthropic") as t:
+            t.send("/attach clip.wav\r")
+            assert "◈ clip.wav" not in t.expect("unsupported audio/wav")
+
+
 def test_card_keys():
     reply = Stream()
     with service(reply) as (root, env), terminal(BIN, root, env, cols=35, rows=16) as t:
@@ -926,6 +935,7 @@ if __name__ == "__main__":
     test_live_invalidation()
     test_live_slider()
     test_card_keys()
+    test_attach()
     test_paragraph()
     test_fullscreen()
     for alternate in (True, False):

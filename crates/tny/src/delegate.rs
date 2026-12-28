@@ -1,6 +1,6 @@
 use crate::{
     agent::{self, Notice, Notify, Prompt},
-    config::Config,
+    config::{Config, Options},
     control, definitions, host,
     mcp::Item,
 };
@@ -140,6 +140,7 @@ pub fn submit(cfg: &Config, name: &str, source: String, task: String) -> Result<
         state: State::Queued,
         result: String::new(),
         changes: false,
+        options: cfg.options(),
     };
     let dir = control::workspace_dir(cfg).join("jobs").join(&job.id);
     fs::create_dir_all(dir.parent().unwrap())?;
@@ -184,6 +185,9 @@ struct Job {
     state: State,
     result: String,
     changes: bool,
+    /// What the job was started with. Older records have none.
+    #[serde(default)]
+    options: Options,
 }
 
 fn lock(dir: &Path) -> Result<fs::File> {
@@ -513,8 +517,12 @@ pub fn jobs(cfg: &Config, args: &[&str]) -> Result<Output> {
                 matches!(job.state, State::Failed | State::Queued | State::Running),
                 "job already succeeded"
             );
+            let cfg = cfg
+                .with(&job.options)
+                .and_then(|cfg| cfg.with(&cfg.flags))
+                .with_context(|| format!("job {id} has settings that are not allowed here"))?;
             let _ = fs::remove_dir_all(dir.join(format!("work-{}", job.attempt)));
-            return job.launch(cfg, &dir);
+            return job.launch(&cfg, &dir);
         }
         "apply" | "revert" => {
             let _writer = lock(&root)?;

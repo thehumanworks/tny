@@ -284,7 +284,7 @@ pub async fn cli(cfg: Config, args: &crate::config::Args) -> Result<()> {
     let mut media = args
         .attach
         .iter()
-        .map(|p| media::read(p))
+        .map(|p| media::read(cfg.wire, p, None))
         .collect::<Result<Vec<_>>>()?;
     let (tx, mut rx) = mpsc::unbounded_channel();
     let stop = start(cfg.clone(), args.pcm, move |e| {

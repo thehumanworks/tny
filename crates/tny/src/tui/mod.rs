@@ -263,7 +263,7 @@ pub async fn start(cfg: Config, args: &Args) -> Result<()> {
     app.intro();
     app.reset_index();
     for path in &args.attach {
-        app.attach(0, crate::media::read(path)?)?;
+        app.attach(0, crate::media::read(app.cfg().wire, path, None)?)?;
     }
     app.resume_record();
     app.publish(0, State::Idle, "Ready");

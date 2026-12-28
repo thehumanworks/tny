@@ -4,9 +4,10 @@ pub mod install;
 use crate::{
     Args, Config,
     agent::{self, Notice, Notify, Prompt},
-    control, delegate,
+    config::Options,
+    control, delegate, media, provider,
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use axum::{
     Router,
     extract::Request,
@@ -15,12 +16,14 @@ use axum::{
     response::Response,
 };
 use rmcp::{
-    RoleServer, ServiceExt,
+    RoleServer, ServerHandler, ServiceExt,
     handler::server::wrapper::{Json, Parameters},
-    model::{CallToolResult, ProgressNotificationParam},
+    model::{
+        CallToolResult, Implementation, ProgressNotificationParam, ServerCapabilities, ServerConfig,
+    },
     schemars,
     service::RequestContext,
-    tool, tool_router,
+    tool, tool_handler, tool_router,
     transport::{
         stdio_pipes,
         streamable_http_server::{
@@ -29,12 +32,18 @@ use rmcp::{
     },
 };
 use serde::{
-    Deserialize, Deserializer, Serialize, Serializer, de::IntoDeserializer, ser::Error as _,
+    Deserialize, Deserializer, Serialize, Serializer,
+    de::{self, IntoDeserializer},
+    ser::Error as _,
 };
 use serde_json::json;
 use std::{io::ErrorKind, sync::Arc, time::Duration};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
-use tny_kernel::{controller, journal, store};
+use tny_kernel::{
+    controller,
+    journal::{self, Media},
+    store,
+};
 use tokio::{net::TcpListener, sync::mpsc};
 
 #[derive(Clone)]
@@ -59,6 +68,34 @@ struct Ask {
     /// In ephemeral mode, session_id is null in the result and you cannot resume a session.
     /// tny_list finds earlier session IDs.
     session_id: Option<String>,
+    /// Model ID of the server's provider.
+    model: Option<String>,
+    /// Reasoning effort such as low or high, or default for the provider's own. Tiny or the provider refuses one that the model lacks.
+    effort: Option<String>,
+    /// Limit on model requests in the turn, at most the server's. 0 means unlimited, if the server is.
+    #[serde(default, deserialize_with = "count")]
+    #[schemars(transform = plain)]
+    max_steps: Option<usize>,
+    /// Context budget in tokens, at most the server's if its operator set one.
+    #[serde(default, deserialize_with = "count")]
+    #[schemars(transform = plain)]
+    context_window: Option<usize>,
+    /// ask denies every command, because nobody can confirm over MCP. auto needs a server in auto mode.
+    #[schemars(extend("enum" = ["ask", "auto", null]))]
+    permission_mode: Option<String>,
+    /// true saves nothing, so it excludes session_id and background. false changes nothing.
+    ephemeral: Option<bool>,
+    /// Paths of image, audio or video files in the workspace, up to 72 MiB in total. Needs a foreground call and a local server in auto mode. A resumed session still has its earlier files.
+    attach: Option<Vec<String>>,
+}
+
+/// The derived error names neither the options nor their range.
+fn count<'de, D: Deserializer<'de>>(value: D) -> Result<Option<usize>, D::Error> {
+    Option::deserialize(value).map_err(|_| {
+        de::Error::custom(
+            "max_steps and context_window must be whole numbers from 1 up to the server's limit",
+        )
+    })
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -196,11 +233,12 @@ fn list(cfg: &Config, offset: usize) -> Result<Page> {
     })
 }
 
-#[tool_router(server_handler)]
+#[tool_router]
 impl Server {
     /// Ask Tiny to work in the server workspace. Can execute commands and edit files.
-    /// Foreground turns return output and session_id. In ephemeral mode, session_id is null and you cannot resume a session.
+    /// Foreground turns return output, session_id, model, effort and usage. In ephemeral mode, session_id is null and you cannot resume a session.
     /// Background jobs return a job ID and require a saved local workspace in auto permission mode.
+    /// Options left out use the server's settings. They apply to this call or job only, so pass them again on resume.
     #[tool]
     async fn tny_ask(
         &self,
@@ -230,6 +268,37 @@ impl Server {
         tokio::task::block_in_place(|| list(&self.cfg, offset).map(Json))
             .map_err(|e| format!("{e:#}"))
     }
+}
+
+#[tool_handler]
+impl ServerHandler for Server {
+    // Written out to tell callers whose models they can choose from.
+    fn get_info(&self) -> ServerConfig {
+        let Config {
+            provider, model, ..
+        } = &*self.cfg;
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::new("tny", env!("CARGO_PKG_VERSION")))
+            .with_instructions(format!(
+                "tny_ask uses the {provider} provider and, unless a call sets another, \
+                 the model {model}."
+            ))
+    }
+}
+
+/// The files of a call, which must be where a command of its turn could read them.
+fn attachments(cfg: &Config, paths: &[String]) -> Result<Vec<Media>> {
+    let mut list = Vec::new();
+    let mut size = 0;
+    for path in paths {
+        let item = media::read(cfg.wire, &cfg.cwd.join(path), Some(&cfg.cwd))
+            .with_context(|| format!("attach {path:?}"))?;
+        size += item.data.len();
+        // In Base64, and the same as in the TUI.
+        ensure!(size <= 96 << 20, "attach at most 72 MiB of files in total");
+        list.push(item);
+    }
+    Ok(list)
 }
 
 fn job_result(output: delegate::Output) -> Result<CallToolResult> {
@@ -281,7 +350,50 @@ impl Server {
                 "use an explicit session_id without background or agent"
             );
         }
-        let mut cfg = (*self.cfg).clone();
+        let options = Options {
+            model: ask.model,
+            effort: ask.effort,
+            max_steps: ask.max_steps,
+            context_window: ask.context_window,
+        };
+        let mut cfg = self.cfg.with(&options)?;
+        let word =
+            |s: &str| !s.is_empty() && !s.contains(|c: char| c.is_whitespace() || c.is_control());
+        if let Some(model) = &options.model {
+            ensure!(word(model), "model must be one nonblank ID without spaces");
+        }
+        // Only what a call changes is judged, never the server's own settings.
+        if (&cfg.model, &cfg.effort) != (&self.cfg.model, &self.cfg.effort)
+            && let Some(effort) = &cfg.effort
+        {
+            let offered = provider::efforts(&cfg, &[]);
+            // Elsewhere the provider decides, as for `tny ask`.
+            let known = matches!(&*cfg.provider, "openai" | "anthropic" | "openrouter")
+                && !offered.contains(&"none");
+            ensure!(
+                offered.contains(&effort.as_str()) || !known && word(effort),
+                "effort {effort:?} is not offered for model {}. Choose one of {}",
+                cfg.model,
+                offered.join(", ")
+            );
+        }
+        match ask.permission_mode.as_deref() {
+            Some("ask") => cfg.confirm = true,
+            Some(_) if cfg.confirm => {
+                bail!("permission_mode must be ask, as the server runs with --permission-mode ask")
+            }
+            None | Some("auto") => {}
+            _ => bail!("permission_mode must be ask or auto"),
+        }
+        cfg.ephemeral |= ask.ephemeral == Some(true);
+        let paths = ask.attach.unwrap_or_default();
+        // The server's mode, so that no answer tells which files exist.
+        ensure!(
+            paths.is_empty() || !(ask.background || self.cfg.confirm || cfg.remote.is_some()),
+            "attach needs a local server in auto permission mode and a call without background"
+        );
+        // Up to 72 MiB, so other calls move to another thread.
+        let attached = tokio::task::block_in_place(|| attachments(&cfg, &paths))?;
         if let Some(name) = ask.agent {
             // Only the operator can select a controller file via --agent.
             store::name(&name)?;
@@ -314,11 +426,12 @@ impl Server {
         // The turn owns the session and the sender. Its end releases the session and
         // closes the queue, even if the client has stopped reading. It runs as its own
         // task because built-in commands never yield to a forwarder sharing theirs.
+        let (model, effort) = (cfg.model.clone(), cfg.effort.clone());
         let turn = tokio::spawn(async move {
             Box::pin(agent::turn(
                 &cfg,
                 &mut session,
-                Prompt::new(&cfg, ask.prompt, vec![]),
+                Prompt::new(&cfg, ask.prompt, attached),
                 &agent::Inputs::default(),
                 &notify,
                 context.ct.cancelled(),
@@ -339,7 +452,10 @@ impl Server {
         };
         let (report, ()) = tokio::join!(turn, forward);
         let report = report?;
-        let mut result = json!({"session_id":report.session_id, "output":report.output});
+        let mut result = json!({
+            "session_id":report.session_id, "output":report.output,
+            "model":model, "effort":effort, "usage":report.usage
+        });
         if let Some(error) = report.error {
             result["error"] = json!(error);
             return Ok(CallToolResult::structured_error(result));
