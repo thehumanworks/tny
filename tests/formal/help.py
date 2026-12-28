@@ -22,6 +22,8 @@ def cases(paths):
         yield ["--cwd", "jobs", *path, "-h"]
     yield ["--help", "login"]
     yield ["ask", "jobs", "show", "--help"]
+    yield ["ask", "--background", "--witness", "jobs", "--witness", "false", "--help"]
+    yield ["delegate", "worker", "--background", "--witness", "ask", "-h"]
     yield ["goals", "--model", "show", "every", "60", "work", "--help"]
     yield ["jobs", "--provider", "openai", "apply", "ID", "--help"]
     yield ["agent", "--project", "define", "reviewer", "--help"]

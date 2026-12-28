@@ -110,6 +110,23 @@ Background jobs require Git, a local workspace, saved state and auto permissions
 
 Use `tny jobs retry ID` after a failed or interrupted attempt. Tiny reuses the submitted task and controller with a fresh copy of the workspace. Workers run with your account’s permissions. Check for external effects first. Reverting only covers the job’s applied project files.
 
+### Repair with independent checks
+
+Use `tny ask --background` for a new task or `tny delegate NAME --background` for a specialist. Add a `--witness` for the bug and another for behavior you want to preserve. For example, in a Python project with a duration parser:
+
+```sh
+tny ask --background \
+  --witness 'python3 -c "from duration import seconds; assert seconds(\"2m\") == 120"' \
+  --witness 'python3 -c "from duration import seconds; assert seconds(\"3s\") == 3"' \
+  'Fix minute parsing while keeping seconds working.'
+```
+
+Tiny runs each command twice in separate clean copies of the same Git tree. Exit 0 means pass and 1 means fail. At least one check must fail on the original tree. Inconsistent results, other exit codes and timeouts stop the attempt. Choose up to four short, repeatable checks that work without ignored files. Each run has 120 seconds. Use trusted commands with no external effects. Copies share your account, home and network. Tiny fixes the command strings at submission, but project scripts they call can change. Keep important assertions inline or outside the project. Failure output can reach the model.
+
+Each of up to three proposals starts from the best tree so far and shares the job's step budget. A proposal must preserve every pass and add a new one to advance. If it gains a pass but loses another, Tiny can try one extra combination per attempt. It restores paths changed by the earlier fix and tests the resulting tree from scratch. Only one tree passing everything twice can produce a reviewable patch.
+
+`tny jobs show ID` reports the command list and `evidence`. Each row includes the tree, parent, exit pairs in command order, failure excerpts and decision. A combined row also identifies the rejected proposal in `recombined_from`. A retry starts with fresh evidence and exposes the last attempt separately in `previous_attempt`. Review `tny jobs diff ID` before `tny jobs apply ID`. The checks cover the measured snapshot. Recheck if other files have changed since submission.
+
 ### Call Tiny from another agent
 
 Register `tny mcp` as a stdio server in your MCP client. Choose the workspace and provider when starting the server. Clients can run commands with your permissions. For example, in a client that reads `mcpServers`:
@@ -126,6 +143,7 @@ Register `tny mcp` as a stdio server in your MCP client. Choose the workspace an
 | --- | --- | --- |
 | `tny_ask` | `{"prompt":"Review the staged changes"}` | Wait for `output` and a `session_id`. Pass that ID as `session_id` to continue. |
 | `tny_ask` | `{"prompt":"Add a regression test","background":true}` | Get an `id` immediately. The job runs in a private snapshot and survives client and server exit. |
+| `tny_ask` | `{"prompt":"Repair parsing","background":true,"witnesses":["python3 test_minutes.py","python3 test_seconds.py"]}` | Run a [repair with independent checks](#repair-with-independent-checks). Read `evidence` with `tny_job`. |
 | `tny_job` | `{"id":"JOB_ID"}` | Check `state`, `result` and `changes` from the same workspace. Use `tny jobs diff ID` and `tny jobs apply ID` to review and apply edits. |
 
 New turns and jobs use Tiny's default controller or the server's `--agent`. Pass an `agent` name to choose a saved specialist. The [background job requirements](#delegate-a-task) apply. With `--permission-mode ask`, Tiny denies commands that need confirmation. Use `--ephemeral` for foreground calls without saved sessions.

@@ -29,7 +29,7 @@ use rmcp::{
 use serde::Deserialize;
 use serde_json::json;
 use std::sync::Arc;
-use tny_kernel::{controller, store};
+use tny_kernel::store;
 use tokio::net::TcpListener;
 
 #[derive(Clone)]
@@ -46,6 +46,11 @@ struct Ask {
     /// Requires a saved local workspace in auto permission mode.
     #[serde(default)]
     background: bool,
+    /// With background=true, pin up to four repeatable local shell checks. Each runs twice
+    /// in fresh copies before and after repairs. Exit 0 passes, 1 fails. At least one must
+    /// fail initially. Only a single tree passing all checks can publish changes.
+    #[serde(default)]
+    witnesses: Vec<String>,
     /// Saved agent name for a new turn or job, not a file path.
     agent: Option<String>,
     /// Resume a foreground turn with an explicit saved session ID, not "last" or a job ID.
@@ -75,7 +80,7 @@ impl Server {
         self.ask(ask, context).await.map_err(|e| format!("{e:#}"))
     }
 
-    /// Check a background job's state, result and whether it produced changes. Review changes with tny jobs diff ID before applying them.
+    /// Check a background job's state, result, witness evidence and whether it produced changes. Review changes with tny jobs diff ID before applying them.
     #[tool]
     fn tny_job(&self, Parameters(job): Parameters<Job>) -> Result<CallToolResult, String> {
         delegate::jobs(&self.cfg, &["show", &job.id])
@@ -112,11 +117,17 @@ impl Server {
             cfg.agent = Some(name);
         }
         if ask.background {
-            let source =
-                control::initial(&cfg, None)?.unwrap_or_else(|| controller::DEFAULT.to_owned());
-            let name = cfg.agent.as_deref().unwrap_or("default");
-            return job_result(delegate::submit(&cfg, name, source, ask.prompt)?);
+            return job_result(delegate::background(
+                &cfg,
+                control::initial(&cfg, None)?,
+                ask.prompt,
+                ask.witnesses,
+            )?);
         }
+        ensure!(
+            ask.witnesses.is_empty(),
+            "witnesses require background=true"
+        );
 
         let mut session = control::open(&cfg, ask.session_id.as_deref())?;
         // MCP owns stdin and stdout. A caller cannot approve its own commands.

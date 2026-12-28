@@ -53,9 +53,9 @@ fn root() -> ClapCommand {
         .disable_help_subcommand(true)
         .after_help("In Tiny   @ files   $ skills   / commands   ctrl-t agents   ctrl-r voice   ctrl-f fullscreen")
         .subcommands([
-            page("ask", "Run one turn with a prompt from arguments or stdin", &[PROVIDER, WORKSPACE, TURN, SESSION, &["json", "ui"]])
+            page("ask", "Run one turn with a prompt from arguments or stdin", &[PROVIDER, WORKSPACE, TURN, SESSION, &["json", "ui", "background", "witnesses"]])
                 .arg(arg!([PROMPT] ... "Prompt text, read from stdin when omitted"))
-                .after_help("For native UI events, use tny ask --ui [--resume ID] < PROMPT_FILE"),
+                .after_help("For native UI events, use tny ask --ui [--resume ID] < PROMPT_FILE\nFor repairs, use --background --witness 'CHECK' and inspect tny jobs show ID. At least one check must fail on the original tree. Each runs twice in fresh copies."),
             page("mcp", "Serve Tiny to MCP clients over stdio or HTTP", &[PROVIDER, WORKSPACE, TURN, &["http", "host", "port", "agent", "ephemeral"]])
                 .after_help("tny mcp --http listens at http://127.0.0.1:8080/mcp by default. Set TNY_MCP_TOKEN to require bearer authentication."),
             page("voice", "Start a voice conversation", &[PROVIDER, WORKSPACE, TURN, SESSION, &["pcm", "voice_model"]]),
@@ -70,7 +70,7 @@ fn root() -> ClapCommand {
                 .arg(arg!(<ID> "Session ID")),
             agents("agent"),
             agents("harness").hide(true),
-            page("delegate", "Give a task to a saved agent", &[PROVIDER, WORKSPACE, TURN, &["background", "json", "ephemeral"]])
+            page("delegate", "Give a task to a saved agent", &[PROVIDER, WORKSPACE, TURN, &["background", "witnesses", "json", "ephemeral"]])
                 .arg(arg!(<NAME> "Agent name"))
                 .arg(arg!(<TEXT> ... "Task to perform")),
             jobs(),
