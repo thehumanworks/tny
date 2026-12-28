@@ -183,7 +183,7 @@ MUTANTS_JOBS ?= 4
 mutants:
 	@set -eu; dir=$$(mktemp -d /tmp/tny-mutants.XXXXXX); \
 		$(if $(SINCE),cp -p "$$(git rev-parse --git-path index)" "$$dir/index"; GIT_INDEX_FILE="$$dir/index" git add -N .; \
-			GIT_INDEX_FILE="$$dir/index" git diff --merge-base $(SINCE) --default-prefix --no-color --no-ext-diff --no-textconv >"$$dir/diff";) \
+			GIT_INDEX_FILE="$$dir/index" git -c core.quotePath=false diff --merge-base $(SINCE) --default-prefix --no-color --no-ext-diff --no-textconv >"$$dir/diff";) \
 		export CARGO_HOME="$${CARGO_HOME:-$$HOME/.cargo}" HOME="$$dir" TMPDIR="$$dir" CARGO_INCREMENTAL=1; \
 		unset CARGO_TARGET_DIR; \
 		cargo mutants --workspace --jobs $(MUTANTS_JOBS) $(if $(SINCE),--in-diff "$$dir/diff")

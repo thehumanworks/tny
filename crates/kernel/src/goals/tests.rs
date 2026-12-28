@@ -312,7 +312,7 @@ fn single_drain_excludes_later_goals_and_new_cycles() {
 #[test]
 fn an_idle_supervisor_wakes_when_a_goal_falls_due() {
     let mut idle = false;
-    while !idle {
+    for _ in 0..5 {
         fixture(|ledger| {
             let mut owner = ledger.supervise().unwrap();
             ledger.request(add("a")).unwrap();
@@ -333,7 +333,11 @@ fn an_idle_supervisor_wakes_when_a_goal_falls_due() {
             std::thread::sleep(std::time::Duration::from_secs(3));
             assert!(owner.claim().unwrap().is_some());
         });
+        if idle {
+            return;
+        }
     }
+    panic!("saving stalled past the due time in all five setups");
 }
 
 #[test]
