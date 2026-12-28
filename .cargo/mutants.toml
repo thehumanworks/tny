@@ -6,11 +6,12 @@ examine_globs = [
     "crates/tny/src/{delegate,goals}/*.rs",
     "crates/tny/src/tui/goals.rs",
 ]
-# The end-to-end tests live in tny and also cover the kernel.
-test_package = ["tny", "tny-kernel"]
 # Includes the Python tests, see crates/tny/tests/python.rs.
 additional_cargo_test_args = ["--", "--include-ignored"]
-additional_cargo_args = ["--locked"]
+# The end-to-end tests live in tny and also cover the kernel. `test_workspace`
+# would not include them in the unmutated run when only kernel code changed,
+# leaving them unchecked and the time limit far too short.
+additional_cargo_args = ["--locked", "--workspace"]
 # A broken version that hangs costs this many times the unmutated run.
 timeout_multiplier = 3
 
