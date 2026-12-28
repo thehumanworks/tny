@@ -749,7 +749,7 @@ def test_card_order():
         reply.data.put(None)
         t.expect("result-039")
         text = history(t)
-        markers = ["Before choice", "● Select", "Following text continues.", "> Yes"]
+        markers = ["Before choice", "● Select", "Following text continues.", "▞▚ Yes"]
         assert all(text.count(s) == 1 for s in markers), text
         offsets = [text.index(s) for s in markers]
         assert offsets == sorted(offsets), text
