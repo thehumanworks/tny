@@ -5,7 +5,7 @@ use crate::{
     config::Options,
     control, delegate, media, provider,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use axum::{
     Router,
     extract::Request,
@@ -29,7 +29,10 @@ use rmcp::{
         },
     },
 };
-use serde::{Deserialize, Deserializer, Serialize, de::IntoDeserializer};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{self, IntoDeserializer},
+};
 use serde_json::json;
 use std::sync::Arc;
 use tny_kernel::{controller, journal::Media, store};
@@ -56,30 +59,32 @@ struct Ask {
     /// Omit agent. Leave background unset or false. Omit session_id to start fresh.
     /// In ephemeral mode, session_id is null in the result and you cannot resume a session.
     session_id: Option<String>,
-    #[serde(flatten)]
-    options: Options,
-    /// ask denies every command, because nobody can confirm over MCP. auto needs a server in auto mode. Applies to this call or job only. Pass it again on resume.
-    #[serde(default, deserialize_with = "mode")]
-    permission_mode: Option<Mode>,
-    /// true does not save this call, so it cannot take session_id or background. false keeps the server's --ephemeral. Applies to this call only.
+    /// Model ID of the server's provider.
+    model: Option<String>,
+    /// Reasoning effort such as low or high, or default for the provider's own. A refusal lists the model's levels.
+    effort: Option<String>,
+    /// Limit on model requests in the turn, at most the server's. 0 means unlimited, if the server is.
+    #[serde(default, deserialize_with = "count")]
+    max_steps: Option<usize>,
+    /// Context budget in tokens, at most the server's if its operator set one.
+    #[serde(default, deserialize_with = "count")]
+    context_window: Option<usize>,
+    /// ask denies every command, because nobody can confirm over MCP. auto needs a server in auto mode.
+    #[schemars(extend("enum" = ["ask", "auto", null]))]
+    permission_mode: Option<String>,
+    /// true saves nothing, so it excludes session_id and background. false changes nothing.
     ephemeral: Option<bool>,
-    /// Image, audio or video files in the workspace, for a foreground call to a local server in auto mode. Applies to this call only. A resumed session keeps them, so pass only new files.
+    /// Paths of image, audio or video files in the workspace, up to 72 MiB in total. Needs a foreground call and a local server in auto mode. A resumed session still has its earlier files.
     attach: Option<Vec<String>>,
 }
 
-#[derive(Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "lowercase")]
-#[schemars(inline)]
-enum Mode {
-    Ask,
-    Auto,
-}
-
-/// Like `action`, for a value that can also be null.
-fn mode<'de, D: Deserializer<'de>>(value: D) -> Result<Option<Mode>, D::Error> {
-    Option::<String>::deserialize(value)?
-        .map(|word| Mode::deserialize(word.into_deserializer()))
-        .transpose()
+/// The derived error names neither the options nor their range.
+fn count<'de, D: Deserializer<'de>>(value: D) -> Result<Option<usize>, D::Error> {
+    Option::deserialize(value).map_err(|_| {
+        de::Error::custom(
+            "max_steps and context_window must be whole numbers from 1 up to the server's limit",
+        )
+    })
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -127,6 +132,7 @@ impl Server {
     /// Ask Tiny to work in the server workspace. Can execute commands and edit files.
     /// Foreground turns return output, session_id, model, effort and usage. In ephemeral mode, session_id is null and you cannot resume a session.
     /// Background jobs return a job ID and require a saved local workspace in auto permission mode.
+    /// Options left out use the server's settings. They apply to this call or job only, so pass them again on resume.
     #[tool]
     async fn tny_ask(
         &self,
@@ -162,21 +168,13 @@ impl ServerHandler for Server {
 /// The files of a call, which must be where a command of its turn could read them.
 fn attachments(cfg: &Config, paths: &[String]) -> Result<Vec<Media>> {
     let mut list = Vec::new();
+    let mut size = 0;
     for path in paths {
-        let named = cfg.cwd.join(path);
-        let real = named
-            .canonicalize()
+        let item = media::read(cfg.wire, &cfg.cwd.join(path), Some(&cfg.cwd))
             .with_context(|| format!("attach {path:?}"))?;
-        ensure!(
-            real.starts_with(&cfg.cwd),
-            "attach {path:?} is outside the workspace {}",
-            cfg.cwd.display()
-        );
-        // Opening a named pipe would wait for a writer.
-        ensure!(real.is_file(), "attach {path:?}: expected a regular file");
-        // The given name decides the media type, as on the command line.
-        let item = media::read(&named)?;
-        provider::carries(cfg.wire, &item)?;
+        size += item.data.len();
+        // In Base64, and the same as in the TUI.
+        ensure!(size <= 96 << 20, "attach at most 72 MiB of files in total");
         list.push(item);
     }
     Ok(list)
@@ -210,8 +208,7 @@ impl Server {
         let cfg = self.cfg.clone();
         // Job actions read, write and sync files. Keep them off the async workers.
         tokio::task::spawn_blocking(move || {
-            let flags = Options::default();
-            let output = delegate::jobs(&cfg, &[action.word(), &id], &flags)?;
+            let output = delegate::jobs(&cfg, &[action.word(), &id])?;
             if matches!(action, Action::Diff) {
                 let result = json!({"id":id, "patch":output.text});
                 return Ok(CallToolResult::structured(result));
@@ -232,16 +229,21 @@ impl Server {
                 "use an explicit session_id without background or agent"
             );
         }
-        let mut cfg = self.cfg.with(&ask.options)?;
-        let Options { model, effort, .. } = &ask.options;
-        if let Some(model) = model {
+        let options = Options {
+            model: ask.model,
+            effort: ask.effort,
+            max_steps: ask.max_steps,
+            context_window: ask.context_window,
+        };
+        let mut cfg = self.cfg.with(&options)?;
+        if let Some(model) = &options.model {
             ensure!(
                 !model.is_empty() && !model.contains(|c: char| c.is_whitespace() || c.is_control()),
                 "model must be one nonblank ID without spaces"
             );
         }
         // Only what a call changes is judged, never the server's own settings.
-        if (model.is_some() || effort.is_some())
+        if (options.model.is_some() || options.effort.is_some())
             && let Some(effort) = &cfg.effort
         {
             let offered = provider::efforts(&cfg, &[]);
@@ -252,26 +254,23 @@ impl Server {
                 offered.join(", ")
             );
         }
-        match ask.permission_mode {
-            Some(Mode::Ask) => cfg.confirm = true,
-            Some(Mode::Auto) => ensure!(
-                !cfg.confirm,
-                "permission_mode must be ask, as the server runs with --permission-mode ask"
-            ),
-            None => {}
+        match ask.permission_mode.as_deref() {
+            Some("ask") => cfg.confirm = true,
+            Some(_) if cfg.confirm => {
+                bail!("permission_mode must be ask, as the server runs with --permission-mode ask")
+            }
+            None | Some("auto") => {}
+            _ => bail!("permission_mode must be ask or auto"),
         }
         cfg.ephemeral |= ask.ephemeral == Some(true);
         let paths = ask.attach.unwrap_or_default();
-        let mut attached = vec![];
-        if !paths.is_empty() {
-            ensure!(!ask.background, "background jobs cannot attach files");
-            // The server's mode, so that no answer tells which files exist.
-            ensure!(
-                !self.cfg.confirm && cfg.remote.is_none(),
-                "attach needs a local workspace and a server in auto permission mode"
-            );
-            attached = attachments(&cfg, &paths)?;
-        }
+        // The server's mode, so that no answer tells which files exist.
+        ensure!(
+            paths.is_empty() || !(ask.background || self.cfg.confirm || cfg.remote.is_some()),
+            "attach needs a local server in auto permission mode and a call without background"
+        );
+        // Up to 72 MiB, so other calls move to another thread.
+        let attached = tokio::task::block_in_place(|| attachments(&cfg, &paths))?;
         if let Some(name) = ask.agent {
             // Only the operator can select a controller file via --agent.
             store::name(&name)?;
@@ -342,13 +341,12 @@ impl Server {
     }
 }
 
-pub async fn serve(mut cfg: Config, args: &Args) -> Result<()> {
+pub async fn serve(cfg: Config, args: &Args) -> Result<()> {
     ensure!(args.words == ["mcp"], "use tny mcp [--http]");
     ensure!(
         args.resume.is_none() && args.harness.is_none() && args.attach.is_empty(),
         "use tny mcp --help for supported options"
     );
-    cfg.limit_calls();
     let server = Server {
         cfg: Arc::new(cfg),
         http: args.http,

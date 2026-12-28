@@ -1,4 +1,4 @@
-mod encode;
+pub mod encode;
 mod stream;
 
 use crate::{
@@ -300,7 +300,13 @@ impl Request<'_> {
             start.elapsed(),
             result.as_ref().map_or(&V::Null, |r| &r.usage),
         );
-        let mut reply = result?;
+        // A provider can quote the key in its refusal.
+        let mut reply = result.map_err(|e| match format!("{e:#}") {
+            text if !token.is_empty() && text.contains(&token) => {
+                anyhow::anyhow!(text.replace(&token, "[key]"))
+            }
+            _ => e,
+        })?;
         if self.uploads.hosted() {
             #[derive(serde::Deserialize)]
             struct Video {
@@ -352,11 +358,6 @@ pub fn efforts<'a>(cfg: &Config, models: &'a [Model]) -> Vec<&'a str> {
         values.extend(["none", "minimal", "low", "medium", "high", "xhigh", "max"]);
     }
     values
-}
-
-/// Whether a request on this wire can carry the attachment.
-pub fn carries(wire: Wire, media: &Media) -> Result<()> {
-    encode::part(wire, media, None).map(drop)
 }
 
 #[derive(Clone, Debug)]

@@ -111,7 +111,7 @@ Background jobs require Git, a local workspace, saved state and auto permissions
 
 `tny delegate NAME --background TASK` and `tny jobs retry ID` print one JSON status to stdout and exit 1 if the worker cannot start. Exit 0 means the worker launched, not that the task succeeded. Neither command waits for completion. `tny jobs show ID` exits 0 when it reads the job, even if the job failed.
 
-Use `tny jobs retry ID` after a failed or interrupted attempt. Tiny reuses the submitted task and controller with a fresh copy of the workspace. It also keeps the model, effort, step limit and context window that the job was started with, unless the retry command sets them. Workers run with your account’s permissions. Check for external effects first. Reverting only covers the job’s applied project files.
+Use `tny jobs retry ID` after a failed or interrupted attempt. Tiny reuses the submitted task and controller with a fresh copy of the workspace. It also keeps the model, effort, step limit and context window that the job started with, unless the retry command sets them. A job does not keep its provider, so pass those flags again. Workers run with your account’s permissions. Check for external effects first. Reverting only covers the job’s applied project files.
 
 `tny jobs remove ID` deletes a finished or failed job. Tiny refuses while the job is queued or running, or while its changes are partly applied or reverted. It also keeps every applied job while another job in that workspace is partway. Removing an applied job leaves its changes in your project, and Tiny can no longer revert them.
 
@@ -137,19 +137,19 @@ Register `tny mcp` as a stdio server in your MCP client. Choose the workspace an
 
 A foreground `tny_ask` can take many steps. Over stdio, a client that sends a `progressToken` gets a progress notification naming each command as it starts, including those of a foreground `tny delegate`. A client that falls thousands of commands behind misses some. HTTP replies stay plain JSON, so a `progressToken` has no effect there.
 
-A `tny_ask` call can also set these options. Each means what the flag of that name means for `tny ask`. The server's flags are the defaults, and its instructions name its provider and default model.
+A `tny_ask` call can also set these options, which mean the same as the flags of `tny ask`. The server's flags are the defaults, and its instructions name the provider and default model.
 
 | Option | What a call may choose |
 | --- | --- |
-| `model` | One model ID of the server's provider. Tiny has no complete list, so the provider refuses an unknown ID. |
-| `effort` | A level that `/effort` offers for the model without a model listing. `default` clears the server's effort. |
+| `model` | A model ID of the server's provider, which refuses one that it does not know. |
+| `effort` | A level that Tiny offers for the model, or `default` for the provider's own. |
 | `max_steps` | At most the server's `--max-steps`. `0` means unlimited, if the server is. |
-| `context_window` | At most the window that you set by flag, environment or settings file. The built-in 258,000 is not a limit. |
-| `permission_mode` | `ask`, or `auto` on an auto server. Over MCP, `ask` denies every command, because nobody can confirm. |
-| `ephemeral` | `true` does not save this call. `false` leaves the server's `--ephemeral` on. |
-| `attach` | Images, audio or video by path. Only for a foreground call on a local server in auto mode, and only regular files whose real path is inside the workspace. |
+| `context_window` | At most the window that you set by flag, environment or settings file, if any. |
+| `permission_mode` | `ask` denies every command, because nobody can confirm over MCP. `auto` needs a server in auto mode. |
+| `ephemeral` | `true` saves nothing, so the call cannot resume a session. `false` changes nothing. |
+| `attach` | Paths of images, audio or video inside the workspace, up to 72 MiB in total. Needs a foreground call and a local server in auto mode. |
 
-Options apply to one call, so pass them again on resume. A background job keeps its `model`, `effort`, `max_steps` and `context_window` on every retry, and a server with lower limits refuses to retry it. A call cannot change the provider, its URL or wire API, the workspace, the remote host or saved settings. A refused call starts and saves nothing.
+Options apply to one call, so pass them again on resume. A background job keeps its model, effort, step limit and context window on every retry, which a server with lower limits refuses. A call cannot change the provider, its URL or wire API, the workspace or the remote host. A refused call saves, starts and sends nothing.
 
 New turns and jobs use Tiny's default controller or the server's `--agent`. Pass an `agent` name to choose a saved specialist. The [background job requirements](#delegate-a-task) apply. With `--permission-mode ask`, Tiny denies commands that need confirmation and refuses `apply`, `revert` and `retry`. Use `--ephemeral` for foreground calls without saved sessions.
 

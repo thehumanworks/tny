@@ -82,7 +82,7 @@ async fn start(mut args: Args) -> Result<u8> {
             let result = tokio::select! {
                 biased;
                 _ = tokio::signal::ctrl_c() => return Ok(130),
-                result = delegate::command(&cfg, &words, &notify, &cfg.set) => result?,
+                result = delegate::command(&cfg, &words, &notify) => result?,
             };
             println!("{}", safe(&result.text));
             return Ok(u8::from(result.launch_failed));
@@ -211,12 +211,8 @@ async fn start(mut args: Args) -> Result<u8> {
             let media = args
                 .attach
                 .iter()
-                .map(|p| media::read(p))
+                .map(|p| media::read(cfg.wire, p, None))
                 .collect::<Result<Vec<_>>>()?;
-            // Once saved, one that no request can carry breaks every later resume.
-            for item in &media {
-                provider::carries(cfg.wire, item)?;
-            }
             let mut session =
                 control::open_with(&cfg, args.resume.as_deref(), args.harness.as_deref())?;
             let json = args.json;

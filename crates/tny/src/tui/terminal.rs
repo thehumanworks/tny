@@ -10,7 +10,7 @@ use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use std::{
     ffi::OsString,
     os::unix::ffi::OsStrExt,
-    path::{Path, PathBuf},
+    path::PathBuf,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tny_kernel::journal::Media;
@@ -397,7 +397,7 @@ impl App {
             if let Some(path) = path
                 && path.is_absolute()
                 && path.is_file()
-                && let Ok(item) = media::read(Path::new(&path))
+                && let Ok(item) = media::read(self.work[i].cfg.wire, &path, None)
             {
                 return self.attach(i, item);
             }

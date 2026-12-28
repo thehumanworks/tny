@@ -568,13 +568,11 @@ impl App {
                 ensure!(!args.contains(char::is_whitespace), "use one model id");
                 self.current().cfg.model = args.into();
                 self.current().cfg.pins.model = Some(args.into());
-                self.current().cfg.set.model = Some(args.into());
                 if let Some(e) = &self.cfg().effort
                     && !efforts(self.cfg(), &self.models).contains(&e.as_str())
                 {
                     self.current().cfg.effort = None;
                     self.current().cfg.pins.effort = None;
-                    self.current().cfg.set.effort = None;
                 }
                 self.label();
                 self.resume_record();
@@ -586,7 +584,6 @@ impl App {
                 );
                 self.current().cfg.effort = (args != "default").then(|| args.to_string());
                 self.current().cfg.pins.effort = Some(args.to_string());
-                self.current().cfg.set.effort = Some(args.to_string());
                 self.label();
                 self.resume_record();
             }
@@ -706,7 +703,10 @@ impl App {
                 let answer = control::peer(self.cfg(), &self.work[i].id, &cmd[1..], id, text)?;
                 self.screen.print(format!(" {SKY}{}", clean(&answer)));
             }
-            "/attach" => self.attach(i, media::read(Path::new(args.trim_matches(['\'', '"'])))?)?,
+            "/attach" => {
+                let path = Path::new(args.trim_matches(['\'', '"']));
+                self.attach(i, media::read(self.cfg().wire, path, None)?)?;
+            }
             "/view" => self.focus_card()?,
             "/voice" => self.voice()?,
             "/agent" | "/harness" if args == "list" => {

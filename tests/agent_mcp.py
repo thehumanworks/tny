@@ -1,5 +1,6 @@
 """Exercise the agent MCP server against a local Responses fixture."""
 
+import base64
 import fcntl
 import json
 import os
@@ -1154,8 +1155,9 @@ def test_options_only_tighten():
         ((), {"model": "bad\0model"}, ["model"]),
         ((), {"context_window": 0}, ["context"]),
         ((), {"permission_mode": "never"}, ["ask", "auto"]),
-        ((), {"max_steps": -1}, []),
-        ((), {"max_steps": "2"}, []),
+        ((), {"max_steps": -1}, ["max_steps", "whole numbers from 1"]),
+        ((), {"max_steps": "2"}, ["max_steps", "whole numbers from 1"]),
+        ((), {"context_window": 1.5}, ["context_window", "whole numbers from 1"]),
     ]
     with workspace() as (provider, project, env):
         first = json.loads(cli(project, env, "ask", "--json", "do 0").stdout)
@@ -1239,6 +1241,7 @@ def test_key_stays():
                 for how in ({}, {"background": True}):
                     result = patient(client, prompt="do 1", **call, **how)
                     refused(result, "unknown field")
+                    refused(result, "`permission_mode`")
                     assert saved_state(env) == before and not provider.take(), call
 
             settings.write_text(json.dumps({"openai": {"base_url": url}}))
@@ -1255,6 +1258,25 @@ def test_key_stays():
                 models = [body["model"] for *_, body in provider.take()]
                 assert models.count(model) == 4 and len(models) == 6, models
         assert not stolen, stolen
+
+
+def test_key_is_not_quoted():
+    """A provider that repeats the key in its refusal does not reveal it to a caller."""
+
+    def reject(h):
+        h.body()
+        error = {"type": "authentication_error", "message": "bad key test-claude"}
+        data = json.dumps({"type": "error", "error": error}).encode()
+        h.send_response(401)
+        h.send_header("Content-Type", "application/json")
+        h.send_header("Content-Length", str(len(data)))
+        h.end_headers()
+        h.wfile.write(data)
+
+    chosen = ("--provider", "anthropic")
+    with service(reject) as (root, env), server(root, env, *chosen) as process:
+        text = str(ask(connect(process), prompt="hello"))
+    assert "bad key [key]" in text and "test-claude" not in text, text
 
 
 def test_job_options():
@@ -1309,14 +1331,18 @@ def test_job_options():
             client = connect(process)
             job(client, ident, action="retry")
             assert attempt(ident, 3) == ("failed", first)
-            # What a call left unset still comes from the server at hand.
-            job(client, other, action="retry")
-            _, ((*_, body),) = attempt(other, 2)
-            assert body["model"] == "server-model", body
-            assert body["reasoning"]["effort"] == "low", body
+            # A job without a step limit keeps that too, which is more than this allows.
+            before = saved_state(env)
+            refused(job(client, other, action="retry"), "max_steps")
+            settle(project, env, other)
+            assert saved_state(env) == before and not provider.take()
+        with server(project, env, *defaults[:4]) as process:
+            job(connect(process), other, action="retry")
+            assert attempt(other, 2) == ("failed", plain)
         cli(project, env, "jobs", "retry", ident)
         assert attempt(ident, 4) == ("failed", first)
-        cli(project, env, "jobs", "retry", other)
+        changed = env | {"OPENAI_MODEL": "later", "OPENAI_CONTEXT_WINDOW": "800"}
+        cli(project, changed, "jobs", "retry", other)
         assert attempt(other, 3) == ("failed", plain)
         # A flag on the command line has the last word there.
         cli(project, env, "jobs", "retry", ident, "--model", "mine")
@@ -1353,19 +1379,45 @@ def test_job_options():
 
 
 def test_cli_retry_keeps_flags():
-    """`tny jobs retry` repeats the flags that the job was started with."""
+    """A retry repeats the flags of the command or the server that started the job."""
     with workspace() as (provider, project, env):
-        provider.broken = True
         chosen = ["--model", "next-mini", "--effort", "high", "--max-steps", "1"]
         chosen += ["--context-window", "1000000"]
-        line = ["delegate", "worker", *chosen, "--background", "do 1"]
-        ident = json.loads(cli(project, env, *line).stdout)["id"]
-        assert settle(project, env, ident)["state"] == "failed"
-        first = provider.take()
-        assert first[0][-1]["model"] == "next-mini"
-        cli(project, env, "jobs", "retry", ident)
-        settle(project, env, ident)
-        assert provider.take() == first
+
+        def start(starter):
+            provider.broken = True
+            if starter == "cli":
+                line = ["delegate", "worker", *chosen, "--background", "do 1"]
+                ident = json.loads(cli(project, env, *line).stdout)["id"]
+            else:
+                with server(project, env, *chosen) as process:
+                    call = {"prompt": "do 1", "agent": "worker", "background": True}
+                    result = patient(connect(process), **call)
+                ident = result["structuredContent"]["id"]
+            assert settle(project, env, ident)["state"] == "failed"
+            first = provider.take()
+            assert first[0][-1]["model"] == "next-mini"
+            provider.broken = False
+            return ident, first[0]
+
+        for starter in ("cli", "server"):
+            ident, first = start(starter)
+            cli(project, env, "jobs", "retry", ident)
+            settle(project, env, ident)
+            assert provider.take() == [first], starter
+
+            # The flags of a turn are not those of a retry that its agent runs.
+            ident, first = start(starter)
+            retry = f"tny jobs retry {ident}"
+            COMMANDS.insert(0, retry)
+            try:
+                cli(project, env, "ask", "--model", "turn-model", "do 1")
+            finally:
+                COMMANDS.remove(retry)
+            settle(project, env, ident)
+            requests = provider.take()
+            requests.remove(first)
+            assert [body["model"] for *_, body in requests] == ["turn-model"] * 2
 
 
 def test_attach():
@@ -1421,6 +1473,52 @@ def test_attach():
             assert result["structuredContent"]["output"] == "finished", result
             provider.take()
 
+        # Files are limited together, not only one by one.
+        with (project / "large.wav").open("wb") as large:
+            large.truncate(37 << 20)
+        before = saved_state(env)
+        with server(project, env) as process:
+            call = {"prompt": "do 0", "attach": ["large.wav"] * 2}
+            refused(patient(connect(process), **call), "72 MiB")
+        assert saved_state(env) == before and not provider.take()
+
+        # Whatever a name leads to while it changes, only a file inside is read.
+        secret = PNG + b"secret"
+        outside.write_bytes(secret)
+        inside = project / "folder"
+        inside.mkdir()
+        (inside / "secret.png").write_bytes(PNG)
+        spare, link = project / "spare", project / "swap"
+        spare.symlink_to(outside.parent)
+        link.symlink_to(inside)
+        stop = threading.Event()
+
+        def swap():
+            while not stop.is_set():
+                for target in (outside.parent, inside):
+                    spare.unlink()
+                    spare.symlink_to(target)
+                    spare.replace(link)
+                    spare.symlink_to(target)
+
+        swapping = threading.Thread(target=swap)
+        swapping.start()
+        try:
+            with server(project, env) as process:
+                client = connect(process)
+                read = 0
+                for _ in range(60):
+                    result = patient(client, prompt="do 0", attach=["swap/secret.png"])
+                    if result.get("isError"):
+                        refused(result, "outside the workspace")
+                    else:
+                        read += 1
+                assert 0 < read < 60, read
+        finally:
+            stop.set()
+            swapping.join()
+        assert base64.b64encode(secret).decode() not in str(provider.take())
+
         # A saved message that no request can carry would break its session.
         before = saved_state(env)
         with server(project, env, "--provider", "anthropic") as process:
@@ -1445,6 +1543,7 @@ if __name__ == "__main__":
     test_options_match_cli()
     test_options_only_tighten()
     test_key_stays()
+    test_key_is_not_quoted()
     test_job_options()
     test_cli_retry_keeps_flags()
     test_attach()
