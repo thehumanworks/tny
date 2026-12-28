@@ -125,7 +125,11 @@ Tiny runs each command twice in separate clean copies of the same Git tree. Exit
 
 Each of up to three proposals starts from the best tree so far and shares the job's step budget. A proposal must preserve every pass and add a new one to advance. If it gains a pass but loses another, Tiny can try one extra combination per attempt. It restores paths changed by the earlier fix and tests the resulting tree from scratch. Only one tree passing everything twice can produce a reviewable patch.
 
-`tny jobs show ID` reports the command list and `evidence`. Each row includes the tree, parent, exit pairs in command order, failure excerpts and decision. A combined row also identifies the rejected proposal in `recombined_from`. A retry starts with fresh evidence and exposes the last attempt separately in `previous_attempt`. Review `tny jobs diff ID` before `tny jobs apply ID`. The checks cover the measured snapshot. Recheck if other files have changed since submission.
+Before publishing a passing proposal, Tiny runs each check twice more on the original tree. Every exit pair must match the initial results. This catches cases where a shared cache warmed up or a service recovered during the repair. A changed result stops the attempt.
+
+Run `tny jobs proof ID` to compare the current attempt's trees in the terminal. Each numbered column tracks one check. ✓ means two passes, × means two failures and ? marks inconsistent or invalid exits. A plus sign identifies the proposal used in a combination. The last row shows whether the original results reproduced or drifted.
+
+`tny jobs show ID` reports the command list and `evidence`. Each row includes the tree, parent, exit pairs in command order, failure excerpts and decision. A combined row also identifies the rejected proposal in `recombined_from`. A passing proposal shows `confirm` during the final replay, then `accept` or `stop` with the original tree's measurements under `control`. A retry starts with fresh evidence and exposes the last attempt separately in `previous_attempt`. Review `tny jobs diff ID` before `tny jobs apply ID`. The checks cover the measured snapshot. Recheck if other files have changed since submission.
 
 ### Call Tiny from another agent
 

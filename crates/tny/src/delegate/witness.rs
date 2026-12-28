@@ -17,6 +17,7 @@ enum Verdict {
     Baseline,
     Reject,
     Advance,
+    Confirm,
     Accept,
 }
 
@@ -39,10 +40,14 @@ fn choose(best: Option<&[[i32; 2]]>, row: &[[i32; 2]], fresh: bool) -> Verdict {
         return Verdict::Reject;
     }
     if complete {
-        Verdict::Accept
+        Verdict::Confirm
     } else {
         Verdict::Advance
     }
+}
+
+fn confirms(original: &[[i32; 2]], replay: &[[i32; 2]]) -> bool {
+    original == replay && choose(None, original, true) == Verdict::Baseline
 }
 
 const PROPOSALS: usize = 3;
@@ -69,6 +74,70 @@ pub(super) struct Trial {
     exits: Vec<[i32; 2]>,
     failures: Vec<String>,
     verdict: Verdict,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    control: Option<Observation>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Observation {
+    tree: String,
+    exits: Vec<[i32; 2]>,
+    failures: Vec<String>,
+}
+
+// One column per command, in submission order. Keep this legible in plain
+// terminal receipts too, without depending on colour or cursor positioning.
+pub(super) fn proof(job: &Job) -> Result<String> {
+    ensure!(!job.witnesses.is_empty(), "job has no witnesses");
+    let width = tny_ui::input::size().0 - 1;
+    let status = job.status();
+    let state = status["state"].as_str().context("missing job state")?;
+    let mut rows = vec![
+        format!("▞▚ Repair  ·  {state}  ·  attempt {}", job.attempt),
+        tny_ui::clip(&job.task, width),
+        String::new(),
+    ];
+    let mut heading = "Tree      ".to_owned();
+    for number in 1..=job.witnesses.len() {
+        heading.push_str(&format!("{number}  "));
+    }
+    rows.push(format!("{heading}Decision"));
+    let row = |tree: &str, exits: &[[i32; 2]], label: &str| {
+        let mut line = format!("{tree:.8}  ");
+        for pair in exits {
+            line.push_str(match pair {
+                [0, 0] => "✓  ",
+                [1, 1] => "×  ",
+                _ => "?  ",
+            });
+        }
+        line.push_str(label);
+        line
+    };
+    for trial in &job.evidence {
+        let mut label = format!("{:?}", trial.verdict).to_lowercase();
+        if let Some(source) = &trial.recombined_from {
+            label.push_str(&format!(" + {source:.8}"));
+        }
+        rows.push(row(&trial.tree, &trial.exits, &label));
+        if let Some(control) = &trial.control {
+            let label = if trial.verdict == Verdict::Accept {
+                "reproduced"
+            } else {
+                "drift"
+            };
+            rows.push(row(&control.tree, &control.exits, label));
+        }
+    }
+    rows.push(String::new());
+    for (i, command) in job.witnesses.iter().enumerate() {
+        rows.push(format!("{}  {}", i + 1, tny_ui::clip(command, width - 3)));
+    }
+    if job.state == super::State::Failed {
+        rows.push(String::new());
+        rows.push(tny_ui::clip(&job.result, width));
+    }
+    Ok(rows.join("\n"))
 }
 
 // The shell command is never proposed, rewritten or judged by the worker.
@@ -108,14 +177,12 @@ async fn probe(session: &mut Session, checkout: &Path, command: &str) -> Result<
     Ok(output)
 }
 
-async fn measure(
+async fn observe(
     repo: &Path,
     tree: String,
     commands: &[String],
     session: &mut Session,
-    best: Option<&Trial>,
-    previous: &[Trial],
-) -> Result<Trial> {
+) -> Result<Observation> {
     let mut exits = Vec::new();
     let mut failures = Vec::new();
     for (i, command) in commands.iter().enumerate() {
@@ -137,6 +204,26 @@ async fn measure(
         }
         exits.push(pair);
     }
+    Ok(Observation {
+        tree,
+        exits,
+        failures,
+    })
+}
+
+async fn measure(
+    repo: &Path,
+    tree: String,
+    commands: &[String],
+    session: &mut Session,
+    best: Option<&Trial>,
+    previous: &[Trial],
+) -> Result<Trial> {
+    let Observation {
+        tree,
+        exits,
+        failures,
+    } = observe(repo, tree, commands, session).await?;
     let prior = previous.iter().find(|trial| trial.tree == tree);
     let verdict = if prior.is_some_and(|old| old.exits != exits) {
         Verdict::Stop
@@ -154,6 +241,7 @@ async fn measure(
         exits,
         failures,
         verdict,
+        control: None,
     })
 }
 
@@ -257,17 +345,35 @@ pub(super) async fn repair(
                     .into();
         }
         let current = job.evidence.len() - 1;
-        let trial = &job.evidence[current];
-        match trial.verdict {
-            Verdict::Accept => {
-                let changes = patch::publish_tree(&cfg.cwd, &repo, &base, &trial.tree, dir).await?;
+        match job.evidence[current].verdict {
+            Verdict::Confirm => {
+                // A warm cache or a recovered service can turn two failures into
+                // two passes on an unrelated edit. Replay the original tree last.
+                // The pending verdict is already durable if this is interrupted.
+                let control = observe(&repo, base.clone(), &job.witnesses, &mut session).await?;
+                let reproduced = confirms(&job.evidence[0].exits, &control.exits);
+                let trial = &mut job.evidence[current];
+                trial.control = Some(control);
+                trial.verdict = if reproduced {
+                    Verdict::Accept
+                } else {
+                    Verdict::Stop
+                };
+                job.save(dir)?;
+                ensure!(
+                    reproduced,
+                    "original witness results changed during repair, inspect the baseline control"
+                );
+                let changes =
+                    patch::publish_tree(&cfg.cwd, &repo, &base, &job.evidence[current].tree, dir)
+                        .await?;
                 ensure!(changes, "accepted tree has no changes");
                 return Ok((answer, changes));
             }
             Verdict::Advance => best = current,
             Verdict::Reject => (),
             Verdict::Stop => bail!("unstable or invalid witness result, inspect job evidence"),
-            Verdict::Baseline => unreachable!(),
+            Verdict::Baseline | Verdict::Accept => unreachable!(),
         }
     }
     bail!("no single patch passed every witness in {PROPOSALS} proposals")
@@ -312,7 +418,26 @@ fn witness_transitions() {
         }
     }
     let outcomes = unstable.into_iter().collect::<Vec<_>>().join(",");
-    writeln!(model, "UnstableDecisions == {{{outcomes}}}\n====").unwrap();
+    writeln!(model, "UnstableDecisions == {{{outcomes}}}").unwrap();
+    writeln!(model, "Confirms(original,replay) == CASE").unwrap();
+    let mut sep = "  ";
+    for (old, original) in &sets {
+        for (new, replay) in &sets {
+            let result = if confirms(original, replay) {
+                "TRUE"
+            } else {
+                "FALSE"
+            };
+            writeln!(
+                model,
+                "{sep} original = {old} /\\ replay = {new} -> {result}"
+            )
+            .unwrap();
+            sep = "[]";
+        }
+        assert!(!confirms(original, &[[0, 1]; 3]));
+    }
+    writeln!(model, "[] OTHER -> FALSE\n====").unwrap();
     if let Some(path) = std::env::var_os("TNY_WITNESS_TLA") {
         std::fs::write(path, model).unwrap();
     }

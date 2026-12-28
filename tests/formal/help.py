@@ -11,7 +11,7 @@ GROUPS = {
     "agent": AGENTS,
     "harness": AGENTS,
     "goals": "add every list show cancel resume serve run api memory keep forget eval",
-    "jobs": "list show retry diff apply revert",
+    "jobs": "list show retry proof diff apply revert",
     "rex": "install",
 }
 

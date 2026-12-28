@@ -19,7 +19,8 @@ check() {
         echo "Counterexample for $1 violates $2"
     fi
 }
-check actual "OneTree NoRegression Baseline Complete Stable Bounded CleanStart"
+check actual "OneTree Reproduced NoRegression Baseline Complete Stable Bounded CleanStart"
+check skip Reproduced
 check pool OneTree
 check trade NoRegression
 check trust OneTree

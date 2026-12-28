@@ -134,6 +134,12 @@ fn jobs() -> ClapCommand {
             &[PROVIDER, TURN],
         )
         .arg(arg!(<ID> "Job ID")),
+        page(
+            "proof",
+            "Compare witness results across repair proposals",
+            &[WORKSPACE],
+        )
+        .arg(arg!(<ID> "Job ID")),
         page("diff", "Print the patch produced by a job", &[WORKSPACE]).arg(arg!(<ID> "Job ID")),
         page(
             "apply",

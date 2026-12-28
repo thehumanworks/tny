@@ -322,10 +322,14 @@ pub fn jobs(cfg: &Config, args: &[&str]) -> Result<Output> {
         return Ok(Output::success(serde_json::to_string(&list)?));
     }
     let [action, id] = args else {
-        bail!("use jobs list, show, diff, retry, apply or revert ID")
+        bail!("use jobs list, show, proof, diff, retry, apply or revert ID")
     };
     let dir = root.join(store::name(id)?);
     ensure!(dir.is_dir(), "unknown job");
+    if *action == "proof" {
+        let job = Job::inspect(&dir)?;
+        return Ok(Output::success(witness::proof(&job)?));
+    }
     if *action == "show" {
         let job = Job::inspect(&dir)?;
         let mut status = job.status();
@@ -394,7 +398,7 @@ pub fn jobs(cfg: &Config, args: &[&str]) -> Result<Output> {
             job.save(&dir)?;
         }
         "diff" | "apply" | "revert" => bail!("job has no published changes"),
-        _ => bail!("use jobs list, show, diff, retry, apply or revert ID"),
+        _ => bail!("use jobs list, show, proof, diff, retry, apply or revert ID"),
     }
     Ok(Output::success(job.status().to_string()))
 }

@@ -70,6 +70,8 @@ def test_repairs():
         assert rows[3]["exits"] == [[0, 0], [0, 0], [1, 1]]
         assert rows[4]["parent"] == rows[1]["tree"]
         assert rows[4]["exits"] == [[0, 0]] * 3
+        assert rows[4]["control"]["tree"] == rows[0]["tree"]
+        assert rows[4]["control"]["exits"] == rows[0]["exits"]
         assert (root / "first").read_text() == "broken\n"
         diff = cli(root, env, "jobs", "diff", job["id"]).stdout
         assert all(
@@ -128,6 +130,11 @@ def test_recombination():
             "accept",
         ]
         assert rows[-1]["recombined_from"] == rows[2]["tree"]
+        assert rows[-1]["control"]["exits"] == rows[0]["exits"]
+        proof = cli(root, env, "jobs", "proof", job["id"]).stdout.decode()
+        assert "✓  ×  advance" in proof and "×  ✓  reject" in proof, proof
+        assert f"✓  ✓  accept + {rows[2]['tree'][:8]}" in proof
+        assert f"{rows[0]['tree'][:8]}  ×  ×  reproduced" in proof
         assert rows[-1]["exits"] == [[0, 0]] * 2 and "combined patch" in job["result"]
         cli(root, env, "jobs", "apply", job["id"])
         assert not (root / "obsolete *").exists() and (root / ":new").exists()
@@ -182,6 +189,32 @@ def test_same_tree_drift():
         assert after["verdict"] == "stop"
 
 
+def test_false_repair_from_shared_state():
+    def fixture(h):
+        items = h.body()["input"]
+        if any(i.get("type") == "function_call_output" for i in items):
+            answer(h, "fixed")
+        else:
+            call(h, "touch unrelated")
+
+    with service(fixture) as (root, env):
+        # A shared cache warms up after two reads, even on the broken tree.
+        marker = shlex.quote(str(root / "external-count"))
+        check = f"echo run >> {marker}; test $(wc -l < {marker}) -gt 2"
+        job = ask(root, env, "--background", "--witness", check, "repair")
+        failed = wait(root, env, job["id"])
+        assert failed["state"] == "failed" and not failed["changes"], failed
+        before, after = failed["evidence"]
+        assert before["tree"] != after["tree"]
+        assert before["exits"] == [[1, 1]] and after["exits"] == [[0, 0]]
+        assert after["verdict"] == "stop"
+        assert after["control"]["tree"] == before["tree"]
+        assert after["control"]["exits"] == [[0, 0]]
+        proof = cli(root, env, "jobs", "proof", job["id"]).stdout.decode()
+        assert "✓  stop" in proof and "✓  drift" in proof, proof
+        cli(root, env, "jobs", "apply", job["id"], status=1)
+
+
 def test_mcp_and_retry():
     attempts = []
 
@@ -216,6 +249,7 @@ def test_mcp_and_retry():
         done = wait(root, env, job["id"])
         assert done["state"] == "done" and done["attempt"] == 2, done
         assert len(done["evidence"]) == 2 and done["witnesses"] == [check]
+        assert done["evidence"][-1]["control"]["tree"] == done["evidence"][0]["tree"]
         assert done["previous_attempt"]["evidence"] == failed["evidence"]
         assert done["evidence"][0]["tree"] != failed["evidence"][0]["tree"]
         with server(root, env) as process:
@@ -257,6 +291,7 @@ if __name__ == "__main__":
     test_recombination()
     test_rejections()
     test_same_tree_drift()
+    test_false_repair_from_shared_state()
     test_interrupted_worker(witnessed=True)
     test_mcp_and_retry()
     test_internal_and_budget()
