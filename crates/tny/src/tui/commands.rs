@@ -120,20 +120,16 @@ impl App {
             _ => {}
         }
         let tail = if !self.screen.reading()
-            && matches!(key, Key::PageUp | Key::WheelUp)
-            && let Some(mut tail) = self.stream_frame()
+            && (matches!(key, Key::PageUp | Key::WheelUp)
+                || key == Key::WheelDown && self.current().streaming.card.controls() > 0)
         {
-            let card = &self.work[self.active].streaming.card;
-            if card.controls() > 0 {
-                tail.splice(0..0, card.render(self.screen.dims.0 - 1));
-            }
-            Some(tail)
+            self.stream_frame()
         } else {
             None
         };
         if self
             .screen
-            .navigation(&key, self.work[self.active].confirm.is_some(), tail)
+            .navigation(&key, &self.work[self.active], tail)
             .await
         {
             return Ok(());

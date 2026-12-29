@@ -23,7 +23,7 @@ Run `tny --continue` (or `tny -c`) to resume the foreground conversation with th
 | Choose a model or reasoning effort | `/model`, `/effort` |
 | Insert a newline without sending | Ctrl-J |
 | Steer the agent while it works | Type and press Enter |
-| Read up to the latest streamed character | Page Up or scroll up, then Esc to return live |
+| Read the transcript | Scroll from the current page of an answer into earlier turns. Esc or End returns to your page and draft. |
 | Send a message after the current turn | `/queue` |
 | Run a task alongside the current one | `/spawn` then Ctrl-T to switch |
 | Delegate a persistent goal | `/goal TEXT` then `/goals start` |
