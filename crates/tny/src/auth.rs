@@ -446,18 +446,7 @@ impl Auth {
             }
             io::stdout().flush()?;
             if open && !device && self.issuer == AUTH {
-                let mut browser = crate::host::Host::Browser.command();
-                if let Ok(mut child) = browser
-                    .arg(url.as_str())
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-                {
-                    tokio::spawn(async move {
-                        let _ = child.wait().await;
-                    });
-                }
+                open_browser(&url);
             }
             let params = timeout(
                 Duration::from_secs(300),
@@ -613,7 +602,22 @@ async fn http_callback(stream: TcpStream, uri: &str, state: &str) -> Result<Opti
     Ok(params)
 }
 
-async fn wait(
+pub(crate) fn open_browser(url: &Url) {
+    let mut browser = crate::host::Host::Browser.command();
+    if let Ok(mut child) = browser
+        .arg(url.as_str())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        tokio::spawn(async move {
+            let _ = child.wait().await;
+        });
+    }
+}
+
+pub(crate) async fn wait(
     listener: TcpListener,
     input: &mut Input,
     uri: &str,

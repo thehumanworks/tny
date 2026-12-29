@@ -1,8 +1,11 @@
 use crate::input::Key;
 use std::{collections::VecDeque, sync::Arc};
-use tny_ui::{CLEAR, CopyButton, MINT, SOFT, Section, cells, clip};
+use tny_ui::{CLEAR, CopyButton, Layout, MINT, SOFT, Section, cells, clip};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
+
+#[cfg(test)]
+mod tests;
 
 #[derive(Default)]
 pub(super) struct Entry {
@@ -77,13 +80,14 @@ impl History {
             width: 0,
             lines: Vec::new(),
             top: 0,
-            visible,
+            live: 0,
             restore: String::new(),
             expanded: None,
             notice: None,
         };
         reader.layout(width);
         reader.top = reader.lines.len().saturating_sub(visible);
+        reader.live = reader.top;
         reader
     }
 
@@ -113,7 +117,9 @@ pub struct Reader {
     width: usize,
     lines: Vec<(usize, Arc<str>)>,
     top: usize,
-    visible: usize,
+    // The live page can be in the middle of an answer. Crossing its first
+    // row from either direction returns to that page and the draft.
+    live: usize,
     restore: String,
     expanded: Option<usize>,
     pub notice: Option<&'static str>,
@@ -122,19 +128,36 @@ pub struct Reader {
 impl Reader {
     // Only the reader owns this suffix. Restoration replays committed rows
     // alone, then the live renderer redraws the latest version of the suffix.
-    pub fn include_stream(&mut self, tail: Vec<String>, height: usize) {
-        for row in tail {
+    pub fn include_card(&mut self, view: Layout, start: usize) {
+        self.top += start.min(view.rows.len());
+        self.live = self.top;
+        let mut copies = view.copies.into_iter().peekable();
+        for (row, text) in view.rows.into_iter().enumerate() {
             let id = self.source.len();
-            let text: Arc<str> = row.into();
+            let text: Arc<str> = text.into();
             self.lines.push((id, text.clone()));
+            let mut buttons = Vec::new();
+            while let Some(button) = copies.next_if(|b| b.row == row) {
+                buttons.push(button);
+            }
             self.source.push_back(Line {
                 text,
-                copies: Vec::new(),
+                copies: buttons,
                 section: None,
             });
         }
-        self.visible = height - 1;
-        self.top = self.lines.len().saturating_sub(self.visible);
+    }
+
+    pub fn include_stream(&mut self, rows: Vec<String>, height: usize) {
+        self.include_card(
+            Layout {
+                rows,
+                ..Layout::default()
+            },
+            0,
+        );
+        self.top = self.lines.len().saturating_sub(height - 1);
+        self.live = self.top;
     }
 
     pub fn toggle(&mut self, id: usize) {
@@ -201,6 +224,10 @@ impl Reader {
         }
         // Anchor the first visible source line when the terminal reflows.
         let anchor = self.lines.get(self.top).map_or(0, |(id, _)| *id);
+        let live = self
+            .lines
+            .get(self.live)
+            .map_or(self.source.len(), |(id, _)| *id);
         self.width = width;
         let lines = &mut self.lines;
         lines.clear();
@@ -245,12 +272,13 @@ impl Reader {
             lines.push((i, row.into()));
         }
         self.top = lines.partition_point(|(id, _)| *id < anchor);
+        self.live = lines.partition_point(|(id, _)| *id < live);
     }
 
     pub fn navigate(&mut self, key: &Key, height: usize) -> bool {
         self.notice = None;
         let page = height.saturating_sub(3).max(1);
-        self.top = match key {
+        let next = match key {
             Key::PageUp => self.top.saturating_sub(page),
             Key::PageDown => self.top + page,
             Key::Home => 0,
@@ -260,15 +288,24 @@ impl Reader {
             Key::WheelDown => self.top + 3,
             _ => return false,
         };
-        if self.expanded.is_some() {
-            self.top = self.top.min(self.lines.len().saturating_sub(1));
+        let last = self.lines.len().saturating_sub(height - 1);
+        let previous = self.top;
+        self.top = next.min(last);
+        if self.expanded.is_some() || *key == Key::Home {
             return true;
         }
-        self.top < self.lines.len().saturating_sub(self.visible)
+        // A reader has more room than the composer. At the end of the
+        // transcript fill it from above, even when the live page is shorter.
+        match previous.cmp(&self.live) {
+            std::cmp::Ordering::Less => next < previous || next < self.live.min(last),
+            std::cmp::Ordering::Greater => next > self.live,
+            std::cmp::Ordering::Equal => next < previous || self.top > previous,
+        }
     }
 
     pub fn rows(&mut self, width: usize, height: usize) -> Vec<String> {
         self.layout(width);
+        self.top = self.top.min(self.lines.len().saturating_sub(height - 1));
         let end = (self.top + height - 1).min(self.lines.len());
         let mut rows: Vec<_> = self.lines[self.top..end]
             .iter()

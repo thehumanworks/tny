@@ -757,6 +757,56 @@ def test_card_order():
     print("ok  controls keep their position through resize, update and scrollback")
 
 
+def test_scroll_completed_card(full):
+    reply = Stream()
+    with (
+        service(reply) as (root, env),
+        terminal(
+            BIN, root, env, *(["--fullscreen"] if full else []), cols=45, rows=36
+        ) as t,
+    ):
+        t.send("read the report\r")
+        reply.rows(0, 52)
+        t.expect("result-051")
+        card = {"id": "report", "choices": [["Inspect", "Investigate"]]}
+        reply.data.put("~~~tny-ui\n" + json.dumps(card) + "\n~~~\n")
+        reply.rows(52, 182)
+        reply.data.put(None)
+        view = t.expect_all("More ›", "tok/s")
+        t.send("my draft")
+        t.expect("> my draft")
+        t.send(tap(view, "More ›", 40))
+        page = t.expect_all("‹ Back", "> my draft")
+        first = int(re.search(r"result-(\d+)", page)[1])
+        up, down = point(7, 8, 64), point(7, 8, 65)
+        t.send(up)
+        view = t.expect("scrollback")
+        assert view.startswith(f"result-{first - 3:03}\n"), view
+        assert f"result-{first:03}" in view, view
+        t.send(up * 10)
+        t.expect_all("scrollback", "result-051", "○ Inspect", "result-052")
+        t.send(down * 11)
+        t.expect_all("‹ Back", f"result-{first:03}", "> my draft")
+        t.send(down)
+        view = t.expect("scrollback")
+        assert view.startswith(f"result-{first + 3:03}\n"), view
+        t.tmux("send-keys", "Up", "Up", "Up")
+        t.expect_all("‹ Back", f"result-{first:03}", "> my draft")
+        t.send(up)
+        t.expect("scrollback")
+        t.size(39, 20)
+        t.expect_all("scrollback", f"result-{first - 3:03}")
+        t.tmux("send-keys", "Escape")
+        t.expect_all("‹ Back", f"result-{first:03}", "> my draft")
+        assert len(reply.requests) == 1
+        t.send("\r")
+        reply.data.put("Archived.\n")
+        reply.data.put(None)
+        t.expect("Archived.")
+        lines(t, 182)
+    print("ok  wheel crosses the completed card boundary, fullscreen =", full)
+
+
 def test_tall_live_card(full):
     reply = Stream()
     with (
@@ -979,6 +1029,7 @@ if __name__ == "__main__":
         test_multiline_draft_reflow(full)
     for full in (False, True):
         test_live_form(full)
+        test_scroll_completed_card(full)
         test_tall_live_card(full)
         test_live_footer(full)
         test_mobile(full)

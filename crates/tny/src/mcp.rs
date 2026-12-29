@@ -481,7 +481,10 @@ impl Server {
 fn check(args: &Args) -> Result<()> {
     ensure!(args.words == ["mcp"], "use tny mcp [--http]");
     ensure!(
-        args.resume.is_none() && args.harness.is_none() && args.attach.is_empty(),
+        args.resume.is_none()
+            && args.harness.is_none()
+            && args.attach.is_empty()
+            && args.mcp == Default::default(),
         "use tny mcp --help for supported options"
     );
     Ok(())
