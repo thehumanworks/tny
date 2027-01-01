@@ -282,29 +282,43 @@ impl Table {
     fn heading(&self, height: usize) -> Vec<String> {
         let width = self.width;
         let runs = self.runs();
+        let changes = self.changes.len();
+        let status_changed =
+            runs[0].status != runs[self.right].status || runs[0].ok != runs[self.right].ok;
+        let hidden = changes == 0 && !status_changed && runs[0].output != runs[self.right].output;
+        let summary = width >= 32 && height >= 10;
+        let both = "partial · hidden diff";
+        let warning = match (self.partial, hidden && !summary) {
+            (true, true) if width >= both.width() => both,
+            (true, true) => "partial ≠",
+            (true, false) => "partial",
+            (false, true) => "hidden diff",
+            (false, false) => "",
+        };
         let title = if width >= 56 {
             format!("{MINT}▞{SKY}▚ {INK}{BOLD}Light Table{CLEAR}   ")
         } else {
             String::new()
         };
-        let note = if self.partial && width >= 25 {
-            format!("  {AMBER}partial{CLEAR}")
-        } else {
+        let note = if warning.is_empty() {
             String::new()
+        } else {
+            format!("  {AMBER}{warning}{CLEAR}")
         };
-        let command = clip(&runs[0].command, width - 4 - cells(&title) - cells(&note));
-        let mut rows = vec![format!(
-            " {title}{SKY}›{CLEAR} {BOLD}{command}{CLEAR}{note}"
-        )];
+        let space = width.saturating_sub(4 + cells(&title) + cells(&note));
+        let heading = if space < 2 {
+            center(&format!("{AMBER}{}{CLEAR}", clip(warning, width)), width)
+        } else {
+            let command = clip(&runs[0].command, space);
+            format!(" {title}{SKY}›{CLEAR} {BOLD}{command}{CLEAR}{note}")
+        };
+        let mut rows = vec![heading];
         if height < 6 || width < 32 {
             return rows;
         }
-        let changes = self.changes.len();
         let mut label = match changes {
-            0 if runs[0].status != runs[self.right].status || runs[0].ok != runs[self.right].ok => {
-                "Status changed".to_string()
-            }
-            0 if runs[0].output != runs[self.right].output => "Hidden difference".to_string(),
+            0 if status_changed => "Status changed".to_string(),
+            0 if hidden => "Hidden difference".to_string(),
             0 => "Same preview".to_string(),
             1 => "1 changed line".to_string(),
             n => format!("{n} changed lines"),
@@ -355,7 +369,7 @@ impl Table {
             if height >= 15 && width >= 33 {
                 rows.extend(self.wings().iter().map(|line| center(line, width)));
             }
-            if height >= 10 {
+            if summary {
                 rows.push(center(
                     &format!("{SOFT}{right}/{}  ·  {label}{CLEAR}", runs.len()),
                     width,
