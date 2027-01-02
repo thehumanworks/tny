@@ -129,6 +129,80 @@ fn bounded_previews_keep_diagnostics_and_label_omissions() {
 }
 
 #[test]
+fn compact_heading_tracks_silent_exit_codes_across_flips_and_runs() {
+    for (a, latest) in [(0, "A✓0 B!1"), (1, "A!1 B!2")] {
+        let mut runs = Runs::default();
+        for code in [a, 3, a + 1] {
+            runs.record("check".into(), &format!("exit: {code}"), "", code == 0);
+        }
+        let mut table = runs.open().unwrap();
+        // A 24-column terminal leaves 23 cells for Light Table.
+        assert!(table.rows(23, 10)[0].contains(latest));
+        for side in [" A ", " B "] {
+            table.navigate(&Key::Text(" ".into()));
+            let rows = table.rows(23, 10);
+            assert!(rows[0].contains(latest), "{rows:?}");
+            assert!(rows[1].contains(side));
+            assert!(rows[2..9].iter().all(String::is_empty));
+        }
+        table.navigate(&Key::Left);
+        assert!(table.rows(23, 10)[0].contains("B!3"));
+        table.navigate(&Key::Right);
+        assert!(table.rows(23, 10)[0].contains(latest));
+    }
+}
+
+#[test]
+fn compact_heading_only_adds_outcomes_when_the_status_row_is_absent() {
+    let mut runs = Runs::default();
+    for ok in [true, false] {
+        runs.record("check 界".into(), "exit: 0", "same", ok);
+    }
+    let mut table = runs.open().unwrap();
+    for width in [11, 23, 31, 32, 83] {
+        for height in [3, 5, 6, 10] {
+            let rows = table.rows(width, height);
+            assert_eq!(rows.len(), height);
+            assert!(rows.iter().all(|row| cells(row) <= width));
+            let compact = width < 32 || height < 6;
+            assert_eq!(rows[0].contains("A✓0 B!0"), compact, "{rows:?}");
+            assert_eq!(
+                rows[1].matches("exit: 0").count(),
+                if compact { 0 } else { 2 }
+            );
+            let body = rows.iter().find(|row| row.contains("same")).unwrap();
+            assert_eq!(
+                body.matches("same").count(),
+                if width == 83 { 2 } else { 1 }
+            );
+        }
+    }
+}
+
+#[test]
+fn compact_heading_keeps_partial_alongside_exit_changes() {
+    let mut runs = Runs::default();
+    let long = "x\n".repeat(9000);
+    for (code, ok) in [(1, false), (1, true), (127, false), (2, false)] {
+        runs.record("check".into(), &format!("exit: {code}"), &long, ok);
+    }
+    let mut table = runs.open().unwrap();
+    for (width, cue) in [(11, "1→2"), (23, "A!1 B!2"), (31, "A!1 B!2")] {
+        let rows = table.rows(width, 10);
+        assert!(cells(&rows[0]) <= width);
+        assert!(
+            rows[0].contains("partial") && rows[0].contains(cue),
+            "{rows:?}"
+        );
+    }
+    table.navigate(&Key::Left);
+    assert!(table.rows(11, 3)[0].contains("partial Δrc"));
+    assert!(table.rows(23, 10)[0].contains("A!1 B!127"));
+    table.navigate(&Key::Left);
+    assert!(table.rows(11, 3)[0].contains("partial !→✓"));
+}
+
+#[test]
 fn compact_heading_keeps_hidden_differences_when_flipping() {
     let mut runs = Runs::default();
     for middle in ["a", "b"] {
@@ -176,6 +250,7 @@ fn compact_heading_distinguishes_partial_from_hidden() {
             let rows = table.rows(width, 10);
             let header = &rows[0];
             assert!(cells(header) <= width);
+            assert!(!header.contains("A✓"), "{header:?}");
             assert_eq!(header.contains("partial"), partial, "{header:?}");
             assert_eq!(
                 header.contains("hidden") || header.contains('≠'),

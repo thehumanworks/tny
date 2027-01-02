@@ -47,6 +47,8 @@ Write a message, then press **Tab** to choose where it goes. While Tiny works, T
 
 **Light Table** opens a snapshot of repeated commands with **Ctrl-L**. A is the earliest retained run and B starts at the latest. Use ←→ to move B and Tab to switch commands. Space flips A/B in place. Enter restores facing pages at 84 columns or wider. Esc returns to your draft.
 
+When the status row doesn't fit, the header shows differing outcomes such as `A✓0 B!1` (A succeeded, B failed). On the smallest screens, `1→2` shows the exit codes in A-to-B order, `✓→!` shows a change from success to failure, and `Δrc` flags a change when the codes won't fit.
+
 Use **[** and **]** to jump between blocks of changes, ↑↓ for individual changed lines and Page Up/Down to scroll. Long unchanged stretches fold to show two lines of context on each side. Press **f** to expand or fold them. Each row of the moth represents a fifth of the full aligned preview, including folded lines. Tap a gold spot to jump to a change there.
 
 Tiny matches exact command text from agent and `!` shell results in the current conversation, in completion order. It keeps up to 64 results or 4 MiB in memory. Each preview shows up to 8,192 lines or 256 KiB of captured output with tabs expanded and control characters filtered. Larger captures show the beginning and end with a partial label. Counts cover the preview. Use Ctrl-Y to inspect the latest agent result. Close and reopen Light Table for new runs.
