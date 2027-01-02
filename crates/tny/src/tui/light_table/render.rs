@@ -115,6 +115,25 @@ fn status(run: &Run) -> String {
     format!("{mark} {}{CLEAR}", clip(&run.status, 10))
 }
 
+fn compact_status(a: &Run, b: &Run, width: usize) -> String {
+    let mark = |run: &Run| if run.ok { '✓' } else { '!' };
+    let (left, right) = a
+        .status
+        .strip_prefix("exit: ")
+        .zip(b.status.strip_prefix("exit: "))
+        .unwrap_or((&a.status, &b.status));
+    let codes = left.width() + right.width();
+    if codes + 5 <= width {
+        format!("A{}{left} B{}{right}", mark(a), mark(b))
+    } else if left != right && codes < width {
+        format!("{left}→{right}")
+    } else if a.ok != b.ok {
+        format!("{}→{}", mark(a), mark(b))
+    } else {
+        "Δrc".into()
+    }
+}
+
 // Keep individual measurements intact when only values changed. Unicode
 // word boundaries keep decimal separators and attached units with the value.
 fn measurements(text: &str, other: &str) -> Option<Vec<std::ops::Range<usize>>> {
@@ -286,15 +305,24 @@ impl Table {
         let status_changed =
             runs[0].status != runs[self.right].status || runs[0].ok != runs[self.right].ok;
         let hidden = changes == 0 && !status_changed && runs[0].output != runs[self.right].output;
+        let compact = height < 6 || width < 32;
         let summary = width >= 32 && height >= 10;
         let both = "partial · hidden diff";
-        let warning = match (self.partial, hidden && !summary) {
+        let mut warning = match (self.partial, hidden && !summary) {
             (true, true) if width >= both.width() => both,
             (true, true) => "partial ≠",
             (true, false) => "partial",
             (false, true) => "hidden diff",
             (false, false) => "",
-        };
+        }
+        .to_owned();
+        if compact && status_changed {
+            if !warning.is_empty() {
+                warning.push(' ');
+            }
+            let available = width.saturating_sub(warning.width());
+            warning.push_str(&compact_status(&runs[0], &runs[self.right], available));
+        }
         let title = if width >= 56 {
             format!("{MINT}▞{SKY}▚ {INK}{BOLD}Light Table{CLEAR}   ")
         } else {
@@ -307,13 +335,13 @@ impl Table {
         };
         let space = width.saturating_sub(4 + cells(&title) + cells(&note));
         let heading = if space < 2 {
-            center(&format!("{AMBER}{}{CLEAR}", clip(warning, width)), width)
+            center(&format!("{AMBER}{}{CLEAR}", clip(&warning, width)), width)
         } else {
             let command = clip(&runs[0].command, space);
             format!(" {title}{SKY}›{CLEAR} {BOLD}{command}{CLEAR}{note}")
         };
         let mut rows = vec![heading];
-        if height < 6 || width < 32 {
+        if compact {
             return rows;
         }
         let mut label = match changes {
